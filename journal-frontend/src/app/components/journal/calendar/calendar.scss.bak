@@ -1,0 +1,564 @@
+.calendar-view-layout {
+  display: flex;
+  gap: 20px;
+  min-height: 80vh;
+  max-width: 100%;
+
+  @media (max-width: 1024px) {
+    flex-direction: column;
+    min-height: auto;
+    gap: 16px;
+  }
+
+  .calendar-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background-color: #fff;
+    border-radius: 12px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+    padding: 24px;
+
+    @media (max-width: 640px) {
+      padding: 12px;
+    }
+
+    .calendar-navigation {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 24px;
+
+      @media (max-width: 640px) {
+        margin-bottom: 12px;
+      }
+
+      h2 {
+        font-size: 1.5rem;
+        font-weight: 700;
+        color: #1f2937;
+
+        @media (max-width: 640px) {
+          font-size: 1.1rem;
+        }
+      }
+
+      button {
+        background: none;
+        border: none;
+        color: #4f46e5;
+        cursor: pointer;
+        font-size: 1.8rem;
+        padding: 8px;
+        border-radius: 8px;
+        transition: background-color 0.2s ease;
+
+        @media (max-width: 640px) {
+          font-size: 1.4rem;
+          padding: 4px;
+        }
+
+        &:hover {
+          background-color: var(--accent-light);
+        }
+      }
+    }
+
+    .calendar-header-row {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      text-align: center;
+      margin-bottom: 16px;
+
+      @media (max-width: 640px) {
+        margin-bottom: 6px;
+      }
+
+      .day-name {
+        font-weight: 600;
+        color: #6b7280;
+        padding: 8px 0;
+
+        @media (max-width: 640px) {
+          font-size: 0.65rem;
+          padding: 4px 0;
+        }
+      }
+    }
+
+    .calendar-days-grid {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 8px;
+      flex-grow: 1;
+      min-width: 0;
+      width: 100%;
+      box-sizing: border-box;
+
+      @media (max-width: 640px) {
+        gap: 3px;
+      }
+
+      .day-cell {
+        background-color: #f9fafb;
+        border-radius: 8px;
+        padding: 12px;
+        min-height: 120px;
+        min-width: 0;
+        width: 100%;
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 4px;
+        cursor: pointer;
+        transition: all 0.2s ease;
+        border: 1px solid #e5e7eb;
+
+        @media (max-width: 1024px) {
+          min-height: 90px;
+          padding: 8px;
+        }
+
+        @media (max-width: 640px) {
+          min-height: 60px;
+          padding: 4px;
+          border-radius: 4px;
+          gap: 2px;
+        }
+
+        &:hover {
+          background-color: var(--accent-light);
+          border-color: #60a5fa;
+          transform: translateY(-2px);
+        }
+
+        &.empty {
+          background-color: #ffffff;
+          border: 1px dashed #e5e7eb;
+          cursor: default;
+          opacity: 0.6;
+
+          &:hover {
+            background-color: #ffffff;
+            border-color: #e5e7eb;
+            transform: none;
+          }
+        }
+
+        &.current-month {
+          background-color: #fff;
+        }
+
+        &.today {
+          border: 2px solid #4f46e5;
+          background-color: #f5f3ff;
+        }
+
+        .day-number {
+          font-size: 1rem;
+          font-weight: 700;
+          color: #1f2937;
+
+          @media (max-width: 640px) {
+            font-size: 0.7rem;
+          }
+        }
+
+        &.today .day-number {
+          color: #4f46e5;
+        }
+
+        .pnl-value {
+          font-size: 0.9rem;
+          font-weight: 600;
+
+          @media (max-width: 640px) {
+            font-size: 0.6rem;
+          }
+
+          &.positive {
+            color: #10b981;
+          }
+
+          &.negative {
+            color: #ef4444;
+          }
+        }
+
+        .emotion-face {
+          font-size: 1.5rem;
+          margin-top: 4px;
+
+          @media (max-width: 640px) {
+            font-size: 0.9rem;
+          }
+        }
+
+        .no-activity {
+          font-size: 0.8rem;
+          color: #9ca3af;
+          font-style: italic;
+          margin-top: auto;
+          width: 100%;
+          text-align: center;
+
+          @media (max-width: 640px) {
+            font-size: 0.55rem;
+          }
+        }
+      }
+    }
+  }
+
+  .calendar-sidebar {
+    width: 320px;
+    max-width: 100%;
+    flex-shrink: 0;
+    background-color: #fff;
+    border-radius: 12px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    box-sizing: border-box;
+
+    @media (max-width: 1024px) {
+      width: 100%;
+      max-width: 100%;
+      flex-shrink: 1;
+    }
+
+    @media (max-width: 640px) {
+      padding: 16px;
+    }
+
+    h2 {
+      font-size: 1.25rem;
+      font-weight: 700;
+      color: #1f2937;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+
+      i {
+        color: #4f46e5;
+      }
+
+      span {
+        font-weight: 400;
+        color: #6b7280;
+      }
+    }
+
+    h3 {
+      font-size: 0.875rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: #374151;
+      margin-bottom: 12px;
+    }
+
+    .ai-tip-card {
+      background-color: #f8fafc;
+      border-left: 4px solid #4f46e5;
+      padding: 16px;
+      border-radius: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+
+      .tip-label {
+        font-size: 0.75rem;
+        font-weight: 700;
+        color: #4f46e5;
+        text-transform: uppercase;
+      }
+
+      p {
+        font-size: 0.9rem;
+        color: #374151;
+        line-height: 1.5;
+
+        strong {
+          font-weight: 700;
+          color: #1f2937;
+        }
+      }
+
+      .tip-actions {
+        display: flex;
+        gap: 10px;
+        margin-top: 8px;
+
+        @media (max-width: 640px) {
+          flex-direction: column;
+        }
+
+        button {
+          padding: 8px 16px;
+          border-radius: 8px;
+          font-size: 0.8rem;
+          font-weight: 600;
+          cursor: pointer;
+          transition: background-color 0.2s ease;
+
+          &.btn-apply {
+            background-color: #4f46e5;
+            color: #fff;
+            border: none;
+
+            &:hover {
+              background-color: #4338ca;
+            }
+          }
+
+          &.btn-more {
+            background: none;
+            border: 1px solid #d1d5db;
+            color: #4b5563;
+
+            &:hover {
+              background-color: var(--hover-bg);
+            }
+          }
+        }
+      }
+    }
+
+    .mood-analysis {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+
+      .mood-item {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+
+        .mood-icon {
+          font-size: 1.8rem;
+        }
+
+        .mood-bar-container {
+          flex: 1;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+
+          .mood-info {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.85rem;
+            font-weight: 500;
+            color: #374151;
+
+            .mood-val.danger {
+              color: #ef4444;
+            }
+          }
+
+          .progress-bar {
+            width: 100%;
+            height: 8px;
+            background-color: #e5e7eb;
+            border-radius: 4px;
+            overflow: hidden;
+
+            .fill {
+              height: 100%;
+              border-radius: 4px;
+
+              &.primary {
+                background-color: #4f46e5;
+              }
+
+              &.danger {
+                background-color: #ef4444;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    .mini-chart {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      height: 60px;
+      gap: 4px;
+
+      .bar {
+        width: 8px;
+        background-color: #6366f1;
+        border-radius: 2px;
+        transition: height 0.3s ease;
+
+        &:nth-child(1) { height: 40%; }
+        &:nth-child(2) { height: 60%; }
+        &:nth-child(3) { height: 30%; }
+        &:nth-child(4) { height: 70%; }
+        &:nth-child(5) { height: 50%; }
+        &:nth-child(6) { height: 80%; }
+        &:nth-child(7) { height: 45%; }
+        &:nth-child(8) { height: 65%; }
+      }
+    }
+
+    .ai-input-footer {
+      margin-top: auto;
+
+      .input-wrapper {
+        display: flex;
+        border: 1px solid #d1d5db;
+        border-radius: 8px;
+        overflow: hidden;
+
+        input {
+          flex: 1;
+          border: none;
+          padding: 10px 14px;
+          font-size: 0.9rem;
+
+          &:focus {
+            outline: none;
+          }
+        }
+
+        button {
+          background-color: #4f46e5;
+          border: none;
+          padding: 10px 14px;
+          color: #fff;
+          cursor: pointer;
+          transition: background-color 0.2s ease;
+
+          i {
+            font-size: 1.1rem;
+          }
+
+          &:hover {
+            background-color: #4338ca;
+          }
+        }
+      }
+    }
+
+    .sidebar-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .sidebar-indicator {
+      width: 8px;
+      height: 8px;
+      background-color: #4f46e5;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .chart-section {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      margin-top: auto;
+    }
+
+    .chart-title {
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: #6b7280;
+      margin: 0;
+    }
+  }
+}
+
+/* Ceo dan obojen na osnovu P&L */
+.day-cell.day-positive {
+  background-color: #dcfce7 !important;
+  border-color: #86efac !important;
+}
+
+.day-cell.day-negative {
+  background-color: #fee2e2 !important;
+  border-color: #fca5a5 !important;
+}
+
+.day-cell.day-positive.today {
+  background-color: #bbf7d0 !important;
+  border-color: #4f46e5 !important;
+}
+
+.day-cell.day-negative.today {
+  background-color: #fecaca !important;
+  border-color: #4f46e5 !important;
+}
+
+.day-cell.day-positive:hover {
+  background-color: #bbf7d0 !important;
+}
+
+.day-cell.day-negative:hover {
+  background-color: #fecaca !important;
+}
+
+/* Gornji red: broj trejdova levo, broj dana desno */
+.day-header-flex {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  margin-bottom: 4px;
+}
+
+.trades-badge {
+  font-size: 0.65rem;
+  font-weight: 700;
+  color: #6b7280;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .day-header-flex {
+    margin-bottom: 2px;
+  }
+
+  .trades-badge {
+    font-size: 0.5rem;
+  }
+}
+
+/* P&L centriran ispod */
+.day-trades-info {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  margin-top: auto;
+  margin-bottom: auto;
+}
+
+.day-pnl {
+  font-size: 0.75rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.day-pnl.positive {
+  color: #16a34a;
+}
+
+.day-pnl.negative {
+  color: #dc2626;
+}
+
+@media (max-width: 640px) {
+  .day-pnl {
+    font-size: 0.55rem;
+  }
+}

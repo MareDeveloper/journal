@@ -1,0 +1,70 @@
+import { Component, Input, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { RouterModule, Router } from '@angular/router';
+import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
+import { AuthService } from '../../core/services/auth.service';
+import { TradeService } from '../../core/services/trade.service';
+
+@Component({
+  selector: 'navbar',
+  standalone: true,
+  imports: [CommonModule, RouterModule, FormsModule],
+  templateUrl: './navbar.html',
+  styleUrl: './navbar.scss',
+})
+export class Navbar implements OnInit, OnDestroy {
+  @Input() title: string = '';
+  mobileMenuOpen = false;
+  
+  account_type: string = 'all';
+  accountTypes: { value: string; label: string }[] = [
+    { value: 'all', label: 'All Accounts' },
+    { value: 'demo', label: 'Demo' },
+    { value: 'real', label: 'Real' }
+  ];
+
+  private accountTypeSubscription?: Subscription;
+
+  constructor(
+    private authService: AuthService, 
+    private tradeService: TradeService, 
+    private router: Router,
+    private cdr: ChangeDetectorRef
+  ) {}
+
+  ngOnInit() {
+    // Pretplatimo se na account_type Observable da automatski primamo promene
+    this.accountTypeSubscription = this.authService.accountType$.subscribe(
+      (accountType) => {
+        this.account_type = accountType;
+        this.cdr.detectChanges();
+      }
+    );
+  }
+
+  ngOnDestroy() {
+    if (this.accountTypeSubscription) {
+      this.accountTypeSubscription.unsubscribe();
+    }
+  }
+
+  onAccountTypeChange() {
+    // AuthService će optimistički ažurirati BehaviorSubject odmah,
+    // pa će ostale komponente (uključujući dashboard) biti odmah obaveštene
+    this.authService.updateProfile({ account_type: this.account_type }).subscribe({
+      next: () => {
+        // Nema potrebe za reload-om cele stranice — BehaviorSubject
+        // će već emitovati novu vrednost svim subscriberima.
+      },
+      error: (error) => {
+      }
+    });
+  }
+
+  logout() {
+    this.accountTypeSubscription?.unsubscribe();
+    this.authService.logout();
+  }
+
+}

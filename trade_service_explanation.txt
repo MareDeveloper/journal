@@ -1,0 +1,53 @@
+This document provides an explanation of the `journal-backend/src/api/trade/services/trade.ts` file and its functions.
+
+## File Overview
+
+The `trade.ts` service is responsible for synchronizing trades from an external API (capital.com) with the Strapi database. It fetches trade data, processes it, and saves it as `trade` content types in Strapi.
+
+## Functions
+
+### `authenticate(strapi)`
+
+-   **Purpose:** Authenticates with the capital.com API to obtain session tokens.
+-   **How it works:** It sends a POST request to the `/session` endpoint with API credentials stored in environment variables. It returns the security and CST tokens required for subsequent API calls.
+-   **Arguments:**
+    -   `strapi`: The Strapi instance, used for logging errors.
+
+### `createApiClient(auth)`
+
+-   **Purpose:** Creates an `axios` instance with pre-configured authentication headers.
+-   **How it works:** It takes the authentication tokens from the `authenticate` function and creates an `axios` client with the base URL and necessary headers for all subsequent API requests. This avoids having to repeat the authentication headers in every API call.
+-   **Arguments:**
+    -   `auth`: An object containing the `securityToken` and `cstToken`.
+
+### `findDealIdFallback(strapi, apiClient, transaction)`
+
+-   **Purpose:** Finds a `dealId` for a transaction when it's missing from the transaction data.
+-   **How it works:** Some transactions from the API might not include a `dealId`. This function attempts to find the missing `dealId` by searching the activity history around the time of the transaction for an activity with the same instrument name.
+-   **Arguments:**
+    -   `strapi`: The Strapi instance, used for logging.
+    -   `apiClient`: The authenticated `axios` client.
+    -   `transaction`: The transaction object.
+
+### `getTradeDetails(strapi, apiClient, dealId)`
+
+-   **Purpose:** Fetches additional details for a trade, such as entry price, time, lot size, and direction.
+-   **How it works:** It uses the `dealId` to query the `/positions` endpoint of the API and retrieves the corresponding position details. It returns an object with the trade details.
+-   **Arguments:**
+    -   `strapi`: The Strapi instance, used for logging.
+    -   `apiClient`: The authenticated `axios` client.
+    -   `dealId`: The deal ID of the trade.
+
+### `syncTrades()`
+
+-   **Purpose:** The main function that orchestrates the trade synchronization process.
+-   **How it works:**
+    1.  It authenticates with the API using the `authenticate` function.
+    2.  It creates an API client using `createApiClient`.
+    3.  It fetches the latest transactions from the `/history/transactions` endpoint.
+    4.  It checks for existing trades in the Strapi database to avoid duplicates.
+    5.  It iterates through the new transactions and for each one:
+        -   It retrieves the `dealId` (using the fallback function if necessary).
+        -   It fetches additional trade details using `getTradeDetails`.
+        -   It creates a new `trade` entry in the Strapi database.
+    6.  It logs the progress and any errors using the `strapi.log` service.

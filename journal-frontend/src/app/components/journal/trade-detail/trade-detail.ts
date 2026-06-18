@@ -1,0 +1,673 @@
+import { Component, OnInit, OnDestroy, HostListener, ChangeDetectorRef } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { RouterModule, ActivatedRoute } from '@angular/router';
+import { FormsModule } from '@angular/forms';
+import { TradeService } from '../../../core/services/trade.service';
+import { AgentService } from '../../../core/services/agent.service';
+import { Navbar } from '../../navbar/navbar';
+import { Trade } from '../../../core/models/trade.model';
+import { TitleizePipe } from '../../../core/pipes/titleize.pipe';
+import { BehaviorSubject, Subject, of } from 'rxjs';
+import { switchMap, catchError, tap, takeUntil } from 'rxjs/operators';
+import { environment } from '../../../../environments/environment';
+
+@Component({
+  selector: 'app-trade-detail',
+  standalone: true,
+  imports: [CommonModule, RouterModule, Navbar, FormsModule, TitleizePipe],
+  templateUrl: './trade-detail.html',
+  styleUrl: './trade-detail.scss',
+})
+export class TradeDetail implements OnInit, OnDestroy {
+  private tradeSubject = new BehaviorSubject<any | null>(null);
+  trade$ = this.tradeSubject.asObservable();
+  private destroy$ = new Subject<void>();
+  
+  trade: Trade | null = null;
+  tradeId: string | null = null;
+  idTrade: string | null = null;
+  documentId: string | null = null;
+  currency: string = '';
+  instrument_name: string = '';
+  screenshots: any[] = [];
+  currentSlideIndex: number = 0;
+  profit: number | null = null;
+  pnl: string = '';
+  selectedFile: File | null = null;
+  selectedFiles: FileList | null = null;
+  uploading: boolean = false;
+  loading: boolean = true;
+  loadedOnce: boolean = false;
+  tags: string[] = [];
+  allTags: any[] = [];
+  selectedTagIds: number[] = [];
+  tagsDropdownOpen: boolean = false;
+  newTagName: string = '';
+  creatingTag: boolean = false;
+  lessonsLearned: string = '';
+  mistakes: string = '';
+  aiReviewResult: string | null = null;
+  analyzing: boolean = false;
+
+  preTradeEmotions = [
+    "FOMO", "Fear of Loss (Hesitation)", "Calm", "Anxious", 
+    "Excited", "Greed", "Impatience", "Overconfidence", "Boredom", "Desperation"
+  ];
+
+  postTradeEmotions = [
+    "Regret", "Anger", "Frustration", "Fear", "Revenge", 
+    "Denial", "Shame", "Guilt", "Despair", "Hopelessness"
+  ];
+
+  tradeData: any;
+  bcdUri = environment.strapiUrl;
+
+  constructor(
+    private route: ActivatedRoute,
+    public tradeService: TradeService,
+    private agentService: AgentService,
+    private cdr: ChangeDetectorRef
+  ) {}
+
+  ngOnInit() {
+    // Koristimo switchMap da automatski cancel-ujemo prethodni zahtev
+    // i NE emitujemo null pre vremena (sto izaziva *ngIf da ukloni DOM
+    // pre nego sto podaci stignu)
+    this.route.paramMap.pipe(
+      takeUntil(this.destroy$),
+      switchMap(params => {
+        const id = params.get('id');
+        if (id) {
+          this.loading = true;
+          this.tradeId = id;
+          this.idTrade = id;
+          return this.tradeService.getTradeById(id).pipe(
+            tap(trade => {
+              this.processTradeData(trade);
+            }),
+            catchError(err => {
+              console.error('Error loading trade by ID:', id, err);
+              this.clearTradeData();
+              return of(null);
+            })
+          );
+        } else {
+          console.error('Trade ID not found in route parameters.');
+          this.clearTradeData();
+          return of(null);
+        }
+      })
+    ).subscribe();
+  }
+
+  ngOnDestroy() {
+    this.destroy$.next();
+    this.destroy$.complete();
+  }
+
+  private clearTradeData() {
+    this.tradeData = null;
+    this.trade = null;
+    this.tradeSubject.next(null);
+    this.loadedOnce = true;
+    this.loading = false;
+    this.cdr.detectChanges();
+  }
+
+  private processTradeData(trade: Trade) {
+    let data: any = trade;
+    
+    // Ako getTradeById vrati { data: {...} } umesto direktnog objekta (zastita)
+    if (data && (data as any).data) {
+      const inner = (data as any).data;
+      if (Array.isArray(inner)) {
+        data = inner[0];
+      } else if (inner && inner.id) {
+        data = inner;
+      }
+    }
+    
+    // Strapi 4 legacy: { id, attributes ... } }
+    if (data && data.id && (data as any).attributes) {
+      data = { id: data.id, documentId: data.documentId, ...(data as any).attributes };
+    }
+    
+    if (data && data.id) {
+      this.tradeData = { ...data };
+      this.trade = { ...data };
+      
+      this.documentId = data.documentId || String(data.id);
+      this.tradeId = String(data.id);
+      
+      // Učitavamo tagove povezane sa trade-om
+      const tagArray = this.extractArray(data, 'tags');
+      this.tags = tagArray.map((t: any) => t.name || '').filter(Boolean);
+      this.selectedTagIds = tagArray.map((t: any) => t.id).filter(Boolean);
+
+      // Učitavamo sve dostupne tagove korisnika
+      this.loadAllTags();
+
+      this.lessonsLearned = this.tradeService.getTradeData(data, 'lessons_learned') || '';
+      this.mistakes = this.tradeService.getTradeData(data, 'mistakes') || '';
+      this.aiReviewResult = this.tradeService.getTradeData(data, 'ai_review') || null;
+      this.currency = this.tradeService.getTradeData(data, 'currency') || 'CNA';
+      this.profit = this.tradeService.getTradeData(data, 'profit_loss') ?? null;
+      
+      this.screenshots = this.extractScreenshots(data);
+      this.currentSlideIndex = 0;
+      
+      this.instrument_name = this.tradeService.getTradeData(data, 'instrument_name') || null;
+      
+      // EMITUJEMO tradeSubject TEK KADA su SVI property-i postavljeni
+      this.tradeSubject.next({ ...this.tradeData });
+      this.loadedOnce = true;
+      this.loading = false;
+      
+      // Rucno pokrecemo change detection posto se ovo desava u RxJS tap/switchMap
+      this.cdr.detectChanges();
+    } else {
+      this.clearTradeData();
+    }
+  }
+
+  loadCurrentTrade() {
+    if (this.tradeId) {
+      this.loadTradeDetailsById(this.tradeId);
+    }
+  }
+
+  /** Bezbedno izvlaci niz iz relacije koja moze biti { data: [...] } ili direktan niz */
+  private extractArray(data: any, field: string): any[] {
+    const value = this.tradeService.getTradeData(data, field);
+    if (!value) return [];
+    
+    // Strapi 5 populate=* vraca ili direktan niz objekata ili { data: [...] }
+    if (value.data && Array.isArray(value.data)) return value.data;
+    if (Array.isArray(value)) return value;
+    if (typeof value === 'object' && value.id) return [value];
+    
+    return [];
+  }
+
+  private extractScreenshots(data: any): any[] {
+    const value = this.tradeService.getTradeData(data, 'screenshots');
+    if (!value) return [];
+
+    if (Array.isArray(value)) {
+      return value;
+    }
+    
+    // Format 2: { data: [{ id, url, ... }, ...] }
+    if (value.data && Array.isArray(value.data)) {
+      return value.data;
+    }
+    
+    // Format 3: Pojedinacni objekat (samo jedan screenshot)
+    if (typeof value === 'object' && value.id) {
+      return [value];
+    }
+    
+    return [];
+  }
+
+  // Ostavljena za kompatibilnost (npr. ako se poziva iz template-a)
+  // Glavna logika je sada u processTradeData
+  loadTradeDetailsById(id: string) {
+    this.loading = true;
+    this.uploading = false;
+    this.tradeService.getTradeById(id).subscribe({
+      next: (trade: Trade) => {
+        this.processTradeData(trade);
+      },
+      error: (err) => {
+        console.error('Error loading trade by ID:', id, err);
+        this.clearTradeData();
+      }
+    });
+  }
+  
+  getScreenshotUrl(index: number): string {
+    const screenshot = this.screenshots[index];
+    if (!screenshot) return '';
+    
+    // Strapi 5 upload plugin vraca objekat ciji url moze biti na razlicitim nivoima
+    let url = screenshot.url;
+    
+    // Ako nema url, proveri da li je screenshot umotan u attributes (Strapi 4 legacy)
+    if (!url && screenshot.attributes) {
+      url = screenshot.attributes.url || screenshot.attributes.formats?.small?.url || screenshot.attributes.formats?.thumbnail?.url;
+    }
+    
+    // Fallback na formate
+    if (!url) {
+      url = screenshot.formats?.small?.url || screenshot.formats?.thumbnail?.url;
+    }
+    
+    if (!url) return '';
+    
+    const fullUrl = url.startsWith('http') ? url : `${environment.strapiUrl}${url}`;
+    return fullUrl;
+  }
+
+  getCurrentScreenshotUrl(): string {
+    return this.getScreenshotUrl(this.currentSlideIndex);
+  }
+
+  hasScreenshots(): boolean {
+    return this.screenshots.length > 0;
+  }
+
+  get totalSlides(): number {
+    return this.screenshots.length;
+  }
+
+  prevSlide() {
+    if (this.currentSlideIndex > 0) {
+      this.currentSlideIndex--;
+    }
+  }
+
+  nextSlide() {
+    if (this.currentSlideIndex < this.screenshots.length - 1) {
+      this.currentSlideIndex++;
+    }
+  }
+
+  goToSlide(index: number) {
+    if (index >= 0 && index < this.screenshots.length) {
+      this.currentSlideIndex = index;
+    }
+  }
+
+  removeScreenshot(index?: number) {
+    const docId = this.documentId;
+    if (!docId) {
+      console.error('Document ID is missing, cannot remove screenshot.');
+      return;
+    }
+
+    const removeIndex = index ?? this.currentSlideIndex;
+    const screenshotToRemove = this.screenshots[removeIndex];
+    if (!screenshotToRemove) return;
+
+    if (!confirm('Are you sure you want to remove this screenshot?')) {
+      return;
+    }
+
+    this.uploading = true;
+
+    // Ako imamo samo jednu sliku, postavi screenshots na null (obrisi sve)
+    if (this.screenshots.length === 1) {
+      this.tradeService.updateTrade(docId, { data: { screenshots: null } }).subscribe({
+        next: (response) => {
+          this.syncIdsFromResponse(response);
+          this.screenshots = [];
+          this.currentSlideIndex = 0;
+          this.tradeData = { ...this.tradeData, screenshots: [] };
+          this.tradeSubject.next({ ...this.tradeData });
+          this.uploading = false;
+        },
+        error: (err) => {
+          console.error('Error removing screenshot:', err);
+          this.uploading = false;
+          alert('Failed to remove screenshot.');
+        }
+      });
+    } else {
+      // Ako imamo vise slika, moramo poslati listu preostalih ID-eva
+      const remainingIds = this.screenshots
+        .filter((_, i) => i !== removeIndex)
+        .map(s => s.id)
+        .filter(Boolean);
+
+      this.tradeService.updateTrade(docId, { data: { screenshots: remainingIds } }).subscribe({
+        next: (response) => {
+          this.syncIdsFromResponse(response);
+          this.screenshots = this.screenshots.filter((_, i) => i !== removeIndex);
+          if (this.currentSlideIndex >= this.screenshots.length) {
+            this.currentSlideIndex = this.screenshots.length - 1;
+          }
+          if (this.currentSlideIndex < 0) this.currentSlideIndex = 0;
+          
+          this.tradeData = { ...this.tradeData, screenshots: [...this.screenshots] };
+          this.tradeSubject.next({ ...this.tradeData });
+          this.uploading = false;
+        },
+        error: (err) => {
+          console.error('Error removing screenshot:', err);
+          this.uploading = false;
+          alert('Failed to remove screenshot.');
+        }
+      });
+    }
+  }
+
+  onFileSelected(event: any) {
+    const files: FileList = event.target.files;
+    if (files && files.length > 0) {
+      // Provera veličine svakog fajla - max 2 MB
+      const maxSize = 2 * 1024 * 1024; // 2 MB u bajtovima
+      for (let i = 0; i < files.length; i++) {
+        if (files[i].size > maxSize) {
+          alert(`File "${files[i].name}" exceeds the 2 MB size limit. Please select a smaller file.`);
+          this.selectedFiles = null;
+          event.target.value = ''; // resetuje input
+          return;
+        }
+      }
+      this.selectedFiles = files;
+      this.uploadMultipleScreenshots();
+    }
+  }
+
+  uploadMultipleScreenshots() {
+    const numericId = this.tradeData?.id;
+    if (!this.selectedFiles || !numericId) {
+      console.error('Missing files or numeric trade ID for upload. numericId:', numericId);
+      return;
+    }
+
+    this.uploading = true;
+    let completed = 0;
+    const total = this.selectedFiles.length;
+
+    for (let i = 0; i < total; i++) {
+      const file = this.selectedFiles[i];
+      
+      this.tradeService.uploadScreenshot(String(numericId), file).subscribe({
+        next: (response) => {
+          if (response && response[0]) {
+            this.screenshots = [...this.screenshots, response[0]];
+            this.tradeData = {
+              ...this.tradeData,
+              screenshots: [...this.screenshots]
+            };
+            this.tradeSubject.next({ ...this.tradeData });
+          }
+          completed++;
+          if (completed >= total) {
+            this.selectedFiles = null;
+            this.uploading = false;
+          }
+        },
+        error: (err) => {
+          console.error('Greška pri uploadu slike:', err);
+          completed++;
+          if (completed >= total) {
+            this.selectedFiles = null;
+            this.uploading = false;
+          }
+        }
+    });
+    }
+  }
+
+  onEmotionChange(field: string, eventOrValue: any) {
+    const newValue = typeof eventOrValue === 'string' ? eventOrValue : eventOrValue?.target?.value;
+    if (!newValue || newValue === '') return;
+    
+    const docId = this.documentId;
+    if (!docId) return;
+
+    this.tradeService.updateTrade(docId, { data: { [field]: newValue } }).subscribe({
+      next: (response) => {
+        this.syncIdsFromResponse(response);
+        this.tradeData = { ...this.tradeData, [field]: newValue };
+        this.tradeSubject.next({ ...this.tradeData });
+        this.cdr.detectChanges();
+      },
+      error: (err) => console.error('Greška pri čuvanju emocije:', err)
+    });
+  }
+
+  onNotesBlur(field: 'lessons_learned' | 'mistakes', value: string) {
+    const docId = this.documentId;
+    
+    if (!docId) {
+      console.error('Document ID is missing, cannot save notes.');
+      return;
+    }
+
+    this.tradeService.updateTrade(docId, { data: { [field]: value } }).subscribe({
+      next: (response) => {
+        this.syncIdsFromResponse(response);
+        this.tradeData = { ...this.tradeData, [field]: value };
+        this.tradeSubject.next({ ...this.tradeData });
+        this.cdr.detectChanges();
+      },
+      error: (err) => console.error('Greška pri čuvanju beleški:', err)
+    });
+  }
+
+  /** Ažurira lokalne ID-eve nakon updateTrade response-a,
+   *  jer Strapi 5 draft/publish mehanizam može vratiti drugi numerički ID
+   *  nego što je frontend prethodno učitao. */
+  private syncIdsFromResponse(response: any) {
+    if (response?.data?.id && response.data.id !== this.tradeData?.id) {
+      const oldId = this.tradeData?.id;
+      const newId = response.data.id;
+      if (this.tradeData) {
+        this.tradeData.id = newId;
+      }
+      this.tradeId = String(newId);
+      this.idTrade = String(newId);
+    }
+    if (response?.data?.documentId && response.data.documentId !== this.documentId) {
+      this.documentId = response.data.documentId;
+    }
+  }
+
+  // ---- Tags Methods ----
+
+  /** Učitava sve tagove dostupne korisniku */
+  loadAllTags() {
+    this.tradeService.getTags().subscribe({
+      next: (tags) => {
+        this.allTags = tags;
+      },
+      error: (err) => console.error('Greška pri učitavanju tagova:', err)
+    });
+  }
+
+  /** Proverava da li je tag selektovan */
+  isTagSelected(tagId: number): boolean {
+    return this.selectedTagIds.includes(tagId);
+  }
+
+  /** Toggle-uje tag (dodaje/uklanja) i odmah čuva */
+  toggleTag(tag: any, event?: Event) {
+    if (event) {
+      event.stopPropagation();
+    }
+
+    const tagId = tag.id;
+    const idx = this.selectedTagIds.indexOf(tagId);
+    
+    if (idx >= 0) {
+      // Ukloni tag
+      this.selectedTagIds = this.selectedTagIds.filter(id => id !== tagId);
+      this.tags = this.tags.filter(t => t !== tag.name);
+    } else {
+      // Dodaj tag
+      this.selectedTagIds = [...this.selectedTagIds, tagId];
+      this.tags = [...this.tags, tag.name];
+    }
+    
+    // Odmah sačuvaj promenu
+    this.saveTagsToBackend();
+  }
+
+  /** Otvara/zatvara dropdown */
+  toggleTagsDropdown(event?: Event) {
+    if (event) {
+      event.stopPropagation();
+    }
+    if (this.tagsDropdownOpen) {
+      this.tagsDropdownOpen = false;
+    } else {
+      this.tagsDropdownOpen = true;
+    }
+  }
+
+  /** Zatvara dropdown kada se klikne van njega (na prazno polje) */
+  @HostListener('document:click', ['$event'])
+  onDocumentClick(event: MouseEvent) {
+    if (this.tagsDropdownOpen) {
+      const target = event.target as HTMLElement;
+      const isClickInsideDropdown = target.closest('.tags-dropdown');
+      const isClickOnTrigger = target.closest('.tags-trigger');
+      
+      if (!isClickInsideDropdown && !isClickOnTrigger) {
+        this.tagsDropdownOpen = false;
+        this.saveTagsToBackend();
+      }
+    }
+  }
+
+  /** Poziva se kad korisnik kuca u search polje */
+  onTagSearchChange() {
+    // Samo osvežava filteredTags kroz getter
+  }
+
+  /** Čuva selektovane tagove na backend */
+  saveTagsToBackend() {
+    const docId = this.documentId;
+    
+    if (!docId) {
+      console.error('Document ID is missing, cannot save tags.');
+      return;
+    }
+
+    // Strapi 5: za manyToMany relaciju šaljemo niz ID-eva
+    this.tradeService.updateTrade(docId, { data: { tags: this.selectedTagIds } }).subscribe({
+      next: (response) => {
+        this.syncIdsFromResponse(response);
+        this.tradeData = { ...this.tradeData, tags: this.selectedTagIds };
+        this.tradeSubject.next({ ...this.tradeData });
+        this.cdr.detectChanges();
+      },
+      error: (err) => console.error('Greška pri čuvanju tagova:', err)
+    });
+  }
+
+  /** Filtrira tagove dok korisnik kuca */
+  get filteredTags(): any[] {
+    if (!this.newTagName) {
+      return this.allTags;
+    }
+    return this.allTags.filter(t => 
+      t.name?.toLowerCase().includes(this.newTagName.toLowerCase())
+    );
+  }
+
+  /** Kreira novi tag */
+  createNewTag() {
+    const name = this.newTagName?.trim();
+    if (!name) return;
+
+    // Proveri da li već postoji
+    const existing = this.allTags.find(t => 
+      t.name?.toLowerCase() === name.toLowerCase()
+    );
+    if (existing) {
+      // Ako već postoji, samo ga selektuj
+      if (!this.isTagSelected(existing.id)) {
+        this.toggleTag(existing);
+      }
+      this.newTagName = '';
+      return;
+    }
+
+    this.creatingTag = true;
+    this.tradeService.createTag(name).subscribe({
+      next: (newTag) => {
+        this.allTags.push(newTag);
+        this.toggleTag(newTag);
+        this.newTagName = '';
+        this.creatingTag = false;
+      },
+      error: (err) => {
+        console.error('Greška pri kreiranju taga:', err);
+        this.creatingTag = false;
+      }
+    });
+  }
+
+  analyzeTradeWithAI() {
+    if (!this.tradeData) {
+      console.error('No trade data available for AI analysis.');
+      return;
+    }
+
+    this.analyzing = true;
+    this.aiReviewResult = null;
+
+    const docId = this.documentId;
+
+        const tradeDetails = `
+Instrument: ${this.tradeService.getTradeData(this.tradeData, 'instrument_name') || 'N/A'}
+Direction: ${this.tradeService.getTradeData(this.tradeData, 'direction') || 'N/A'}
+Profit/Loss: ${this.tradeService.getTradeData(this.tradeData, 'profit_loss') ?? 'N/A'}
+Entry Price: ${this.tradeService.getTradeData(this.tradeData, 'entry_price') || 'N/A'}
+Exit Price: ${this.tradeService.getTradeData(this.tradeData, 'exit_price') || 'N/A'}
+Lot Size: ${this.tradeService.getTradeData(this.tradeData, 'lot_size') || 'N/A'}
+Entry Time: ${this.tradeService.getTradeData(this.tradeData, 'entry_time') || 'N/A'}
+Exit Time: ${this.tradeService.getTradeData(this.tradeData, 'exit_time') || 'N/A'}
+Close Reason: ${this.tradeService.getTradeData(this.tradeData, 'close_reason') || 'N/A'}
+Pre-Trade Emotion: ${this.tradeService.getTradeData(this.tradeData, 'pre_trade_emotion') || 'N/A'}
+Post-Trade Emotion: ${this.tradeService.getTradeData(this.tradeData, 'post_trade_emotion') || 'N/A'}
+Lessons Learned: ${this.lessonsLearned || 'None'}
+Mistakes: ${this.mistakes || 'None'}
+Tags: ${this.tags.join(', ') || 'No tags'}`;
+
+        const message = `Analyze the following trading journal entry and provide a concise review, strengths, weaknesses, and potential improvements. Keep the review to a maximum of 250 words. Do not add any styling to the text like bold, ul, li, etc. Return only plain text.
+
+Trade Details:
+${tradeDetails}`;
+
+    // Koristimo AgentService koji poziva backend /api/agent/analyze
+    // Backend izvlaci korisnika iz JWT tokena i API kljuc iz baze
+    this.agentService.analyze({
+      userId: '',
+      message,
+      intent: {
+        type: 'performance_report',
+        pair: this.instrument_name || null,
+        timeframe: null,
+        userThesis: `Review of trade: ${this.instrument_name || 'Unknown'}`,
+        trading_style: 'day_trading'
+      },
+      context: {
+        accountBalance: 0,
+        recentTradesSummary: `Reviewing single trade: ${this.instrument_name || 'Unknown'}`,
+        disciplineScore: 0,
+        dailyTradeCount: 0,
+        dailyMaxTrades: 0
+      }
+    }).subscribe({
+      next: (response) => {
+        this.aiReviewResult = response.analysis || 'No response generated.';
+        this.analyzing = false;
+
+        // Sacuvaj AI review u backend
+        if (docId && this.aiReviewResult) {
+          this.tradeService.updateTrade(docId, { data: { ai_review: this.aiReviewResult } }).subscribe({
+            next: (res) => {
+              this.syncIdsFromResponse(res);
+              this.tradeData = { ...this.tradeData, ai_review: this.aiReviewResult };
+              this.tradeSubject.next({ ...this.tradeData });
+            },
+            error: (err) => console.error('Error saving AI review to backend:', err)
+          });
+        }
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        console.error('Error during AI analysis via backend:', err);
+        this.aiReviewResult = 'Failed to generate AI review. Please ensure your API key is configured in Settings and try again.';
+        this.analyzing = false;
+        this.cdr.detectChanges();
+      }
+    });
+  }
+}

@@ -1,0 +1,70 @@
+<header class="settings-header">
+    <div class="navbar-inner">
+        <div class="header-left">
+            <a routerLink="/dashboard" class="logo-link">
+                <div class="logo-icon-small">
+                    <svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+                        <path d="M44 4H30.6666V17.3334H17.3334V30.6666H4V44H44V4Z" fill="currentColor"></path>
+                    </svg>
+                </div>
+            </a>
+            <h1 class="page-title">{{ title }}</h1>
+        </div>
+
+        <div class="header-right">
+            <!-- Desktop nav links -->
+            <nav class="nav-links flex-desktop">
+                <a routerLink="/" routerLinkActive="active">Dashboard</a>
+                <a routerLink="/journal" routerLinkActive="active">Journal</a>
+                <a routerLink="/discipline" routerLinkActive="active">Plan & Rules</a>
+                <a routerLink="/analytics" routerLinkActive="active">Analytics</a>
+                <a routerLink="/settings" routerLinkActive="active">Settings</a>
+            </nav>
+
+            <!-- Account Type Switcher -->
+            <div class="account-type-switcher show-tablet-up">
+                <select [(ngModel)]="account_type" (ngModelChange)="onAccountTypeChange()" class="account-type-select">
+                    <option *ngFor="let opt of accountTypes" [value]="opt.value">{{ opt.label }}</option>
+                </select>
+            </div>
+
+            <!-- Mobile hamburger -->
+            <button class="notification-btn hidden-desktop" (click)="mobileMenuOpen = !mobileMenuOpen">
+                <svg xmlns="http://www.w3.org/2000/svg" width="20px" height="20px" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M224,128a8,8,0,0,1-8,8H40a8,8,0,0,1,0-16H216A8,8,0,0,1,224,128ZM40,72H216a8,8,0,0,0,0-16H40a8,8,0,0,0,0,16ZM216,184H40a8,8,0,0,0,0,16H216a8,8,0,0,0,0-16Z"></path>
+                </svg>
+            </button>
+
+            <!-- Mobile dropdown menu -->
+            <div *ngIf="mobileMenuOpen" class="mobile-menu-overlay" (click)="mobileMenuOpen = false">
+                <div class="mobile-menu-panel" (click)="$event.stopPropagation()">
+                    <div class="flex justify-end mb-4">
+                        <button (click)="mobileMenuOpen = false" class="close-btn">
+                            <svg xmlns="http://www.w3.org/2000/svg" width="20px" height="20px" fill="currentColor" viewBox="0 0 256 256">
+                                <path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z"></path>
+                            </svg>
+                        </button>
+                    </div>
+                    <nav class="mobile-nav-links">
+                        <a routerLink="/" routerLinkActive="active" (click)="mobileMenuOpen = false">Dashboard</a>
+                        <a routerLink="/journal" routerLinkActive="active" (click)="mobileMenuOpen = false">Journal</a>
+                        <a routerLink="/discipline" routerLinkActive="active" (click)="mobileMenuOpen = false">Plan & Rules</a>
+                        <a routerLink="/analytics" routerLinkActive="active" (click)="mobileMenuOpen = false">Analytics</a>
+                        <a routerLink="/settings" routerLinkActive="active" (click)="mobileMenuOpen = false">Settings</a>
+                    </nav>
+                </div>
+            </div>
+
+            <button class="notification-btn">
+                <svg xmlns="http://www.w3.org/2000/svg" width="20px" height="20px" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M221.8,175.94C216.25,166.38,208,139.33,208,104a80,80,0,1,0-160,0c0,35.34-8.26,62.38-13.81,71.94A16,16,0,0,0,48,200H88.81a40,40,0,0,0,78.38,0H208a16,16,0,0,0,13.8-24.06ZM128,216a24,24,0,0,1-22.62-16h45.24A24,24,0,0,1,128,216ZM48,184c7.7-13.24,16-43.92,16-80a64,64,0,1,1,128,0c0,36.05,8.28,66.73,16,80Z"></path>
+                </svg>
+            </button>
+            
+            <div class="user-avatar show-tablet-up" style='background-image: url("https://lh3.googleusercontent.com/aida-public/AB6AXuCkVkS2AV3T-_nwsBt3rLe3YvxR0RPVeGHPhEJSSLtNxEHkd7IX8JBMn9cekkCta0afM_HOkrkFmrOJaEbrXcVo-F1zlfcKYPJwZz5GcMOAyN9P-y-X1pkyAxmXvc-PHI-A4F_wmBB3FedFOP7o6tDO1ODRGLc3JOhdf2-Kt0ypJwQDzlsM6vxcOZUzQwHcH91Hs5WgQ644cawghowsHVO4VovnAj5RGPW7hXLAfQ_WNu4k-f4cz_T3AbmwSiQrMwIlMA2Qwi67kVI");'></div>
+            <button (click)="logout()" class="btn-logout" title="Odjavi se">
+                <i class="fa-solid fa-right-from-bracket"></i>
+            </button>
+        </div>
+    </div>
+</header> 

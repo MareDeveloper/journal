@@ -1,0 +1,662 @@
+import { Component, ElementRef, ViewChild, AfterViewChecked, ChangeDetectorRef, OnDestroy } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { RouterModule } from '@angular/router';
+import { Navbar } from '../navbar/navbar';
+import { FormsModule } from '@angular/forms';
+import { AgentService, AgentRequestPayload, AgentResponse, SetupEvaluation, AnalysisIntent, ChatMessage } from '../../core/services/agent.service';
+import { TradeService } from '../../core/services/trade.service';
+import { AuthService } from '../../core/services/auth.service';
+
+// ==============================
+// DATA MODELS
+// ==============================
+interface MarketItem {
+  pair: string;
+  price: number;
+  change: number;
+  changePercent: number;
+  trend: 'bullish' | 'bearish' | 'neutral';
+  signal: 'buy' | 'sell' | 'wait';
+}
+
+interface MentorStats {
+  totalAnalyses: number;
+  approvedRate: number;
+  avgWinRate: number;
+  streaks: {
+    current: number;
+    best: number;
+  };
+}
+
+// ===== AGENT PIPELINE MODELS =====
+// Imported from agent.service.ts:
+//   AnalysisIntent, AgentRequestPayload, AgentResponse, SetupEvaluation
+
+@Component({
+  selector: 'app-analytics',
+  standalone: true,
+  imports: [CommonModule, RouterModule, Navbar, FormsModule],
+  templateUrl: './analytics.html',
+  styleUrl: './analytics.scss',
+})
+export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
+  Math = Math;
+  private refreshInterval: any;
+
+  constructor(
+    private agentService: AgentService,
+    private tradeService: TradeService,
+    private authService: AuthService,
+    private cdr: ChangeDetectorRef
+  ) {}
+
+  // ===== CHAT =====
+  @ViewChild('chatScroll') private chatScroll!: ElementRef;
+
+  chatMessages: ChatMessage[] = [];
+  userInput: string = '';
+  isAnalyzing: boolean = false;
+
+  // ===== TRADING STYLE =====
+  tradingStyle: 'swing' | 'day_trading' = 'swing';
+  private styleChangeTimer: any = null;
+
+  /** Callback when user clicks the style toggle */
+  setTradingStyle(style: 'swing' | 'day_trading') {
+    if (this.tradingStyle === style) return;
+    this.tradingStyle = style;
+    localStorage.setItem('mentor_trading_style', style);
+    this.updateQuickPrompts();
+
+    const message =
+      style === 'day_trading'
+        ? '🔄 **Switched to Day Trading mode.** I will now analyze setups using pure price action (supply & demand, market structure) on 1H/15m/5m timeframes.'
+        : '🔄 **Switched to Swing Trading mode.** I will now analyze setups using indicators (EMA, VWAP, RSI) on 4H/1H timeframes.';
+
+    const msgIndex = this.chatMessages.length;
+    this.addMentorMessage(message);
+    this.cdr.detectChanges();
+
+    // Remove the style-switch message after 5 seconds
+    // Note: ne pozivamo persistChatData() jer je ovo privremena poruka
+    // koja ne treba da se čuva u bazi
+    if (this.styleChangeTimer) {
+      clearTimeout(this.styleChangeTimer);
+    }
+    this.styleChangeTimer = setTimeout(() => {
+      // Use saved index to remove the exact message
+      if (msgIndex >= 0 && msgIndex < this.chatMessages.length &&
+          this.chatMessages[msgIndex].role === 'mentor' &&
+          this.chatMessages[msgIndex].text === message) {
+        this.chatMessages.splice(msgIndex, 1);
+        this.cdr.detectChanges();
+      }
+      this.styleChangeTimer = null;
+    }, 5000);
+  }
+
+  /** Update quick prompts based on selected trading style */
+  private updateQuickPrompts() {
+    if (this.tradingStyle === 'day_trading') {
+      this.quickPrompts = [
+        'Analyze XAU/USD on 15m',
+        'Check this demand zone',
+        'Evaluate my S/D setup',
+        'Review my discipline score',
+      ];
+    } else {
+      this.quickPrompts = [
+        'Analyze EUR/USD on 4H',
+        'Is this a good setup?',
+        'What\'s my risk today?',
+        'Review my discipline score',
+      ];
+    }
+  }
+
+  quickPrompts: string[] = [
+    'Analyze EUR/USD on 4H',
+    'Is this a good setup?',
+    'What\'s my risk today?',
+    'Review my discipline score',
+  ];
+
+  // ===== MARKET OVERVIEW (loaded from backend /agent/market-overview) =====
+  markets: MarketItem[] = [];
+  marketsLoading: boolean = false;
+
+  // ===== SETUP EVALUATIONS =====
+  activeSetupIndex: number | null = null;
+
+  setups: SetupEvaluation[] = [];
+
+  // ===== DISCIPLINE STATS (calculated from real trade data) =====
+  disciplineScore: number = 0;
+  dailyTrades: number = 0;
+  maxDailyTrades: number = 3;
+  consecutiveWins: number = 0;
+  planAdherence: number = 0;
+  totalTradesCount: number = 0;
+  overallWinRate: number = 0;
+  overallPnL: number = 0;
+
+  // ===== MENTOR STATS =====
+  mentorStats: MentorStats = {
+    totalAnalyses: 0,
+    approvedRate: 0,
+    avgWinRate: 0,
+    streaks: {
+      current: 0,
+      best: 0,
+    },
+  };
+
+  // ==============================
+  // LIFECYCLE
+  // ==============================
+  ngOnInit() {
+    // Restore saved trading style from localStorage
+    const savedStyle = localStorage.getItem('mentor_trading_style');
+    if (savedStyle === 'day_trading' || savedStyle === 'swing') {
+      this.tradingStyle = savedStyle;
+    }
+    this.updateQuickPrompts();
+
+    // Restore saved chat messages and setup evaluations from backend
+    this.loadSavedData();
+
+    // Load live market overview from Capital.com via backend
+    this.loadMarketOverview();
+
+    // Load real trade data for discipline & risk dashboard
+    this.loadTradeStats();
+
+    // Save chat data before page unload
+    window.addEventListener('beforeunload', () => this.persistChatData());
+
+    // Auto-refresh market overview every 30 seconds
+    this.refreshInterval = setInterval(() => {
+      this.loadMarketOverview();
+    }, 30000);
+  }
+
+  ngAfterViewChecked() {
+    this.scrollChatToBottom();
+  }
+
+  ngOnDestroy() {
+    if (this.refreshInterval) {
+      clearInterval(this.refreshInterval);
+    }
+    if (this.styleChangeTimer) {
+      clearTimeout(this.styleChangeTimer);
+    }
+    this.persistChatData();
+    window.removeEventListener('beforeunload', () => this.persistChatData());
+  }
+
+  // ==============================
+  // CHAT METHODS
+  // ==============================
+  addMentorMessage(text: string) {
+    this.chatMessages.push({ role: 'mentor', text });
+    this.cdr.detectChanges();
+  }
+
+  sendMessage() {
+    const message = this.userInput.trim();
+    if (!message || this.isAnalyzing) return;
+
+    this.chatMessages.push({ role: 'user', text: message });
+    this.userInput = '';
+    this.isAnalyzing = true;
+    this.cdr.detectChanges();
+
+    // Call the backend agent pipeline: Capital.com data + LLM reasoning
+    this.generateMentorResponse(message);
+  }
+
+  triggerQuickPrompt(prompt: string) {
+    this.userInput = prompt;
+    this.sendMessage();
+  }
+
+  private scrollChatToBottom(): void {
+    try {
+      if (this.chatScroll?.nativeElement) {
+        const el = this.chatScroll.nativeElement;
+        setTimeout(() => {
+          el.scrollTop = el.scrollHeight;
+        }, 50);
+      }
+    } catch {}
+  }
+
+  // ============================================================
+  // MARKET OVERVIEW — Loads live data from Capital.com via backend
+  // ============================================================
+  private loadMarketOverview() {
+    this.marketsLoading = true;
+    this.cdr.detectChanges();
+
+    this.agentService.getMarketOverview().subscribe({
+      next: (response: { data: any[] }) => {
+        const snapshots = response.data || [];
+        // Backend already returns { pair, price, change, changePercent, trend, signal }
+        this.markets = snapshots.map((s: any) => ({
+          pair: s.pair,
+          price: s.price,
+          change: s.change,
+          changePercent: s.changePercent,
+          trend: s.trend || 'neutral',
+          signal: s.signal || 'wait',
+        }));
+
+        this.marketsLoading = false;
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        console.warn('[Mentor] Failed to load market overview, using fallback:', err);
+        // Fallback — show generic cards with loading failed state
+        this.markets = [
+          { pair: 'EUR/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait' },
+          { pair: 'GBP/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait' },
+          { pair: 'XAU/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait' },
+          { pair: 'USD/JPY', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait' },
+        ];
+        this.marketsLoading = false;
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  // ============================================================
+  // CHAT PERSISTENCE — Save/load from Strapi DB
+  // ============================================================
+  private getWelcomeMessage(): string {
+    if (this.tradingStyle === 'day_trading') {
+      return 'Hello, trader. I am your **AI Day Trading Mentor** (Pure Price Action). I analyze intraday setups on XAU/USD, GBP/USD, and EUR/USD using **supply & demand zones** and **market structure** on 1H/15m/5m timeframes. I enforce a strict **1% risk-per-trade rule** and do NOT use any lagging indicators.\n\nHow can I help you today?\n\n• Analyze a market: "Analyze XAU/USD on 15m"\n• Evaluate a zone: "Check this demand zone on GBP/USD"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
+    }
+    return 'Hello, trader. I am your **AI Trading Mentor**. I analyze setups on the 4H and 1H timeframes for EUR/USD, GBP/USD, and XAU/USD. I enforce a strict **1% risk-per-trade rule** and will never approve a trade that exceeds it.\n\nHow can I help you today? You can ask me to:\n\n• Analyze a market: "Analyze EUR/USD on 4H"\n• Evaluate a setup: "Is this a good setup?"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
+  }
+
+  private loadSavedData() {
+    this.agentService.getChatHistory().subscribe({
+      next: (response) => {
+        if (response?.data) {
+          if (response.data.messages && response.data.messages.length > 0) {
+            this.chatMessages = response.data.messages;
+          } else {
+            // First visit — show welcome message
+            this.addMentorMessage(this.getWelcomeMessage());
+          }
+
+          if (response.data.setups && response.data.setups.length > 0) {
+            this.setups = response.data.setups;
+          }
+
+          this.cdr.detectChanges();
+        }
+      },
+      error: () => {
+        // No saved data found — show welcome message
+        this.addMentorMessage(this.getWelcomeMessage());
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  private persistChatData() {
+    if (this.chatMessages.length > 0 || this.setups.length > 0) {
+      this.agentService.saveChatData({
+        messages: this.chatMessages,
+        setups: this.setups,
+        tradingStyle: this.tradingStyle,
+      }).subscribe({
+        error: (err) => console.warn('[Mentor] Failed to persist chat data:', err),
+      });
+    }
+  }
+
+  // ============================================================
+  // DISCIPLINE & RISK STATS — Calculated from real trade data
+  // ============================================================
+  private loadTradeStats() {
+    // Load trade stats once on init — don't subscribe to accountType$ changes
+    // to avoid infinite loop (getCurrentUser() emits new values to accountType$)
+    const accountType = this.authService.getCurrentAccountType();
+    const filterAccountType = accountType === 'all' ? 'all' : accountType;
+
+    this.authService.getCurrentUser().subscribe({
+      next: (user: any) => {
+        this.maxDailyTrades = user.max_daily_trades || 3;
+
+        this.tradeService.getTrades(1, 500, filterAccountType).subscribe({
+          next: (response) => {
+            const trades = response.data || [];
+            this.calculateDisciplineStats(trades);
+            this.cdr.detectChanges();
+          },
+          error: (err) => console.warn('[Mentor] Failed to load trades for discipline stats:', err),
+        });
+      },
+      error: () => {
+        console.warn('[Mentor] Failed to load user settings:');
+        this.tradeService.getTrades(1, 500, filterAccountType).subscribe({
+          next: (response) => {
+            const trades = response.data || [];
+            this.calculateDisciplineStats(trades);
+            this.cdr.detectChanges();
+          },
+          error: () => {},
+        });
+      },
+    });
+  }
+
+  private calculateDisciplineStats(trades: any[]) {
+    if (!trades || trades.length === 0) return;
+
+    const getData = (trade: any, field: string) => trade[field] ?? trade.attributes?.[field];
+
+    // All trades
+    this.totalTradesCount = trades.length;
+
+    // Today's trades
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const todayTrades = trades.filter((t) => {
+      const entryTime = getData(t, 'entry_time') || getData(t, 'createdAt');
+      if (!entryTime) return false;
+      return new Date(entryTime) >= today;
+    });
+    this.dailyTrades = todayTrades.length;
+
+    // Closed trades with profit_loss
+    const closedTrades = trades.filter((t) => {
+      const pnl = getData(t, 'profit_loss');
+      return pnl !== null && pnl !== undefined && pnl !== '';
+    });
+
+    // Win rate
+    let wins = 0;
+    let totalPnL = 0;
+    closedTrades.forEach((t) => {
+      const pnl = Number(getData(t, 'profit_loss') || 0);
+      totalPnL += pnl;
+      if (pnl > 0) wins++;
+    });
+    this.overallWinRate = closedTrades.length > 0 ? Math.round((wins / closedTrades.length) * 100) : 0;
+    this.overallPnL = totalPnL;
+
+    // Consecutive winning streak
+    // Sort by exit_time descending (most recent first)
+    const sortedTrades = [...closedTrades].sort((a, b) => {
+      const aTime = getData(a, 'exit_time') || getData(a, 'entry_time') || getData(a, 'createdAt');
+      const bTime = getData(b, 'exit_time') || getData(b, 'entry_time') || getData(b, 'createdAt');
+      return new Date(bTime).getTime() - new Date(aTime).getTime();
+    });
+
+    let currentStreak = 0;
+    let bestStreak = 0;
+    let tempStreak = 0;
+    let trackingCurrent = true;
+
+    sortedTrades.forEach((t) => {
+      const pnl = Number(getData(t, 'profit_loss') || 0);
+      if (pnl > 0) {
+        tempStreak++;
+        if (tempStreak > bestStreak) bestStreak = tempStreak;
+        if (trackingCurrent) currentStreak = tempStreak;
+      } else if (pnl < 0) {
+        if (trackingCurrent) {
+          // First loss breaks the current streak
+          currentStreak = 0;
+          trackingCurrent = false;
+        }
+        tempStreak = 0;
+      }
+    });
+
+    this.consecutiveWins = currentStreak;
+
+    // Plan adherence: trades where close_reason is not emotional/impulsive
+    const tradesWithCloseReason = closedTrades.filter((t) => getData(t, 'close_reason'));
+    if (tradesWithCloseReason.length > 0) {
+      const disciplinedTrades = tradesWithCloseReason.filter((t) => {
+        const reason = (getData(t, 'close_reason') || '').toLowerCase();
+        return !['emotional', 'impulsive', 'fomo', 'panic'].includes(reason);
+      });
+      this.planAdherence = Math.round((disciplinedTrades.length / tradesWithCloseReason.length) * 100);
+    } else {
+      this.planAdherence = 100; // No close reason data = assume disciplined
+    }
+
+    // Discipline score (composite: win rate weight + plan adherence weight)
+    const winRateScore = this.overallWinRate; // 0-100
+    const adherenceScore = this.planAdherence; // 0-100
+    const tradeCountBonus = Math.min(this.totalTradesCount * 2, 20); // up to +20 for having many trades
+    this.disciplineScore = Math.min(Math.round(winRateScore * 0.4 + adherenceScore * 0.4 + tradeCountBonus), 100);
+
+    // Mentor stats
+    this.mentorStats = {
+      totalAnalyses: this.totalTradesCount,
+      approvedRate: this.overallWinRate,
+      avgWinRate: this.overallWinRate,
+      streaks: {
+        current: currentStreak,
+        best: bestStreak,
+      },
+    };
+  }
+
+  // ============================================================
+  // AGENT PIPELINE
+  //   1. Detect intent
+  //   2. Build payload with account context
+  //   3. Call backend → fetches Capital.com data → feeds LLM
+  //   4. Parse structured JSON → update UI panels
+  // ============================================================
+  private generateMentorResponse(question: string) {
+    const intent = this.detectIntent(question.toLowerCase());
+
+    const payload: any = {
+      userId: 'current-user',
+      message: question,
+      intent,
+      context: {
+        accountBalance: 10000,
+        recentTradesSummary: this.getRecentTradesSummary(),
+        disciplineScore: this.disciplineScore,
+        dailyTradeCount: this.dailyTrades,
+        dailyMaxTrades: this.maxDailyTrades,
+      },
+      // Send current state so backend saves it after analysis
+      chatHistory: this.chatMessages,
+      setupEvaluations: this.setups,
+    };
+
+    this.agentService.analyze(payload).subscribe({
+      next: (response: AgentResponse) => {
+        this.handleAgentResponse(response);
+        this.isAnalyzing = false;
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        console.error('[Mentor] API error:', err);
+        this.addMentorMessage(
+          '❌ **Mentor agent unavailable.**\n\n' +
+          'The backend could not process your request. This could be because:\n' +
+          '• The Strapi backend is not running (`npm run develop`)\n' +
+          '• Your Capital.com API credentials are not configured in Settings\n' +
+          '• Your AI API key is not set in Settings\n\n' +
+          'Please check your Settings page and try again.'
+        );
+        this.isAnalyzing = false;
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /** Handle the structured response from the LLM agent */
+  private handleAgentResponse(response: AgentResponse) {
+    // Build the mentor message from all available fields
+    let message = response.analysis || '';
+
+    if (response.technicalSummary) {
+      message += `\n\n📊 **Technical Summary:**\n${response.technicalSummary}`;
+    }
+
+    if (response.calculatedRiskPercentage !== null && response.calculatedRiskPercentage !== undefined) {
+      message += `\n\n⚠️ **Risk:** ${response.calculatedRiskPercentage.toFixed(1)}% of account`;
+      if (response.calculatedRiskPercentage > 1) {
+        message += ' ❌ **Exceeds 1% max risk!**';
+      }
+    }
+
+    if (response.mentorFeedback) {
+      message += `\n\n💬 **Mentor Feedback:**\n${response.mentorFeedback}`;
+    }
+
+    if (response.actionItems && response.actionItems.length > 0) {
+      message += `\n\n📋 **Action Items:**\n`;
+      response.actionItems.forEach((item: string, i: number) => {
+        message += `  ${i + 1}. ${item}\n`;
+      });
+    }
+
+    this.addMentorMessage(message);
+
+    // If the agent evaluated a setup, update the setups panel
+    if (response.setupData) {
+      const existingIndex = this.setups.findIndex(
+        (s) => s.pair === response.setupData?.pair && s.timeframe === response.setupData?.timeframe
+      );
+      if (existingIndex >= 0) {
+        this.setups[existingIndex] = response.setupData;
+      } else {
+        this.setups.unshift(response.setupData);
+      }
+      this.cdr.detectChanges();
+    }
+  }
+
+  // ============================================================
+  // INTENT DETECTION — Classifies user query
+  // The LLM receives this intent + live market data to respond
+  // ============================================================
+  private detectIntent(query: string): AnalysisIntent {
+    // Always use the selected trading style from the toggle
+    const style = this.tradingStyle;
+
+    if (query.includes('eur/usd') || query.includes('eurusd')) {
+      return { type: 'market_analysis', pair: 'EUR/USD', timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
+    }
+    if (query.includes('gbp/usd') || query.includes('gbpusd') || query.includes('cable')) {
+      return { type: 'market_analysis', pair: 'GBP/USD', timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
+    }
+    if (query.includes('xau/usd') || query.includes('xauusd') || query.includes('gold')) {
+      return { type: 'market_analysis', pair: 'XAU/USD', timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
+    }
+    if (query.includes('usd/jpy') || query.includes('usdjpy')) {
+      return { type: 'market_analysis', pair: 'USD/JPY', timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
+    }
+    if (query.includes('setup') || query.includes('evaluate') || query.includes('good trade') || query.includes('should i')) {
+      return { type: 'setup_evaluation', pair: null, timeframe: null, userThesis: query, trading_style: style };
+    }
+    if (query.includes('risk') || query.includes('account') || query.includes('position size') || query.includes('lot size')) {
+      return { type: 'risk_assessment', pair: null, timeframe: null, userThesis: query, trading_style: style };
+    }
+    if (query.includes('discipline') || query.includes('score') || query.includes('review') || query.includes('how am i doing')) {
+      return { type: 'discipline_review', pair: null, timeframe: null, userThesis: query, trading_style: style };
+    }
+    if (query.includes('performance') || query.includes('stats') || query.includes('win rate') || query.includes('how am i')) {
+      return { type: 'performance_report', pair: null, timeframe: null, userThesis: query, trading_style: style };
+    }
+    return { type: 'help', pair: null, timeframe: null, userThesis: query, trading_style: style };
+  }
+
+  private extractTimeframe(query: string): string {
+    if (query.includes('5m') || query.includes('5 min') || query.includes('5min')) return '5m';
+    if (query.includes('15m') || query.includes('15 min') || query.includes('15min')) return '15m';
+    if (query.includes('4h') || query.includes('4 hour') || query.includes('4hour')) return '4H';
+    if (query.includes('1h') || query.includes('1 hour') || query.includes('1hour')) return '1H';
+    if (query.includes('daily') || query.includes('1d') || query.includes('1 day')) return '1D';
+    return '4H';
+  }
+
+  private describeIntent(intent: AnalysisIntent): string {
+    const style = intent.trading_style === 'day_trading' ? ' (Day Trading - Pure PA)' : '';
+    switch (intent.type) {
+      case 'market_analysis':
+        return `Analyzing ${intent.pair} on ${intent.timeframe}${style}`;
+      case 'setup_evaluation':
+        return `Evaluating your proposed trade setup${style}`;
+      case 'risk_assessment':
+        return `Calculating account risk and position sizing${style}`;
+      case 'discipline_review':
+        return `Reviewing your trading discipline score${style}`;
+      case 'performance_report':
+        return `Summarizing your trading performance${style}`;
+      case 'day_trading':
+        return `Day trading analysis using pure price action (S/D zones, market structure)`;
+      default:
+        return `General mentorship help${style}`;
+    }
+  }
+
+  private getRecentTradesSummary(): string {
+    return `Win rate: ${this.overallWinRate}%. Total P&L: $${this.overallPnL.toFixed(2)}. Discipline: ${this.disciplineScore}/100. Consecutive wins: ${this.consecutiveWins}.`;
+  }
+
+  // ==============================
+  // SETUP EXPAND TOGGLE
+  // ==============================
+  toggleSetup(index: number) {
+    this.activeSetupIndex = this.activeSetupIndex === index ? null : index;
+  }
+
+  // ==============================
+  // DISPLAY HELPERS
+  // ==============================
+  getTrendIcon(trend: string): string {
+    switch (trend) {
+      case 'bullish': return 'fa-solid fa-arrow-trend-up';
+      case 'bearish': return 'fa-solid fa-arrow-trend-down';
+      default: return 'fa-solid fa-minus';
+    }
+  }
+
+  getTrendColor(trend: string): string {
+    switch (trend) {
+      case 'bullish': return '#10b981';
+      case 'bearish': return '#ef4444';
+      default: return '#6b7280';
+    }
+  }
+
+  getSignalClass(signal: string): string {
+    switch (signal) {
+      case 'buy': return 'signal-buy';
+      case 'sell': return 'signal-sell';
+      default: return 'signal-wait';
+    }
+  }
+
+  getStatusClass(status: string): string {
+    switch (status) {
+      case 'approved': return 'status-approved';
+      case 'rejected': return 'status-rejected';
+      default: return 'status-pending';
+    }
+  }
+
+  getRiskClass(level: string): string {
+    switch (level) {
+      case 'low': return 'risk-low';
+      case 'medium': return 'risk-medium';
+      default: return 'risk-high';
+    }
+  }
+}

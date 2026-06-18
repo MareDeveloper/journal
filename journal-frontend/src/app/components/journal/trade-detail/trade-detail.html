@@ -1,0 +1,264 @@
+<div class="trade-detail-container">
+    <navbar title="Trade Details"></navbar>
+
+    <!-- Loading state -->
+    <div class="loading-container" *ngIf="loading">
+        <div class="spinner"></div>
+        <p>Loading trade details...</p>
+    </div>
+
+    <!-- Error/not found state -->
+    <div class="loading-container" *ngIf="!loading && loadedOnce && !tradeData">
+        <i class="material-icons" style="font-size: 48px; color: #ef4444; margin-bottom: 1rem;">error_outline</i>
+        <p>Trade not found or error loading data.</p>
+        <button class="upload-button" (click)="loadCurrentTrade()" style="margin-top: 1rem;">
+            <i class="material-icons">refresh</i> Try Again
+        </button>
+    </div>
+
+    <div class="detail-content" *ngIf="trade$ | async as tradeData">  
+      <!-- Main Content (Left) -->
+      <div class="main-column">
+          <div class="trade-summary-card">
+              <div class="summary-left">
+                  <h1 class="trade-symbol">{{ tradeService.getTradeData(tradeData, 'instrument_name') || 'No instrument name' }}</h1>
+                  <span class="trade-status" [class.win]="(profit || 0) > 0" [class.loss]="(profit || 0) < 0">
+                      {{ (profit || 0) > 0 ? 'Win' : 'Loss' }}
+                  </span>
+              </div>
+              <div class="pnl-badge">
+                  <span class="pnl-text" [class.positive]="(profit || 0) > 0" [class.negative]="(profit || 0) < 0">
+                      
+                      {{ (profit || 0) > 0 ? '+' : '' }}{{ profit | currency:'USD':'symbol':'1.0-2' }}
+                  </span>
+              </div>
+          </div>
+
+          <div class="screenshots-section">
+              <!-- Slider - kada ima screenshotova -->
+              <ng-container *ngIf="hasScreenshots(); else noScreenshots">
+                  <div class="slider-container">
+                      <div class="slider-main">
+                          <button class="slider-nav prev" (click)="prevSlide()" [class.disabled]="currentSlideIndex <= 0">
+                              <i class="material-icons">chevron_left</i>
+                          </button>
+                          
+                          <div class="slider-image-wrapper">
+                              <img [src]="getCurrentScreenshotUrl()" alt="Trade screenshot" class="slider-image" />
+                              <div class="slider-image-counter">{{ currentSlideIndex + 1 }} / {{ totalSlides }}</div>
+                              
+                              <button class="remove-image-btn" (click)="removeScreenshot()" [disabled]="uploading">
+                                  <i class="material-icons">delete</i>
+                              </button>
+                          </div>
+
+                          <button class="slider-nav next" (click)="nextSlide()" [class.disabled]="currentSlideIndex >= totalSlides - 1">
+                              <i class="material-icons">chevron_right</i>
+                          </button>
+                      </div>
+
+                      <!-- Thumbnail navigacija -->
+                      <div class="slider-thumbnails">
+                          <div 
+                              *ngFor="let screenshot of screenshots; let i = index"
+                              class="thumbnail"
+                              [class.active]="i === currentSlideIndex"
+                              (click)="goToSlide(i)">
+                              <img [src]="getScreenshotUrl(i)" alt="Thumbnail {{ i + 1 }}" />
+                          </div>
+                          
+                          <!-- Dugme za dodavanje jos slika -->
+                          <div class="thumbnail add-more-thumbnail" (click)="fileInput.click()">
+                              <i class="material-icons">add</i>
+                          </div>
+                      </div>
+                  </div>
+              </ng-container>
+
+              <!-- Placeholder - nema screenshotova -->
+              <ng-template #noScreenshots>
+                  <div class="no-screenshots">
+                      <div class="no-screenshots-icon">
+                          <i class="material-icons">image</i>
+                      </div>
+                      <p class="no-screenshots-text">Please add trade screenshot</p>
+                  </div>
+              </ng-template>
+
+              <!-- Upload section -->
+              <div class="file-upload-section">
+                  <input type="file" (change)="onFileSelected($event)" #fileInput hidden multiple accept="image/*">
+                  <button class="upload-button" (click)="fileInput.click()" [disabled]="uploading">
+                      <i class="material-icons">add_photo_alternate</i>
+                      {{ uploading ? 'Uploading...' : (hasScreenshots() ? 'Add more screenshots' : 'Select Screenshot') }}
+                  </button>
+                  <span *ngIf="selectedFiles && selectedFiles.length > 0" class="file-name">{{ selectedFiles.length }} file(s) selected</span>
+                  <span class="file-size-limit">Max 2 MB per image</span>
+              </div>
+          </div>
+
+          <div class="ai-review-section">
+              <h2 class="section-title">Trade Notes</h2>
+              <p class="note-subtitle">Lesson learned</p>
+              <textarea class="notes-textarea" [(ngModel)]="lessonsLearned" (blur)="onNotesBlur('lessons_learned', lessonsLearned)" placeholder="Add notes for lessons learned."></textarea>
+          </div>
+
+          <div class="ai-review-section">
+              <p class="note-subtitle">Mistakes</p>
+              <textarea class="notes-textarea" [(ngModel)]="mistakes" (blur)="onNotesBlur('mistakes', mistakes)" placeholder="Add notes for mistakes."></textarea>
+          </div>
+
+          <div class="ai-review-section">
+              <h2 class="section-title">AI Review</h2>
+              <ng-container *ngIf="!analyzing && !aiReviewResult">
+                  <p class="section-text">Click the button below to get an AI-powered review of this trade.</p>
+                  <button class="analyze-button" (click)="analyzeTradeWithAI()">Analyze with AI</button>
+              </ng-container>
+
+              <div *ngIf="analyzing" class="loading-indicator">
+                  <div class="spinner"></div>
+                  <p>Analyzing trade with Gemini AI...</p>
+              </div>
+
+              <div *ngIf="aiReviewResult && !analyzing" class="ai-review-result-content" [innerHTML]="aiReviewResult"></div>
+          </div>
+      </div> 
+
+      <!-- Sidebar (Right) -->
+      <div class="sidebar-column">
+          
+          <!-- Trade Details Grid -->
+          <div class="sidebar-section">
+              <h2 class="section-title">Trade Details</h2>
+              <div class="details-grid">
+                  <div class="detail-row">
+                      <span class="label">Entry Time</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'entry_time') | date:'EEEE, dd.MMM HH:mm' }}</span>
+                  </div>
+                  <div class="detail-row">
+                      <span class="label">Exit Time</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'exit_time') | date:'EEEE, dd.MMM HH:mm' }}</span>
+                  </div>
+                  <div class="detail-row">
+                      <span class="label">Entry</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'entry_price') | currency:'USD':'symbol':'1.2-5'}}</span>
+                  </div>
+                  <div class="detail-row">
+                      <span class="label">Exit</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'exit_price') | currency:'USD':'symbol':'1.2-5'}}</span>
+                  </div>
+                  <div class="detail-row">
+                      <span class="label">Size</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'lot_size') }}</span>
+                  </div>
+                  <div class="detail-row">
+                      <span class="label">Direction</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'direction') | titleize }}</span>
+                  </div>
+                  <div class="detail-row">
+                      <span class="label">Close reason</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'close_reason') | titleize }}</span>
+                  </div>
+                  <div class="detail-row">
+                      <span class="label">Status</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'status_type') | titleize }}</span>
+                  </div>
+              </div>
+          </div>
+
+          <!-- Psychology -->
+          <div class="sidebar-section">
+              <h2 class="section-title">Psychology</h2>
+              <div class="form-group">
+                  <label>Pre-Trade Emotion</label>
+                  <div class="emotion-select-wrapper">
+                      <span class="current-emoji">
+                          {{ tradeService.getEmotionEmoji(tradeService.getTradeData(tradeData, 'pre_trade_emotion')) }}
+                      </span>
+                      <select 
+                          [ngModel]="tradeData?.pre_trade_emotion || ''"
+                          (change)="onEmotionChange('pre_trade_emotion', $event)"
+                          class="emotion-dropdown">
+                          <option value="" disabled>Select emotion</option>
+                          <option *ngFor="let emotion of preTradeEmotions" 
+                                  [value]="emotion">
+                              {{ emotion }}
+                          </option>
+                      </select>
+              </div>
+
+              <label>Post-Trade Emotion</label>
+              <div class="emotion-select-wrapper">
+                  <span class="current-emoji">
+                      {{ tradeService.getEmotionEmoji(tradeService.getTradeData(tradeData, 'post_trade_emotion')) }}
+                  </span>
+                  <select 
+                      [ngModel]="tradeData?.post_trade_emotion || ''"
+                      (change)="onEmotionChange('post_trade_emotion', $event)"
+                      class="emotion-dropdown">
+                      <option value="" disabled>Select emotion</option>
+                      <option *ngFor="let emotion of postTradeEmotions" 
+                              [value]="emotion">
+                          {{ emotion }}
+                      </option>
+                  </select>
+              </div>
+          </div>
+          </div>
+
+          <!-- Tags -->
+          <div class="sidebar-section">
+              <h2 class="section-title">Tags</h2>
+              
+              <!-- Selected tags display -->
+              <div class="tags-container">
+                  <ng-container *ngIf="tags.length > 0; else noTags">
+                      <span class="tag-badge" *ngFor="let tagName of tags">
+                          {{ tagName }}
+                      </span>
+                  </ng-container>
+                  
+                  <ng-template #noTags>
+                      <span class="no-tags-placeholder">No tags selected</span>
+                  </ng-template>
+              </div>
+
+              <!-- Manage Tags button -->
+              <button class="tags-manage-btn" (click)="toggleTagsDropdown($event)">
+                  <i class="material-icons">label</i>
+                  {{ tags.length > 0 ? 'Manage Tags' : 'Add Tags' }}
+              </button>
+
+              <!-- Dropdown za izbor tagova -->
+              <div class="tags-dropdown" *ngIf="tagsDropdownOpen" (click)="$event.stopPropagation()">
+                  <div class="tags-search">
+                      <input 
+                          type="text" 
+                          [(ngModel)]="newTagName"
+                          placeholder="Search or create tag..."
+                          class="tag-search-input"
+                          #tagInput>
+                  </div>
+                  <div class="tags-list">
+                      <div 
+                          *ngFor="let tag of filteredTags" 
+                          class="tag-option"
+                          [class.selected]="isTagSelected(tag.id)"
+                          (mousedown)="toggleTag(tag, $event)">
+                          <span class="checkbox">{{ isTagSelected(tag.id) ? '✓' : '' }}</span>
+                          <span class="tag-name">{{ tag.name }}</span>
+                      </div>
+                      <div 
+                          *ngIf="newTagName && !filteredTags.length" 
+                          class="tag-option create-option"
+                          (mousedown)="createNewTag(); $event.stopPropagation()">
+                          <span class="create-icon">+</span>
+                          <span class="tag-name">Create "{{ newTagName }}"</span>
+                      </div>
+                  </div>
+              </div>
+          </div>
+
+        </div>
+    </div>
+</div>

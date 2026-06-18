@@ -1,0 +1,54 @@
+import { Routes } from '@angular/router';
+import { authGuard } from './core/guards/auth.guard';
+import { authRedirectGuard } from './core/guards/auth-redirect.guard';
+
+export const routes: Routes = [
+    {
+        path: '',
+        loadComponent: () => import('./components/dashboard/dashboard').then(m => m.Dashboard),
+        canActivate: [authGuard]
+    },
+    {
+        path: 'login',
+        loadComponent: () => import('./components/login/login.component').then(m => m.LoginComponent),
+    },
+    {
+        path: 'register',
+        loadComponent: () => import('./components/register/register.component').then(m => m.RegisterComponent),
+        canActivate: [authRedirectGuard]
+    },
+    {
+        path: 'journal',
+        loadComponent: () => import('./components/journal/journal').then(m => m.Journal),
+        canActivate: [authGuard]
+    },
+    {
+        path: 'journal/trade-detail/:id',
+        loadComponent: () => import('./components/journal/trade-detail/trade-detail').then(m => m.TradeDetail),
+        canActivate: [authGuard]
+    },
+    {
+        path: 'calendar',
+        loadComponent: () => import('./components/journal/calendar/calendar').then(m => m.Calendar),
+        canActivate: [authGuard]
+    },
+    {
+        path: 'discipline',
+        loadComponent: () => import('./components/discipline/discipline').then(m => m.Discipline),
+        canActivate: [authGuard]
+    },
+    {
+        path: 'analytics',
+        loadComponent: () => import('./components/analytics/analytics').then(m => m.AnalyticsComponent),
+        canActivate: [authGuard]
+    },
+    {
+        path: 'settings',
+        loadComponent: () => import('./components/settings/settings').then(m => m.Settings),
+        canActivate: [authGuard]
+    },
+    {
+        path: 'navbar',
+        loadComponent: () => import('./components/navbar/navbar').then(m => m.Navbar)
+    }
+];

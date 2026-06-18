@@ -1,0 +1,144 @@
+<div class="calendar-view-layout">
+    <!-- Main Calendar Grid -->
+    <div class="calendar-main">
+        <div class="calendar-navigation">
+            <button (click)="previousMonth()"><i class="material-icons">chevron_left</i></button>
+            <h2>{{ currentMonthName }} {{ currentYear }}</h2>
+            <button (click)="nextMonth()"><i class="material-icons">chevron_right</i></button>
+        </div>
+
+        <!-- Day Names -->
+        <div class="calendar-header-row">
+            <div class="day-name" *ngFor="let weekday of weekdays">{{ weekday }}</div>
+        </div>
+
+        <!-- Cells -->
+        <div class="calendar-days-grid">
+            <div
+                class="day-cell"
+                *ngFor="let day of calendarDays"
+                [class.current-month]="day.isCurrentMonth"
+                [class.today]="day.isToday"
+                [class.has-trades]="day.tradesOnDay.length > 0"
+                [class.day-positive]="day.totalPnL > 0"
+                [class.day-negative]="day.totalPnL < 0"
+            >
+                <div class="day-header-flex">
+                    <span *ngIf="day.tradesOnDay.length > 0" class="trades-badge">{{ day.tradesOnDay.length }}T</span>
+                    <span class="day-number">{{ day.date.getDate() }}</span>
+                </div>
+                
+                <div *ngIf="day.tradesOnDay.length > 0" class="day-trades-info">
+                    <span class="day-pnl" [class.positive]="day.totalPnL > 0" [class.negative]="day.totalPnL < 0">
+                        {{ day.totalPnL > 0 ? '+' : '' }}{{ day.totalPnL | currency:'USD':'symbol':'1.0-0' }}
+                    </span>
+                </div>
+
+                <div class="pnl-value"
+                    [class.positive]="day.totalPnL > 0"
+                    [class.negative]="day.totalPnL < 0"
+                    *ngIf="day.tradesOnDay.length === 0 && day.tradesCount > 0"
+                >
+                    {{ day.totalPnL | currency:'USD':'symbol':'1.0-2' }}
+                </div>
+                <div class="emotion-face" *ngIf="day.mainEmotion && day.tradesOnDay.length === 0">
+                    {{ tradeService.getEmotionEmoji(day.mainEmotion) }}
+                </div>
+                <div class="no-activity" *ngIf="day.tradesOnDay.length === 0 && day.isCurrentMonth">
+                    No Activity
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Sidebar Gemini AI - appears below calendar on mobile -->
+    <aside class="calendar-sidebar">
+        <div class="flex items-center justify-between">
+            <h2>
+                <i class="fa-solid fa-wand-magic-sparkles"></i>
+                Gemini AI <span>Insights</span>
+            </h2>
+            <div style="width: 8px; height: 8px; background-color: #4f46e5; border-radius: 50%;"></div>
+        </div>
+
+        <!-- Tip Card -->
+        <div class="ai-tip-card">
+            <span class="tip-label">Psychological Tip</span>
+            <p>
+                "I noticed your losses often follow big wins. <strong>Focus on the process, not the outcome.</strong> Today you broke your entry rule; be more disciplined tomorrow. Your Revenge Trading score increased by 15% this week."
+            </p>
+            <div class="tip-actions">
+                <button class="btn-apply">Apply Strategy</button>
+                <button class="btn-more">Learn More</button>
+            </div>
+        </div>
+
+        <!-- Market Mood -->
+        <div class="mood-analysis">
+            <h3>Emotional Analysis</h3>
+            
+            <div class="mood-item">
+                <div class="mood-icon">🚀</div>
+                <div class="mood-bar-container">
+                    <div class="mood-info">
+                        <span>FOMO</span>
+                        <span class="mood-val">22%</span>
+                    </div>
+                    <div class="progress-bar">
+                        <div class="fill primary" style="width: 22%;"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mood-item">
+                <div class="mood-icon">🧘</div>
+                <div class="mood-bar-container">
+                    <div class="mood-info">
+                        <span>Patience</span>
+                        <span class="mood-val">78%</span>
+                    </div>
+                    <div class="progress-bar">
+                        <div class="fill primary" style="width: 78%;"></div>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="mood-item">
+                <div class="mood-icon">🤡</div>
+                <div class="mood-bar-container">
+                    <div class="mood-info">
+                        <span>Revenge Trading</span>
+                        <span class="mood-val danger">45%</span>
+                    </div>
+                    <div class="progress-bar">
+                        <div class="fill danger" style="width: 45%;"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Mini Chart -->
+        <div class="flex flex-col gap-2" style="margin-top: auto;">
+            <h3 style="font-size: 0.75rem; font-weight: 700; text-transform: uppercase; color: #6b7280;">Profitability Trend</h3>
+            <div class="mini-chart">
+                <div class="bar b1"></div>
+                <div class="bar b2"></div>
+                <div class="bar b3"></div>
+                <div class="bar b4"></div>
+                <div class="bar b5"></div>
+                <div class="bar b6"></div>
+                <div class="bar b7"></div>
+                <div class="bar b8"></div>
+            </div>
+        </div>
+
+        <!-- Footer Input -->
+        <div class="ai-input-footer">
+            <div class="input-wrapper">
+                <input type="text" placeholder="Ask Gemini AI about your trades...">
+                <button><i class="fa-solid fa-paper-plane"></i></button>
+            </div>
+        </div>
+
+    </aside>
+</div>

@@ -1,0 +1,169 @@
+<div class="journal-container">
+    <div class="journal-content">
+        <navbar title="Journal"></navbar>
+  
+      <div class="stats-grid">
+        <div class="stat-card">
+          <p class="stat-label">Total P&L</p>
+          <div class="stat-value-container">
+            <span class="stat-value" [ngClass]="{'text-green-500': totalPnL > 0, 'text-red-500': totalPnL < 0}">
+                {{ totalPnL | currency:'USD':'symbol':'1.0-2' }}
+            </span>
+          </div>
+        </div>
+        <div class="stat-card">
+          <p class="stat-label">Win Rate</p>
+          <div class="stat-value-container">
+            <span class="stat-value">{{ winRate | number:'1.0-1' }}%</span>
+            <span class="stat-sub">{{ totalTrades }} trades</span>
+          </div>
+        </div>
+        <div class="stat-card">
+          <p class="stat-label">Profit Factor</p>
+          <div class="stat-value-container">
+            <span class="stat-value">{{ profitFactor | number:'1.2-2' }}</span>
+            <span class="stat-sub" [ngClass]="{'positive': profitFactor >= 1.5, 'negative': profitFactor < 1}">
+                {{ profitFactor >= 1.5 ? 'Good' : (profitFactor < 1 ? 'Poor' : 'Average') }}
+            </span>
+          </div>
+        </div>
+        <div class="stat-card">
+          <p class="stat-label">Best Trade</p>
+          <div class="stat-value-container">
+            <span class="stat-value text-green-500">{{ theBestTrade ? (tradeService.getTradeData(theBestTrade, 'profit_loss') | currency:'USD':'symbol':'1.0-2') : '' }}</span>
+            <span class="stat-sub">{{ theBestTradeInstrument }}</span>
+          </div>
+        </div>
+      </div>
+  
+      <!-- Filter Controls (ispod KPI-ja, iznad tabele) -->
+      <div class="filter-bar">
+        <div class="filter-left">
+          <div class="view-toggle">
+            <button class="toggle-btn" (click)="toggleView()" [class.active]="viewMode === 'list'">List</button>
+            <button class="toggle-btn" (click)="toggleView()" [class.active]="viewMode === 'calendar'">Calendar</button>
+          </div>
+          <div class="search-bar" [class.has-value]="searchQuery.length > 0">
+            <i class="fa-solid fa-search"></i>
+            <input type="text" placeholder="Search instrument, side, status, tags..." 
+                   [value]="searchQuery" (input)="filterTrades($event)">
+            <button class="search-clear" *ngIf="searchQuery.length > 0" (click)="clearSearch()">
+              <i class="fa-solid fa-xmark"></i>
+            </button>
+          </div>
+        </div>
+        <div class="filter-right">
+          <button class="btn-ai" (click)="toggleAiPanel()">
+            <i class="fa-solid fa-wand-magic-sparkles"></i>
+            Journal AI Review
+          </button>
+        </div>
+      </div>
+  
+      <!-- List View -->
+      <div class="table-container" *ngIf="viewMode === 'list'">
+        <table>
+          <thead>
+            <tr>
+              <th>Date & Time</th>
+              <th>Instrument</th>
+              <th>Side</th>
+              <th>P&L</th>
+              <th>Emotions</th>
+              <th>Tags</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr *ngFor="let trade of filteredTrades" [routerLink]="['/journal', 'trade-detail', trade.documentId || trade.id]" class="trade-row">
+              <td class="date-cell">
+                <div class="date">{{ tradeService.getTradeDate(trade) | date:'MMM d, y' }}</div>
+                <div class="time">{{ tradeService.getTradeDate(trade) | date:'HH:mm' }}</div>
+              </td>
+              <td class="symbol-cell">
+                <div class="icon">
+                    <i class="material-icons">{{ tradeService.getSymbolIcon(tradeService.getTradeData(trade, 'currency')) }}</i>
+                </div>
+                {{ tradeService.getTradeData(trade, 'currency') }}
+            </td>
+
+              <td>
+                <span class="side-badge" [ngClass]="(tradeService.getTradeData(trade, 'lot_size') > 0) ? 'buy' : 'sell'">
+                  {{ (tradeService.getTradeData(trade, 'lot_size') > 0) ? 'BUY' : 'SELL' }}
+                </span>
+              </td>
+              <td class="pnl-cell" [ngClass]="(tradeService.getTradeData(trade, 'profit_loss') > 0) ? 'positive' : 'negative'">
+                {{ tradeService.getTradeData(trade, 'profit_loss') | currency:'USD':'symbol':'1.0-2' }}
+              </td>
+              <td>
+                <span class="emotion-icon" title="{{ tradeService.getTradeData(trade, 'pre_trade_emotion') }}">
+                    {{ tradeService.getEmotionEmoji(tradeService.getTradeData(trade, 'pre_trade_emotion')) }}
+                </span>
+              </td>
+              <td>
+                <span class="tag">{{ tradeService.getTradeData(trade, 'post_trade_emotion') }}</span>
+              </td>
+              <td>
+                <span class="text-xs font-bold text-gray-500">CLOSED</span>
+              </td>
+            </tr>
+            <tr *ngIf="filteredTrades.length === 0">
+                <td colspan="7" class="text-center p-8 text-gray-400">{{ trades.length === 0 ? 'No trades found.' : 'No trades match your search.' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <!-- Calendar View -->
+      <app-calendar *ngIf="viewMode === 'calendar'" [trades]="filteredTrades"></app-calendar>
+  
+
+      <!-- AI Analysis Slide-out Panel -->
+      <div class="ai-panel-overlay" *ngIf="aiPanelOpen" (click)="closeAiPanel()"></div>
+      <div class="ai-panel" [class.open]="aiPanelOpen">
+        <div class="ai-panel-header">
+          <div class="ai-panel-title">
+            <i class="fa-solid fa-wand-magic-sparkles"></i>
+            <span>Journal AI Review</span>
+            <span class="ai-panel-subtitle">{{ filteredTrades.length }} trades analyzed</span>
+          </div>
+          <button class="ai-panel-close" (click)="closeAiPanel()">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+        </div>
+
+        <div class="ai-panel-body">
+          <!-- Loading State -->
+          <div class="ai-loading" *ngIf="aiAnalyzing">
+            <div class="ai-spinner"></div>
+            <p>Analyzing your trades...</p>
+            <p class="ai-loading-hint">This may take a few seconds</p>
+          </div>
+
+          <!-- Error State -->
+          <div class="ai-error" *ngIf="!aiAnalyzing && aiAnalysisResult && aiAnalysisResult.startsWith('Failed')">
+            <i class="fa-solid fa-circle-exclamation"></i>
+            <p>{{ aiAnalysisResult }}</p>
+          </div>
+
+          <!-- Result -->
+          <div class="ai-result" *ngIf="!aiAnalyzing && aiAnalysisResult && !aiAnalysisResult.startsWith('Failed')">
+            <div class="ai-result-content">{{ aiAnalysisResult }}</div>
+          </div>
+
+          <!-- Empty State -->
+          <div class="ai-empty" *ngIf="!aiAnalyzing && !aiAnalysisResult && filteredTrades.length === 0">
+            <i class="fa-solid fa-arrow-left"></i>
+            <p>No trades to analyze.</p>
+            <p class="text-sm text-gray-500">Try adjusting your search filter.</p>
+          </div>
+        </div>
+
+        <div class="ai-panel-footer" *ngIf="!aiAnalyzing && aiAnalysisResult">
+          <button class="btn-ai btn-ai-small" (click)="runAiAnalysis()">
+            <i class="fa-solid fa-rotate"></i>
+            Re-analyze
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>

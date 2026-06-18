@@ -1,0 +1,133 @@
+{
+  "kind": "collectionType",
+  "collectionName": "trades",
+  "info": {
+    "singularName": "trade",
+    "pluralName": "trades",
+    "displayName": "Trade"
+  },
+  "options": {
+    "draftAndPublish": true
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "external_id": {
+      "type": "string",
+      "unique": true
+    },
+    "entry_price": {
+      "type": "float"
+    },
+    "exit_price": {
+      "type": "float"
+    },
+    "lot_size": {
+      "type": "float"
+    },
+    "entry_time": {
+      "type": "datetime"
+    },
+    "exit_time": {
+      "type": "datetime"
+    },
+    "close_reason": {
+      "type": "string"
+    },
+    "tags": {
+      "type": "relation",
+      "relation": "manyToMany",
+      "target": "api::tag.tag",
+      "mappedBy": "trades"
+    },
+    "screenshots": {
+      "type": "media",
+      "multiple": true,
+      "allowedTypes": [
+        "images",
+        "files",
+        "videos",
+        "audios"
+      ]
+    },
+    "pre_trade_emotion": {
+      "type": "enumeration",
+      "enum": [
+        "FOMO",
+        "Fear of Loss (Hesitation)",
+        "Calm",
+        "Anxious",
+        "Excited",
+        "Greed",
+        "Impatience",
+        "Overconfidence",
+        "Boredom",
+        "Desperation"
+      ]
+    },
+    "post_trade_emotion": {
+      "type": "enumeration",
+      "enum": [
+        "Regret",
+        "Anger",
+        "Frustration",
+        "Fear",
+        "Revenge",
+        "Denial",
+        "Shame",
+        "Guilt",
+        "Despair",
+        "Hopelessness"
+      ]
+    },
+    "lessons_learned": {
+      "type": "richtext"
+    },
+    "mistakes": {
+      "type": "string"
+    },
+    "profit_loss": {
+      "type": "float"
+    },
+    "instrument_name": {
+      "type": "string",
+      "conditions": {
+        "visible": {
+          "==": [
+            {
+              "var": ""
+            },
+            ""
+          ]
+        }
+      }
+    },
+    "currency": {
+      "type": "string"
+    },
+    "status_type": {
+      "type": "string"
+    },
+    "account_type": {
+      "type": "enumeration",
+      "enum": ["demo", "real"],
+      "default": "demo"
+    },
+    "direction": {
+      "type": "enumeration",
+      "enum": [
+        "BUY",
+        "SELL"
+      ]
+    },
+    "ai_review": {
+      "type": "richtext"
+    },
+    "owner": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user",
+      "inversedBy": "trades"
+    }
+  }
+}
+

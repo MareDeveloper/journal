@@ -1,0 +1,169 @@
+<div class="dashboard-container">
+    <div class="layout-container">
+      <div class="dashboard-content-wrapper">
+        <navbar title="Dashboard"></navbar>
+        <div class="dashboard-content">
+          
+          <!-- Welcome Section -->
+          <div class="welcome-section" *ngIf="firstLogin">
+            <h1 class="page-title">Analytics Dashboard</h1>
+            <div class="welcome-box">
+                <i class="fa-solid fa-wand-magic-sparkles"></i> 
+                <!-- {{ welcomeMessage }} -->
+            </div>
+          </div>
+          <!-- Show only title if not first login state (optional, based on logic) -->
+          <div class="welcome-section" *ngIf="!firstLogin">
+            <h1 class="page-title">Analytics Dashboard</h1>
+          </div>
+
+
+          <!-- KPI Cards -->
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <p class="kpi-label">Total P&amp;L</p>
+              <p class="kpi-value" [ngClass]="{'text-green-500': kpi.totalPnL > 0, 'text-red-500': kpi.totalPnL < 0, 'text-gray-400': kpi.totalPnL === 0}">
+                {{ kpi.totalPnL | currency:'USD':'symbol':'1.0-2' }}
+              </p>
+            </div>
+            
+            <div class="kpi-card">
+              <p class="kpi-label">Win Rate %</p>
+              <p class="kpi-value">{{ kpi.winRate | number:'1.0-1' }}%</p>
+            </div>
+
+            <div class="kpi-card">
+              <p class="kpi-label">Average P&amp;L</p>
+              <p class="kpi-value" [ngClass]="{'text-green-500': kpi.avgPnL > 0, 'text-red-500': kpi.avgPnL < 0}">
+                {{ kpi.avgPnL | currency:'USD':'symbol':'1.0-2' }}
+              </p>
+            </div>
+
+            <div class="kpi-card">
+              <p class="kpi-label">Total Trades</p>
+              <p class="kpi-value">{{ kpi.totalTrades }}</p>
+            </div>
+          </div>
+
+          <h2 class="section-title">Performance by Emotion</h2>
+          <div class="chart-flex-row">
+            <div class="chart-card large">
+              <p class="chart-label">Net P&amp;L by Emotion</p>
+              
+              <div *ngIf="emotionStats.length === 0" class="p-4 text-center text-gray-400">
+                No trade data available yet.
+              </div>
+
+              <div class="bar-chart-container" *ngIf="emotionStats.length > 0">
+                <div class="bar-chart-grid">
+                  <div class="bar-column" *ngFor="let stat of emotionStats">
+                      
+                      <div class="bar-chart-bar-area">
+                        <div class="bar" 
+                            [style.height.%]="calculateBarHeight(stat.pnl)" 
+                            [ngClass]="{'bar-positive': stat.pnl >= 0, 'bar-negative': stat.pnl < 0}"
+                            [title]="'Count: ' + stat.count">
+                        </div>
+                      </div>
+
+                      <p class="bar-label">{{ stat.label }}</p>
+                      <span class="bar-value" [ngClass]="{'text-green-500': stat.pnl >= 0, 'text-red-500': stat.pnl < 0}">
+                          {{ stat.pnl | currency:'USD':'symbol':'1.0-0' }}
+                      </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Performance by Tags -->
+          <h2 class="section-title">Success By Setup/Tag</h2>
+          <div class="chart-flex-row">
+            <div class="chart-card large">
+              <p class="chart-label">Tags</p>
+
+              <div *ngIf="tagStats.length === 0" class="p-4 text-center text-gray-400">
+                No tag data available in trades.
+              </div>
+
+              <div class="horizontal-chart-grid" *ngIf="tagStats.length > 0">
+                
+                <div class="h-chart-row" *ngFor="let stat of tagStats"
+                     (mouseenter)="hoveredTag = stat.label"
+                     (mouseleave)="hoveredTag = null">
+                    <p class="h-bar-label">
+                      <span class="h-bar-name" (click)="openTagPanel(stat)">
+                        {{ stat.label }}
+                        <span class="h-bar-count">({{ stat.count }})</span>
+                      </span>
+                    </p>
+                    <div class="h-bar-track" 
+                         (mouseenter)="hoveredTag = stat.label"
+                         (mouseleave)="hoveredTag = null">
+                      <div class="h-bar" 
+                           [style.width.%]="stat.usagePercentage">
+                      </div>
+                    </div>
+                    <span class="h-bar-percent" 
+                          (mouseenter)="hoveredTag = stat.label"
+                          (mouseleave)="hoveredTag = null">{{ stat.usagePercentage | number:'1.0-1' }}%</span>
+
+                    <!-- Hover Widget -->
+                    <div class="tag-trade-widget" *ngIf="hoveredTag === stat.label">
+                      <div class="tag-trade-widget-header">
+                        <span>{{ stat.label }}</span>
+                        <small>Win Rate: {{ stat.winRate | number:'1.0-1' }}%</small>
+                      </div>
+                      <div class="tag-trade-widget-list">
+                        <div class="tag-trade-item" *ngFor="let trade of stat.trades" (click)="goToTrade(trade.id)"
+                             [ngClass]="{'text-green-500': trade.pnl > 0, 'text-red-500': trade.pnl < 0}">
+                          <span class="tag-trade-id">#{{ trade.id }}</span>
+                          <span class="tag-trade-instrument">{{ trade.instrument }}</span>
+                          <span class="tag-trade-pnl">{{ trade.pnl | currency:'USD':'symbol':'1.0-2' }}</span>
+                        </div>
+                      </div>
+                    </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Side Panel (clicked tag details) -->
+          <div class="tag-side-panel-overlay" *ngIf="selectedTag" (click)="closeTagPanel()"></div>
+          <div class="tag-side-panel" *ngIf="selectedTag" [class.open]="selectedTag !== null">
+            <div class="tag-side-panel-header">
+              <div>
+                <h3>{{ selectedTag!.label }}</h3>
+                <small>Win Rate: {{ selectedTag!.winRate | number:'1.0-1' }}% &middot; {{ selectedTag!.count }} trade{{ selectedTag!.count !== 1 ? 's' : '' }}</small>
+              </div>
+              <button class="tag-side-panel-close" (click)="closeTagPanel()">
+                <i class="material-icons">close</i>
+              </button>
+            </div>
+            <div class="tag-side-panel-body">
+              <div class="tag-side-panel-trade" *ngFor="let trade of selectedTag!.trades" (click)="goToTrade(trade.id)"
+                   [ngClass]="{'text-green-500': trade.pnl > 0, 'text-red-500': trade.pnl < 0}">
+                <span class="tag-side-panel-trade-id">#{{ trade.id }}</span>
+                <span class="tag-side-panel-trade-instrument">{{ trade.instrument }}</span>
+                <span class="tag-side-panel-trade-pnl">{{ trade.pnl | currency:'USD':'symbol':'1.0-2' }}</span>
+              </div>
+              <div class="tag-side-panel-empty" *ngIf="selectedTag!.trades.length === 0">
+                No trades for this tag.
+              </div>
+            </div>
+          </div>
+
+          <!-- Cumulative Profit Chart -->
+          <h2 class="section-title">Cumulative Profit Chart</h2>
+          <div class="chart-flex-row">
+            <div class="chart-card large">
+              <p class="chart-label">Cumulative Profit</p>
+              <div class="area-chart-container" style="position: relative; height:200px; width:100%;">
+                <canvas #profitChart></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+</div>

@@ -1,0 +1,23 @@
+{
+  "kind": "singleType",
+  "collectionName": "agents",
+  "info": {
+    "singularName": "agent",
+    "pluralName": "agents",
+    "displayName": "AI Agent",
+    "description": "AI Trading Mentor agent configuration and state"
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "lastAnalysis": {
+      "type": "text"
+    },
+    "totalAnalyses": {
+      "type": "integer",
+      "default": 0
+    }
+  }
+}

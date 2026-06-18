@@ -1,0 +1,186 @@
+/**
+ * AI Trading Mentor Agent — Controller
+ * Exposes the POST /api/agent/analyze endpoint
+ */
+
+import { analyzeWithAgent, refreshMarketOverview } from '../services/agent';
+import { clearAuthCache } from '../services/market-data';
+import {
+  saveChatMessages,
+  loadChatMessages,
+  saveSetupEvaluations,
+  loadSetupEvaluations,
+} from '../services/chat-storage';
+
+export default ({ strapi }) => ({
+  /**
+   * POST /api/agent/analyze
+   * Main endpoint for AI mentor interactions
+   *
+   * Request body:
+   * {
+   *   userId: string,
+   *   message: string,
+   *   intent: { type, pair, timeframe, userThesis },
+   *   context: { accountBalance, recentTradesSummary, disciplineScore, dailyTradeCount, dailyMaxTrades },
+   *   chatHistory: [{ role, text }],   // <-- current chat for persistence
+   *   setupEvaluations: [...]           // <-- current setups for persistence
+   * }
+   */
+  async analyze(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in to use the AI Mentor.');
+    }
+
+    const { message, intent, context, chatHistory, setupEvaluations } = ctx.request.body;
+
+    // Validation
+    if (!message || typeof message !== 'string') {
+      return ctx.badRequest('Missing required field: message');
+    }
+    if (!intent || !intent.type) {
+      return ctx.badRequest('Missing required field: intent.type');
+    }
+
+    try {
+      let userId: number;
+
+      if (typeof user.id === 'number') {
+        userId = user.id;
+      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
+        userId = parseInt(user.id, 10);
+      } else {
+        // Fallback: find by documentId
+        const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id },
+        });
+        if (!dbUser) {
+          return ctx.notFound('User not found');
+        }
+        userId = dbUser.id;
+      }
+
+      const result = await analyzeWithAgent(strapi, {
+        userId: String(userId),
+        message,
+        intent: {
+          type: intent.type,
+          pair: intent.pair || null,
+          timeframe: intent.timeframe || null,
+          userThesis: intent.userThesis || message,
+        },
+        context: {
+          accountBalance: context?.accountBalance || 10000,
+          recentTradesSummary: context?.recentTradesSummary || '',
+          disciplineScore: context?.disciplineScore || 0,
+          dailyTradeCount: context?.dailyTradeCount || 0,
+          dailyMaxTrades: context?.dailyMaxTrades || 3,
+        },
+      });
+
+      // Save chat history and setup evaluations for persistence
+      if (chatHistory && Array.isArray(chatHistory)) {
+        await saveChatMessages(strapi, userId, chatHistory);
+      }
+      if (setupEvaluations && Array.isArray(setupEvaluations)) {
+        await saveSetupEvaluations(strapi, userId, setupEvaluations);
+      }
+
+      return result;
+    } catch (error: any) {
+      strapi.log.error('[Agent] Analysis failed:', error.message);
+      return ctx.internalServerError(error.message || 'AI agent analysis failed');
+    }
+  },
+
+  /**
+   * GET /api/agent/market-overview
+   * Returns live market snapshots for the overview dashboard strip
+   */
+  async marketOverview(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      const snapshots = await refreshMarketOverview(strapi, userId);
+      return { data: snapshots };
+    } catch (error: any) {
+      strapi.log.error('[Agent] Market overview failed:', error.message);
+      return ctx.internalServerError('Failed to fetch market overview');
+    }
+  },
+
+  /**
+   * GET /api/agent/chat-history
+   * Load saved chat messages for a user
+   */
+  async chatHistory(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      const messages = await loadChatMessages(strapi, userId);
+      const setups = await loadSetupEvaluations(strapi, userId);
+      return { data: { messages, setups } };
+    } catch (error: any) {
+      strapi.log.error('[Agent] Chat history load failed:', error.message);
+      return ctx.internalServerError('Failed to load chat history');
+    }
+  },
+
+  /**
+   * POST /api/agent/save-chat
+   * Save all chat messages (called on page leave/refresh)
+   */
+  async saveChat(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    const { messages, setups, tradingStyle } = ctx.request.body;
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+
+      if (messages && Array.isArray(messages)) {
+        await saveChatMessages(strapi, userId, messages);
+      }
+      if (setups && Array.isArray(setups)) {
+        await saveSetupEvaluations(strapi, userId, setups);
+      }
+      // tradingStyle is persisted on the frontend via localStorage
+
+      return { message: 'Saved successfully' };
+    } catch (error: any) {
+      strapi.log.error('[Agent] Save failed:', error.message);
+      return ctx.internalServerError('Failed to save');
+    }
+  },
+
+  /**
+   * POST /api/agent/clear-cache
+   * Clears the Capital.com auth cache (call when user updates credentials)
+   */
+  async clearCache(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      clearAuthCache(userId);
+      return { message: 'Auth cache cleared successfully' };
+    } catch (error: any) {
+      return ctx.internalServerError('Failed to clear cache');
+    }
+  },
+});

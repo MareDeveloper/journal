@@ -1,0 +1,307 @@
+<div class="analytics-container">
+  <div class="analytics-header">
+    <navbar title="AI Trading Mentor"></navbar>
+  </div>
+
+  <div class="analytics-body">
+    <!-- ===== MARKET OVERVIEW STRIP ===== -->
+    <section class="market-strip">
+      <h2 class="section-title">Market Overview</h2>
+      <div class="market-grid">
+        <div class="market-card" *ngFor="let market of markets">
+          <div class="market-pair-row">
+            <span class="market-pair">{{ market.pair }}</span>
+            <i class="market-trend-icon" [class]="getTrendIcon(market.trend)" [style.color]="getTrendColor(market.trend)"></i>
+          </div>
+          <div class="market-price-row">
+            <span class="market-price">{{ market.pair === 'XAU/USD' ? (market.price | number:'1.2-2') : (market.price | number:'1.4-4') }}</span>
+          </div>
+          <div class="market-change-row" [style.color]="market.change >= 0 ? 'var(--green)' : 'var(--red)'">
+            <span>{{ market.change >= 0 ? '+' : '' }}{{ market.pair === 'XAU/USD' ? (market.change | number:'1.2-2') : (market.change | number:'1.4-4') }}</span>
+            <span>({{ market.changePercent >= 0 ? '+' : '' }}{{ market.changePercent | number:'1.2-2' }}%)</span>
+          </div>
+          <div class="market-signal-row">
+            <span class="market-signal-badge" [ngClass]="getSignalClass(market.signal)">
+              {{ market.signal === 'buy' ? 'BUY' : market.signal === 'sell' ? 'SELL' : 'WAIT' }}
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== MAIN CONTENT: CHAT + SETUPS ===== -->
+    <div class="main-flex-row">
+
+      <!-- LEFT: Mentor Chat -->
+      <section class="chat-section">
+        <div class="section-header-row">
+          <h2 class="section-title">Mentor Chat</h2>
+          <div class="header-right">
+            <!-- Trading Style Toggle -->
+            <div class="trading-style-toggle">
+              <button class="style-btn" [class.active]="tradingStyle === 'swing'" (click)="setTradingStyle('swing')">
+                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
+                  <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-128v64a8,8,0,0,0,16,0V88a8,8,0,0,0-16,0Z"/>
+                </svg>
+                Swing
+              </button>
+              <button class="style-btn" [class.active]="tradingStyle === 'day_trading'" (click)="setTradingStyle('day_trading')">
+                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
+                  <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,32,32,0,0,1-32-32V112a8,8,0,0,1,16,0v40a16,16,0,0,0,16,16A8,8,0,0,1,144,176Z"/>
+                </svg>
+                Day
+              </button>
+            </div>
+            <span class="mentor-status-badge" [class.online]="true">● Online</span>
+          </div>
+        </div>
+
+        <div class="chat-card">
+          <div class="chat-messages" #chatScroll>
+            <div class="chat-message" *ngFor="let msg of chatMessages" [ngClass]="{'message-user': msg.role === 'user', 'message-mentor': msg.role === 'mentor'}">
+              
+              <!-- Mentor avatar -->
+              <div class="msg-avatar" *ngIf="msg.role === 'mentor'">
+                <div class="avatar-icon mentor-avatar-icon">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M128,16a112,112,0,1,0,0,224A112,112,0,0,0,128,16Zm0,208a96,96,0,1,1,96-96A96.11,96.11,0,0,1,128,224Zm0-144a40,40,0,1,0,40,40A40,40,0,0,0,128,80Zm0,64a24,24,0,1,1,24-24A24,24,0,0,1,128,144Z"/>
+                  </svg>
+                </div>
+            </div>
+
+              <div class="msg-bubble" [ngClass]="{'bubble-mentor': msg.role === 'mentor', 'bubble-user': msg.role === 'user'}">
+                <div class="msg-text">{{ msg.text }}</div>
+              </div>
+
+              <!-- User avatar -->
+              <div class="msg-avatar" *ngIf="msg.role === 'user'">
+                <div class="avatar-icon user-avatar-icon">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24ZM128,72a32,32,0,1,1-32,32A32,32,0,0,1,128,72Zm0,136a88.09,88.09,0,0,1-73.46-39.19c10.5-17.56,29.59-29.46,51.35-32.82a40,40,0,0,0,44.22,0c21.76,3.36,40.85,15.26,51.35,32.82A88.09,88.09,0,0,1,128,208Z"/>
+                  </svg>
+                </div>
+              </div>
+            </div>
+
+            <!-- Typing indicator -->
+            <div class="chat-message message-mentor" *ngIf="isAnalyzing">
+              <div class="msg-avatar">
+                <div class="avatar-icon mentor-avatar-icon">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M128,16a112,112,0,1,0,0,224A112,112,0,0,0,128,16Zm0,208a96,96,0,1,1,96-96A96.11,96.11,0,0,1,128,224Zm0-144a40,40,0,1,0,40,40A40,40,0,0,0,128,80Zm0,64a24,24,0,1,1,24-24A24,24,0,0,1,128,144Z"/>
+                  </svg>
+                </div>
+              </div>
+              <div class="msg-bubble bubble-mentor">
+                <div class="typing-indicator">
+                  <span></span><span></span><span></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Input area -->
+          <div class="chat-input-area">
+            <div class="quick-prompts">
+              <button class="quick-prompt-btn" *ngFor="let prompt of quickPrompts" (click)="triggerQuickPrompt(prompt)">
+                {{ prompt }}
+              </button>
+              <span class="style-badge" [ngClass]="tradingStyle === 'day_trading' ? 'day-badge' : 'swing-badge'">
+                {{ tradingStyle === 'day_trading' ? 'Pure Price Action' : 'Indicators + PA' }}
+              </span>
+            </div>
+            <div class="input-row">
+              <input 
+                type="text" 
+                class="chat-input" 
+                placeholder="Ask your mentor to analyze a setup..." 
+                [(ngModel)]="userInput"
+                (keyup.enter)="sendMessage()"
+                [disabled]="isAnalyzing"
+              >
+              <button class="send-btn" (click)="sendMessage()" [disabled]="!userInput.trim() || isAnalyzing">
+                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="currentColor" viewBox="0 0 256 256">
+                  <path d="M227.32,28.68a16,16,0,0,0-15.66-4.08h-.15L19.57,82.84a16,16,0,0,0-2.42,29.8l102.86,47.18,47.18,102.86a16,16,0,0,0,29.8-2.42L231.4,44.49A16,16,0,0,0,227.32,28.68ZM49.79,100l137-41.4L129.22,115.8ZM156,206.21,140.2,126.78,196.6,69.22Z"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT: Active Setups -->
+      <section class="setups-section">
+        <h2 class="section-title">Setup Evaluations</h2>
+        
+        <div class="setups-list">
+          <div class="setup-card" *ngFor="let setup of setups; let i = index" [class.expanded]="activeSetupIndex === i">
+            <div class="setup-card-header" (click)="toggleSetup(i)">
+              <div class="setup-meta-row">
+                <span class="setup-status-badge" [ngClass]="getStatusClass(setup.status)">
+                  {{ setup.status === 'approved' ? '✅' : setup.status === 'rejected' ? '❌' : '⏳' }}
+                  {{ setup.status | titlecase }}
+                </span>
+                <span class="setup-pair-badge">{{ setup.pair }} {{ setup.timeframe }}</span>
+              </div>
+              <div class="setup-title-row">
+                <h3 class="setup-type">{{ setup.type }}</h3>
+                <span class="setup-expand-icon">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/>
+                  </svg>
+                </span>
+              </div>
+            </div>
+
+            <!-- Confidence bar -->
+            <div class="confidence-row">
+              <div class="confidence-label">
+                <span>Confidence</span>
+                <span class="confidence-value">{{ setup.confidence }}%</span>
+              </div>
+              <div class="confidence-track">
+                <div class="confidence-fill" [style.width.%]="setup.confidence" [ngClass]="{
+                  'conf-high': setup.confidence >= 70,
+                  'conf-med': setup.confidence >= 40 && setup.confidence < 70,
+                  'conf-low': setup.confidence < 40
+                }"></div>
+              </div>
+            </div>
+
+            <!-- Risk level -->
+            <div class="risk-level-row">
+              <span class="risk-label">Risk Level</span>
+              <span class="risk-badge" [ngClass]="getRiskClass(setup.riskLevel)">{{ setup.riskLevel | titlecase }}</span>
+            </div>
+
+            <!-- Expanded details -->
+            <div class="setup-details" *ngIf="activeSetupIndex === i">
+              <div class="details-divider"></div>
+              
+              <div class="detail-grid">
+                <div class="detail-item" *ngIf="setup.entryZone">
+                  <span class="detail-label">Entry Zone</span>
+                  <span class="detail-value">{{ setup.entryZone }}</span>
+                </div>
+                <div class="detail-item" *ngIf="setup.stopLoss">
+                  <span class="detail-label">Stop Loss</span>
+                  <span class="detail-value loss">{{ setup.stopLoss }}</span>
+                </div>
+                <div class="detail-item" *ngIf="setup.takeProfit">
+                  <span class="detail-label">Take Profit</span>
+                  <span class="detail-value profit">{{ setup.takeProfit }}</span>
+                </div>
+                <div class="detail-item" *ngIf="setup.rMultiple">
+                  <span class="detail-label">R:R Ratio</span>
+                  <span class="detail-value accent">1:{{ setup.rMultiple }}</span>
+                </div>
+              </div>
+
+              <div class="reasoning-box">
+                <p class="reasoning-label">Mentor's Reasoning</p>
+                <p class="reasoning-text">{{ setup.reasoning }}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="setups-empty" *ngIf="setups.length === 0">
+          <p>No setups evaluated yet. Ask the mentor to analyze a market.</p>
+        </div>
+      </section>
+    </div>
+
+    <!-- ===== DISCIPLINE & RISK STATS ===== -->
+    <section class="stats-section">
+      <h2 class="section-title">Discipline & Risk Dashboard</h2>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-icon discipline-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" fill="currentColor" viewBox="0 0 256 256">
+              <path d="M184,32H72A16,16,0,0,0,56,48V224a8,8,0,0,0,8,8H192a8,8,0,0,0,8-8V48A16,16,0,0,0,184,32ZM72,48H184V80H72ZM72,96H184v96H72Zm32,56a8,8,0,0,1,8-8h32a8,8,0,0,1,0,16H112A8,8,0,0,1,104,152Z"/>
+            </svg>
+          </div>
+          <div class="stat-info">
+            <span class="stat-label">Discipline Score</span>
+            <span class="stat-value">{{ disciplineScore }}%</span>
+          </div>
+          <div class="stat-track">
+            <div class="stat-fill" [style.width.%]="disciplineScore" [style.background]="disciplineScore >= 70 ? 'linear-gradient(90deg, var(--accent), var(--green))' : 'linear-gradient(90deg, #f59e0b, #ef4444)'"></div>
+          </div>
+        </div>
+
+        <div class="stat-card">
+          <div class="stat-icon trades-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" fill="currentColor" viewBox="0 0 256 256">
+              <path d="M232,208a8,8,0,0,1-8,8H32a8,8,0,0,1-8-8V48a8,8,0,0,1,16,0v94.37L90.73,98a8,8,0,0,1,10.07-.38l58.81,44.11L218.73,90a8,8,0,1,1,10.54,12l-64,56a8,8,0,0,1-10.07.38L96.39,114.29,40,163.63V200H224A8,8,0,0,1,232,208Z"/>
+            </svg>
+          </div>
+          <div class="stat-info">
+            <span class="stat-label">Trades Today</span>
+            <span class="stat-value">{{ dailyTrades }}<span class="stat-limit"> / {{ maxDailyTrades }}</span></span>
+          </div>
+          <div class="stat-track">
+            <div class="stat-fill" [style.width.%]="(dailyTrades / maxDailyTrades) * 100" [style.background]="dailyTrades < maxDailyTrades ? 'linear-gradient(90deg, var(--accent), #818cf8)' : 'linear-gradient(90deg, #f59e0b, #ef4444)'"></div>
+          </div>
+        </div>
+
+        <div class="stat-card">
+          <div class="stat-icon plan-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" fill="currentColor" viewBox="0 0 256 256">
+              <path d="M216,40H40A16,16,0,0,0,24,56V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V56A16,16,0,0,0,216,40Zm0,160H40V56H216V200ZM184,96a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h96A8,8,0,0,1,184,96Zm0,32a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h96A8,8,0,0,1,184,128Zm0,32a8,8,0,0,1-8,8H80a8,8,0,0,1,0-16h96A8,8,0,0,1,184,160Z"/>
+            </svg>
+          </div>
+          <div class="stat-info">
+            <span class="stat-label">Plan Adherence</span>
+            <span class="stat-value">{{ planAdherence }}%</span>
+          </div>
+          <div class="stat-track">
+            <div class="stat-fill" [style.width.%]="planAdherence" [style.background]="planAdherence >= 70 ? 'linear-gradient(90deg, var(--accent), var(--green))' : 'linear-gradient(90deg, #f59e0b, #ef4444)'"></div>
+          </div>
+        </div>
+
+        <div class="stat-card">
+          <div class="stat-icon streak-icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" fill="currentColor" viewBox="0 0 256 256">
+              <path d="M128,160a16,16,0,1,1-16-16A16,16,0,0,1,128,160ZM247.37,87.67a8,8,0,0,0-7-4.19H191.75l18.28-41.61a8,8,0,0,0-13.91-7.89L172.4,88H96.08L66.74,33.28a8,8,0,0,0-13.83,8.08L68.68,83.48H15.58a8,8,0,0,0-7,4.19,8,8,0,0,0,.07,8.14L49.91,168,22.15,209.82a8,8,0,0,0,6.56,12.18H227.29a8,8,0,0,0,6.56-12.18L206.09,168l41.22-72.19A8,8,0,0,0,247.37,87.67ZM174.23,200H81.77l12.08-24h68.3Zm29.14-56L174.23,200H192l20.11-35.2Zm-150.48,0L64,200H81.77l-29.14-56Zm108.94-40-10.24,20H114.41l-10.24-20ZM70.24,96l16,32H169.77l16-32Z"/>
+            </svg>
+          </div>
+          <div class="stat-info">
+            <span class="stat-label">Consecutive Wins</span>
+            <span class="stat-value">{{ consecutiveWins }}<span class="stat-limit"> trades</span></span>
+          </div>
+          <div class="stat-track">
+            <div class="stat-fill" [style.width.%]="Math.min((consecutiveWins / 10) * 100, 100)" style="background: linear-gradient(90deg, var(--green), #34d399)"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== MENTOR STATS FOOTER ===== -->
+    <section class="mentor-stats-section">
+      <h2 class="section-title">Mentor Performance</h2>
+      <div class="mentor-stats-grid">
+        <div class="mentor-stat-card">
+          <span class="mentor-stat-value">{{ mentorStats.totalAnalyses }}</span>
+          <span class="mentor-stat-label">Total Analyses</span>
+        </div>
+        <div class="mentor-stat-card">
+          <span class="mentor-stat-value">{{ mentorStats.approvedRate }}%</span>
+          <span class="mentor-stat-label">Approval Rate</span>
+        </div>
+        <div class="mentor-stat-card">
+          <span class="mentor-stat-value">{{ mentorStats.avgWinRate }}%</span>
+          <span class="mentor-stat-label">Avg Win Rate</span>
+        </div>
+        <div class="mentor-stat-card">
+          <div class="streak-display">
+            <span class="mentor-stat-value">{{ mentorStats.streaks.current }}</span>
+            <span class="streak-best">Best: {{ mentorStats.streaks.best }}</span>
+          </div>
+          <span class="mentor-stat-label">Current Streak</span>
+        </div>
+      </div>
+    </section>
+
+  </div>
+</div>

@@ -1,0 +1,177 @@
+import { Injectable } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { Observable, BehaviorSubject } from 'rxjs';
+import { tap } from 'rxjs/operators';
+import { Router } from '@angular/router';
+
+export interface AiConfigResponse {
+  provider: string;
+  apiKey: string;
+  hasApiKey: boolean;
+  role?: {
+    id: number;
+    name: string;
+    type: string;
+  } | null;
+}
+
+@Injectable({
+  providedIn: 'root'
+})
+export class AuthService {
+
+  private apiUrl = 'http://localhost:1337/api'; // Assuming Strapi runs on default port
+
+  // BehaviorSubject za pracenje account_type stanja – init from localStorage
+  private accountTypeSubject = new BehaviorSubject<string>(
+    localStorage.getItem('account_type') || 'all'
+  );
+  public accountType$ = this.accountTypeSubject.asObservable();
+
+  // BehaviorSubject za korisničku ulogu
+  private userRoleSubject = new BehaviorSubject<string>(
+    localStorage.getItem('user_role') || 'authenticated'
+  );
+  public userRole$ = this.userRoleSubject.asObservable();
+
+  constructor(private http: HttpClient, private router: Router) {
+    // Pokrećemo async potvrdu sa servera, ali localStorage već drži poslednju vrednost
+    this.loadInitialAccountType();
+  }
+
+  register(userData: any): Observable<any> {
+    return this.http.post(`${this.apiUrl}/auth/local/register`, userData);
+  }
+
+  login(credentials: any): Observable<any> {
+    return this.http.post(`${this.apiUrl}/auth/local`, credentials).pipe(
+      tap((response: any) => {
+        this.storeToken(response.jwt);
+        // Posle logovanja, učitaj account_type sa servera
+        this.loadAccountTypeFromServer();
+      })
+    );
+  }
+
+  logout(): void {
+    this.removeToken();
+    localStorage.removeItem('account_type');
+    localStorage.removeItem('user_role');
+    this.accountTypeSubject.next('all');
+    this.userRoleSubject.next('authenticated');
+    this.router.navigate(['/login']);
+  }
+
+  getToken(): string | null {
+    return localStorage.getItem('jwt_token');
+  }
+
+  isLoggedIn(): boolean {
+    return !!this.getToken();
+  }
+
+  /** Proverava da li je korisnik Super Admin */
+  isSuperAdmin(): boolean {
+    return this.userRoleSubject.getValue() === 'super-admin';
+  }
+
+  /** Vraća trenutnu ulogu korisnika */
+  getCurrentRole(): string {
+    return this.userRoleSubject.getValue();
+  }
+
+  getCurrentUser(): Observable<any> {
+    // Koristimo custom endpoint /api/user-settings/me umesto Strapi-jevog /api/users/me
+    // jer Strapi v5 sanitize output za /users/me uklanja sve custom field-ove
+    // (trading_provider, account_type, ai_provider, itd.)
+    return this.http.get(`${this.apiUrl}/user-settings/me`).pipe(
+      tap((user: any) => {
+        if (user && user.account_type) {
+          // Only update if value actually changed to avoid infinite re-triggers
+          const currentVal = this.accountTypeSubject.getValue();
+          if (user.account_type !== currentVal) {
+            this.accountTypeSubject.next(user.account_type);
+            localStorage.setItem('account_type', user.account_type);
+          }
+        }
+        // Also store role from the response
+        if (user && user.role && user.role.type) {
+          this.userRoleSubject.next(user.role.type);
+          localStorage.setItem('user_role', user.role.type);
+        }
+      })
+    );
+  }
+
+  getCurrentAccountType(): string {
+    return this.accountTypeSubject.getValue();
+  }
+
+  updateProfile(userData: any): Observable<any> {
+    const previousValue = this.accountTypeSubject.getValue();
+    
+    // Optimistički ažuriraj lokalni state + localStorage
+    if (userData.account_type) {
+      this.accountTypeSubject.next(userData.account_type);
+      localStorage.setItem('account_type', userData.account_type);
+    }
+
+    return this.http.put(`${this.apiUrl}/user-settings/me`, userData).pipe(
+      tap({
+        next: () => {
+        },
+        error: (err) => {
+          // Ako je zahtev neuspešan, vrati staru vrednost
+          console.error('Failed to update profile:', err);
+          this.accountTypeSubject.next(previousValue);
+          localStorage.setItem('account_type', previousValue);
+        }
+      })
+    );
+  }
+
+  /** Vraca AI konfiguraciju (provider + dekriptovani apiKey) sa backenda */
+  getAiConfig(): Observable<AiConfigResponse> {
+    console.log('[AuthService] Fetching AI config from backend...');
+    return this.http.get<AiConfigResponse>(`${this.apiUrl}/ai-config/me`).pipe(
+      tap({
+        next: (config) => {
+          console.log('[AuthService] AI config response:', { ...config, apiKey: config.apiKey ? `***${config.apiKey.slice(-4)}` : '(empty)' });
+          // Store user role from the response
+          if (config.role && config.role.type) {
+            const roleType = config.role.type;
+            this.userRoleSubject.next(roleType);
+            localStorage.setItem('user_role', roleType);
+          }
+        },
+        error: (err) => console.error('[AuthService] Failed to fetch AI config:', err)
+      })
+    );
+  }
+
+  private loadAccountTypeFromServer(): void {
+    this.getCurrentUser().subscribe({
+      next: () => {
+        // Role and account_type are now handled inside getCurrentUser() tap
+      },
+      error: () => {
+        // Ako ne možemo da dobijemo podatke, zadrži trenutnu vrednost
+        console.warn('Could not load account_type from server, keeping current value');
+      }
+    });
+  }
+
+  private loadInitialAccountType(): void {
+    if (this.isLoggedIn()) {
+      this.loadAccountTypeFromServer();
+    }
+  }
+
+  private storeToken(token: string): void {
+    localStorage.setItem('jwt_token', token);
+  }
+
+  private removeToken(): void {
+    localStorage.removeItem('jwt_token');
+  }
+}
