@@ -48,10 +48,15 @@ export default {
         where: { id: dbUser.role }
       });
 
+      // Check if user is the app owner by comparing email with env variable
+      const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+      const isOwner = ownerEmail ? dbUser.email === ownerEmail : false;
+
       return {
         provider: dbUser.ai_provider || 'gemini',
         apiKey: decryptedApiKey,
         hasApiKey: !!dbUser.ai_api_key,
+        isOwner,
         role: role ? {
           id: role.id,
           name: role.name,

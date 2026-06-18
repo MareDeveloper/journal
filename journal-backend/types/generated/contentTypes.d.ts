@@ -602,6 +602,33 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
   };
 }
 
+export interface ApiTradingPlanTradingPlan extends Struct.CollectionTypeSchema {
+  collectionName: 'trading_plans';
+  info: {
+    displayName: 'Trading Plan';
+    pluralName: 'trading-plans';
+    singularName: 'trading-plan';
+  };
+  options: {
+    draftAndPublish: false;
+  };
+  attributes: {
+    createdAt: Schema.Attribute.DateTime;
+    createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    locale: Schema.Attribute.String & Schema.Attribute.Private;
+    localizations: Schema.Attribute.Relation<
+      'oneToMany',
+      'api::trading-plan.trading-plan'
+    > &
+      Schema.Attribute.Private;
+    publishedAt: Schema.Attribute.DateTime;
+    updatedAt: Schema.Attribute.DateTime;
+    updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+  };
+}
+
 export interface PluginContentReleasesRelease
   extends Struct.CollectionTypeSchema {
   collectionName: 'strapi_releases';
@@ -1101,6 +1128,7 @@ export interface PluginUsersPermissionsUser
     >;
     tags: Schema.Attribute.Relation<'oneToMany', 'api::tag.tag'>;
     trades: Schema.Attribute.Relation<'oneToMany', 'api::trade.trade'>;
+    trading_plan: Schema.Attribute.JSON;
     trading_provider: Schema.Attribute.Enumeration<['None', 'Capital']> &
       Schema.Attribute.DefaultTo<'None'>;
     updatedAt: Schema.Attribute.DateTime;
@@ -1130,6 +1158,7 @@ declare module '@strapi/strapi' {
       'api::agent.agent': ApiAgentAgent;
       'api::tag.tag': ApiTagTag;
       'api::trade.trade': ApiTradeTrade;
+      'api::trading-plan.trading-plan': ApiTradingPlanTradingPlan;
       'plugin::content-releases.release': PluginContentReleasesRelease;
       'plugin::content-releases.release-action': PluginContentReleasesReleaseAction;
       'plugin::i18n.locale': PluginI18NLocale;

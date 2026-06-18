@@ -62,6 +62,7 @@ interface AgentResponse {
 
 /**
  * Get the user's AI configuration (provider + API key)
+ * Falls back to the app owner's config if the user doesn't have their own.
  */
 async function getUserAiConfig(strapi: any, userId: number): Promise<{ provider: string; apiKey: string }> {
   const { decrypt } = await import('../../../utils/encryption.js');
@@ -74,18 +75,43 @@ async function getUserAiConfig(strapi: any, userId: number): Promise<{ provider:
     throw new Error('User not found');
   }
 
-  let apiKey = '';
-  if (dbUser.ai_api_key) {
+  // Helper to decrypt a value
+  const decryptValue = (val: string): string => {
     try {
-      apiKey = decrypt(dbUser.ai_api_key);
+      return decrypt(val);
     } catch {
-      apiKey = dbUser.ai_api_key;
+      return val;
+    }
+  };
+
+  // 1. Check if the current user has their own AI config
+  if (dbUser.ai_api_key) {
+    return {
+      provider: dbUser.ai_provider || 'gemini',
+      apiKey: decryptValue(dbUser.ai_api_key),
+    };
+  }
+
+  // 2. Fall back to the app owner's AI config (global/shared)
+  const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+  if (ownerEmail) {
+    const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { email: ownerEmail },
+    });
+
+    if (ownerUser?.ai_api_key) {
+      strapi.log.info(`[Agent] Using owner's AI config as fallback for user ${userId}`);
+      return {
+        provider: ownerUser.ai_provider || 'gemini',
+        apiKey: decryptValue(ownerUser.ai_api_key),
+      };
     }
   }
 
+  // 3. No config found at all
   return {
     provider: dbUser.ai_provider || 'gemini',
-    apiKey,
+    apiKey: '',
   };
 }
 
@@ -213,8 +239,10 @@ function parseLLMResponse(rawText: string): AgentResponse {
 }
 
 // ================================================
-// PUBLIC API
+// PUBLIC API — exported for use in other modules
 // ================================================
+
+export { getUserAiConfig, callLLM };
 
 /**
  * Main entry point: analyze with the AI agent

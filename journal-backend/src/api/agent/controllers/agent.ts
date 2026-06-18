@@ -52,13 +52,36 @@ export default ({ strapi }) => ({
         userId = parseInt(user.id, 10);
       } else {
         // Fallback: find by documentId
-        const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
           where: { documentId: user.id },
         });
-        if (!dbUser) {
+        if (!userByDocId) {
           return ctx.notFound('User not found');
         }
-        userId = dbUser.id;
+        userId = userByDocId.id;
+      }
+
+      // Check if user has Capital.com API credentials configured
+      const userWithCredentials = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: userId },
+      });
+
+      const hasBrokerCredentials = userWithCredentials &&
+        userWithCredentials.trading_provider === 'Capital' &&
+        userWithCredentials.api_key &&
+        userWithCredentials.api_identifier &&
+        userWithCredentials.api_password;
+
+      if (!hasBrokerCredentials) {
+        return {
+          analysis: 'I understand your question, but before we begin, please configure your **Broker Settings** first.\n\n👉 [Go to Settings → Broker Settings](/journal/settings)\n\nYou need to add your Capital.com API credentials so I can access live market data and analyze your trades.',
+          setupValidity: null,
+          calculatedRiskPercentage: null,
+          technicalSummary: null,
+          mentorFeedback: null,
+          actionItems: ['Configure your Broker API credentials in Settings', 'Add your Capital.com API Key, Email, and Password'],
+          setupData: null,
+        };
       }
 
       const result = await analyzeWithAgent(strapi, {

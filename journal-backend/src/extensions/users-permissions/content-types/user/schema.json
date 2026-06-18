@@ -113,6 +113,10 @@
     "mentor_setup_evaluations": {
       "type": "text",
       "private": false
+    },
+    "trading_plan": {
+      "type": "json",
+      "private": false
     }
   }
 }

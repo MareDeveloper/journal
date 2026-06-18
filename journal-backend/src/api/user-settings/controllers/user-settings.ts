@@ -36,10 +36,15 @@ export default {
       // Remove sensitive fields before returning
       const { api_key, api_identifier, api_password, ai_api_key, password, resetPasswordToken, confirmationToken, ...safeUser } = dbUser;
 
+      // Check if user is the app owner
+      const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+      const isOwner = ownerEmail ? dbUser.email === ownerEmail : false;
+
       return {
         ...safeUser,
         hasApiKey: !!dbUser.ai_api_key,
         hasAiApiKey: !!dbUser.ai_api_key,
+        isOwner,
         role: dbUser.role ? {
           id: dbUser.role.id,
           name: dbUser.role.name,
@@ -72,6 +77,39 @@ export default {
 
     if (Object.keys(updateData).length === 0) {
       return ctx.badRequest('No valid fields to update');
+    }
+
+    // ======================================
+    // PROTECT AI SETTINGS — only the app owner (email from .env) can update AI fields
+    // ======================================
+    const hasAiUpdate = ai_provider !== undefined || ai_api_key !== undefined;
+    if (hasAiUpdate) {
+      // Resolve numeric ID to check the user's email
+      let idForCheck: number;
+      if (typeof user.id === 'number') {
+        idForCheck = user.id;
+      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
+        idForCheck = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id }
+        });
+        if (!userByDocId) {
+          return ctx.notFound('User not found');
+        }
+        idForCheck = userByDocId.id;
+      }
+
+      const dbUserCheck = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: idForCheck }
+      });
+
+      const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+      const isOwner = ownerEmail ? dbUserCheck?.email === ownerEmail : false;
+
+      if (!isOwner) {
+        return ctx.forbidden('Only the app owner can update AI settings');
+      }
     }
 
     // Encrypt sensitive fields manually since strapi.db.query() bypasses lifecycle hooks
@@ -121,3 +159,4 @@ export default {
     }
   },
 };
+

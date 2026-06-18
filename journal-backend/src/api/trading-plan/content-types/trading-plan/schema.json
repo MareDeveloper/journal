@@ -1,0 +1,14 @@
+{
+  "kind": "collectionType",
+  "collectionName": "trading_plans",
+  "info": {
+    "singularName": "trading-plan",
+    "pluralName": "trading-plans",
+    "displayName": "Trading Plan"
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {}
+}

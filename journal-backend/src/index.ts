@@ -106,6 +106,11 @@ export default {
         'api::tag.tag.findOne',
         'api::tag.tag.update',
         'api::tag.tag.delete',
+        'api::trading-plan.trading-plan.getMine',
+        'api::trading-plan.trading-plan.get-mine',
+        'api::trading-plan.trading-plan.saveMine',
+        'api::trading-plan.trading-plan.save-mine',
+        'api::trading-plan.trading-plan.analyze',
       ];
 
       for (const action of permissionsToGrant) {
