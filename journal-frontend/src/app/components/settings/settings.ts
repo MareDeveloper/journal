@@ -17,8 +17,8 @@ export class Settings implements OnInit {
   user: any = {};
   activeSection: string = 'profile';
   
-  // Super admin check
-  isSuperAdmin: boolean = false;
+  // Super admin / owner check
+  isOwner: boolean = false;
 
   // Broker Settings
   trading_provider: string = 'None';
@@ -48,7 +48,7 @@ export class Settings implements OnInit {
   ) {}
 
   ngOnInit() {
-    this.isSuperAdmin = this.authService.isSuperAdmin();
+    this.isOwner = this.authService.isOwner();
     this.loadUserProfile();
     this.themeMode = this.themeService.currentMode;
     this.updateIsDark();
@@ -82,8 +82,8 @@ export class Settings implements OnInit {
         // Fetch AI config to check role and API key status
         this.authService.getAiConfig().subscribe({
           next: (config) => {
-            // Update super admin flag from ai-config response
-            this.isSuperAdmin = this.authService.isSuperAdmin();
+            // Update owner flag from ai-config response
+            this.isOwner = this.authService.isOwner();
             this.hasAiApiKey = config.hasApiKey;
             this.ai_provider = config.provider || this.ai_provider;
             // Update placeholder to show if key is already stored
@@ -101,8 +101,8 @@ export class Settings implements OnInit {
   }
 
   setSection(section: string) {
-    // Only allow AI section if user is super admin
-    if (section === 'ai' && !this.isSuperAdmin) {
+    // Only allow AI section if user is the owner
+    if (section === 'ai' && !this.isOwner) {
       return;
     }
     this.activeSection = section;

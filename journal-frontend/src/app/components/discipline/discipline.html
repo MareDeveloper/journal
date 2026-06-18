@@ -3,70 +3,264 @@
         <navbar title="Trading Plan & Rules"></navbar>
         <div class="content-wrapper">
             
-            <div class="section-header">
-                <h1>Trading Journal</h1>
+            <!-- ========== SAVE INDICATOR ========== -->
+            <div class="save-indicator" *ngIf="isSaving">
+                <i class="fa-solid fa-spinner fa-spin"></i> Saving...
             </div>
 
-            <!-- Pre-trade Checklist -->
+            <!-- ========== PRE-TRADE CHECKLIST ========== -->
+            <div class="section-header">
+                <h1>Trading Plan</h1>
+            </div>
+
             <h2 class="section-title">Pre-trade Checklist</h2>
             <div class="checklist-container">
-                <label class="checklist-item">
-                    <input type="checkbox" checked>
-                    <p>Is the trend confirmed?</p>
-                </label>
-                <label class="checklist-item">
-                    <input type="checkbox" checked>
-                    <p>Risk/Reward minimum 1:2?</p>
-                </label>
-                <label class="checklist-item">
-                    <input type="checkbox" checked>
-                    <p>News Checked?</p>
-                </label>
+                <div class="checklist-item" *ngFor="let item of plan.checklistItems; let i = index">
+                    <input type="checkbox" [checked]="item.checked" (change)="toggleChecklistItem(i)">
+                    <p [class.checked-text]="item.checked">{{ item.text }}</p>
+                    <button class="btn-icon btn-remove" (click)="removeChecklistItem(i)" title="Remove">
+                        <i class="fa-solid fa-xmark"></i>
+                    </button>
+                </div>
+
+                <!-- Empty state -->
+                <div class="empty-state" *ngIf="plan.checklistItems.length === 0">
+                    <p>No checklist items yet. Add your first pre-trade rule below.</p>
+                </div>
+
+                <!-- Add new item -->
+                <div class="checklist-add">
+                    <input
+                        type="text"
+                        [(ngModel)]="newChecklistText"
+                        (keyup.enter)="addChecklistItem()"
+                        placeholder="Add a pre-check rule..."
+                        class="add-input"
+                    >
+                    <button class="btn-add" (click)="addChecklistItem()" [disabled]="!newChecklistText.trim()">
+                        <i class="fa-solid fa-plus"></i> Add
+                    </button>
+                </div>
             </div>
 
-            <!-- Strategies -->
+            <!-- ========== STRATEGIES & RULES ========== -->
             <h2 class="section-title">Strategies & Rules</h2>
-            <div class="strategy-tags">
-                <div class="strategy-tag">Breakout</div>
-                <div class="strategy-tag">Pullback</div>
-                <div class="strategy-tag">Consolidation</div>
+
+            <!-- Tags -->
+            <div class="tags-section">
+                <div class="tags-header">
+                    <h3>Tags</h3>
+                    <button class="btn-sm" (click)="showAddTagInput = !showAddTagInput">
+                        <i class="fa-solid fa-tag"></i> {{ showAddTagInput ? 'Cancel' : 'Add Tag' }}
+                    </button>
+                </div>
+
+                <div class="tag-input-row" *ngIf="showAddTagInput">
+                    <input
+                        type="text"
+                        [(ngModel)]="newTagName"
+                        (keyup.enter)="addTag()"
+                        placeholder="Tag name..."
+                        class="add-input"
+                    >
+                    <button class="btn-add-sm" (click)="addTag()" [disabled]="!newTagName.trim()">
+                        <i class="fa-solid fa-check"></i>
+                    </button>
+                </div>
+
+                <div class="strategy-tags" *ngIf="plan.tags.length > 0">
+                    <div class="strategy-tag" *ngFor="let tag of plan.tags; let i = index">
+                        {{ tag.name }}
+                        <button class="tag-remove" (click)="removeTag(i)" title="Remove tag">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
+                    </div>
+                </div>
+                <p class="text-hint" *ngIf="plan.tags.length === 0">No tags yet. Tags help categorize your strategies.</p>
             </div>
 
+            <!-- Strategy Cards -->
             <div class="strategy-cards">
-                <!-- Card 1 -->
-                <div class="strategy-card">
+                <div class="strategy-card" *ngFor="let strategy of plan.strategies; let i = index">
                     <div class="card-text">
-                        <p class="card-title">Breakout</p>
-                        <p class="card-desc">Trade opens when price breaks a resistance or support level with increased volume.</p>
+                        <button class="card-delete-btn" (click)="deleteStrategy(i); $event.stopPropagation()" title="Delete strategy">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
+                        <p class="card-title">{{ strategy.title }}</p>
+                        <p class="card-desc">{{ strategy.description || 'No description' }}</p>
+                        <div class="card-tags" *ngIf="getTagNamesForStrategy(strategy).length > 0">
+                            <span class="mini-tag" *ngFor="let tagName of getTagNamesForStrategy(strategy)">{{ tagName }}</span>
+                        </div>
+                        <div class="card-actions">
+                            <button class="btn-icon-sm" (click)="openEditStrategyForm(strategy)" title="Edit">
+                                <i class="fa-solid fa-pen"></i>
+                            </button>
+                            <button class="btn-icon-sm btn-remove" (click)="deleteStrategy(i)" title="Delete">
+                                <i class="fa-solid fa-trash-can"></i>
+                            </button>
+                        </div>
                     </div>
-                    <div class="card-image" style="background-image: url('https://lh3.googleusercontent.com/aida-public/AB6AXuCqPBYShavnZUdM1NtZL9wenIp5q9PbuMWjkcwc0pss08nYpP3vfKtYQBbbmGnligYxthjfvewpOhMT3plwkeibIP0qoSoic6hqCF3Dr4yYJBG1Z4A-0PKQ-nunDzC9UvHWsAusKf76S61l7t_xPLP-SuMK4_h4cBJC0ZPwNS7noowwg7UH1_W9fjHwvtJbeVxorrsQU2r1Q_m4aDvlgIatZKadjIwjf_7v8OvhY-OXRGloZYXFUkgvuszAW5YZXzrPB4SqUqqfcKk');"></div>
+                    <div class="card-image" *ngIf="strategy.imageUrl" [style.background-image]="'url(' + strategy.imageUrl + ')'"></div>
+                    <div class="card-image card-image-placeholder" *ngIf="!strategy.imageUrl">
+                        <i class="fa-solid fa-image"></i>
+                    </div>
                 </div>
 
-                <!-- Card 2 -->
-                <div class="strategy-card">
-                    <div class="card-text">
-                        <p class="card-title">Pullback</p>
-                        <p class="card-desc">Trade opens after price pulls back to a previously broken level, now acting as support/resistance.</p>
-                    </div>
-                    <div class="card-image" style="background-image: url('https://lh3.googleusercontent.com/aida-public/AB6AXuAXWNFTI7XXTO7LoMlSAW5cB5-axqlVwwL-w4UhPY5Ch01aqZ9oBY9Y35-dJu8Zdx_ov8pgcX-MnZugdFwNxLydhZtH9h6BE6hidNFiZWX7ACrI11ZrffuuTSecGZZMgFfS06KQxhx4ZKOcDamBcrJl1cSbZKpTfVK9HlFFfRtTw67GnKZV4_DLJ0tS1uu8xlem3B_8fbCz1KQkDYvpx9ed89PzkKp6eqjma6Z2JMPNWfeHItyFR90zPq1p80E6f26O4JsKUEq9010');"></div>
+                <div class="empty-state" *ngIf="plan.strategies.length === 0">
+                    <p>No strategies yet. Click the button below to add your first strategy.</p>
                 </div>
 
-                <!-- Card 3 -->
-                <div class="strategy-card">
-                    <div class="card-text">
-                        <p class="card-title">Consolidation</p>
-                        <p class="card-desc">Trade opens within a narrow price range, anticipating a breakout in the direction of the prior trend.</p>
-                    </div>
-                    <div class="card-image" style="background-image: url('https://lh3.googleusercontent.com/aida-public/AB6AXuCQ1fZboL6jeSFUzn8eeEzZ37qCsn15kMNmmB31OPL9aCeQNW1Y49Lh8Q4et_qOvej7sMeOkWp0tBTGaeBwJK0b6F7sq6Z4Mn7n7DSAotTAZ381ZlvQxEOpPXd_6O9Xuza8nmUbAFTAKANEenwrTow86t-WC1a6uiRQf7aVoqTLahit4oPfE4P8qPy3oedq6RzJcO7q-7mjOYPIPm-pfNGFnt9ujwv-_2kUidAvugoHm4kUShqXazvfFob86nN9iEOsPa2oViwLIYY');"></div>
-                </div>
+                <!-- Add Strategy Button -->
+                <button class="btn-add-strategy" (click)="openNewStrategyForm()">
+                    <i class="fa-solid fa-plus"></i> Add Strategy
+                </button>
             </div>
 
-            <button class="btn-verify">
-                <i class="fa-solid fa-wand-magic-sparkles"></i>
-                Gemini AI Check
+            <!-- ========== AI ANALYZE BUTTON ========== -->
+            <button class="btn-verify" (click)="analyzePlan()" [disabled]="isAnalyzing || !canAnalyze">
+                <i class="fa-solid" [class.fa-wand-magic-sparkles]="!isAnalyzing" [class.fa-spinner]="isAnalyzing" [class.fa-spin]="isAnalyzing"></i>
+                {{ isAnalyzing ? 'Analyzing...' : 'AI Analyze Plan' }}
             </button>
+            <p class="text-hint" *ngIf="!canAnalyze">Add checklist items or strategies to enable AI analysis.</p>
 
         </div>
     </div>
-</div>
 
+    <!-- ========== STRATEGY FORM MODAL ========== -->
+    <div class="modal-overlay" *ngIf="showStrategyForm" (click)="closeStrategyForm()">
+        <div class="modal-panel" (click)="$event.stopPropagation()">
+            <div class="modal-header">
+                <h3>{{ editingStrategy ? 'Edit Strategy' : 'New Strategy' }}</h3>
+                <button class="btn-close-modal" (click)="closeStrategyForm()">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+
+            <div class="modal-body">
+                <div class="form-group">
+                    <label>Title *</label>
+                    <input type="text" [(ngModel)]="strategyFormTitle" placeholder="e.g. Breakout" class="add-input">
+                </div>
+
+                <div class="form-group">
+                    <label>Description</label>
+                    <textarea [(ngModel)]="strategyFormDesc" placeholder="Describe your strategy..." rows="3" class="add-input"></textarea>
+                </div>
+
+                <!-- Tag selection -->
+                <div class="form-group" *ngIf="plan.tags.length > 0">
+                    <label>Tags</label>
+                    <div class="tag-selector">
+                        <button
+                            class="tag-option"
+                            *ngFor="let tag of plan.tags"
+                            [class.selected]="strategyFormTagIds.includes(tag.id)"
+                            (click)="toggleStrategyTag(tag.id)"
+                        >
+                            {{ tag.name }}
+                            <i class="fa-solid" [class.fa-check-circle]="strategyFormTagIds.includes(tag.id)" [class.fa-circle]="!strategyFormTagIds.includes(tag.id)"></i>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Image upload -->
+                <div class="form-group">
+                    <label>Image (optional, max 2MB)</label>
+                    <div class="image-upload-area" *ngIf="!strategyFormImagePreview && !strategyFormImageUrl">
+                        <input type="file" accept="image/*" (change)="onStrategyImageSelected($event)" id="strategy-image-input" hidden>
+                        <label for="strategy-image-input" class="upload-label">
+                            <i class="fa-solid fa-cloud-arrow-up"></i>
+                            <span>Click to upload</span>
+                        </label>
+                    </div>
+
+                    <div class="image-preview" *ngIf="strategyFormImagePreview || strategyFormImageUrl">
+                        <img [src]="strategyFormImagePreview || strategyFormImageUrl" alt="Strategy image">
+                        <button class="btn-remove-image" (click)="removeSelectedImage()">
+                            <i class="fa-solid fa-xmark"></i>
+                        </button>
+                    </div>
+
+                    <p class="text-error" *ngIf="uploadError">{{ uploadError }}</p>
+                </div>
+            </div>
+
+            <div class="modal-footer">
+                <button class="btn-cancel" (click)="closeStrategyForm()">Cancel</button>
+                <button class="btn-save" (click)="saveStrategy()" [disabled]="!strategyFormTitle.trim() || isUploading">
+                    <i class="fa-solid fa-spinner fa-spin" *ngIf="isUploading"></i>
+                    {{ isUploading ? 'Uploading...' : (editingStrategy ? 'Update' : 'Add Strategy') }}
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ========== AI ANALYSIS RESULT MODAL ========== -->
+    <div class="modal-overlay" *ngIf="showAnalysis && analysisResult" (click)="closeAnalysis()">
+        <div class="modal-panel analysis-panel" (click)="$event.stopPropagation()">
+            <div class="modal-header">
+                <h3>Plan Analysis</h3>
+                <button class="btn-close-modal" (click)="closeAnalysis()">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+
+            <div class="modal-body analysis-body">
+                <!-- Score -->
+                <div class="analysis-score">
+                    <div class="score-circle" [style.--score-color]="analysisResult.score >= 70 ? 'var(--green)' : analysisResult.score >= 40 ? 'var(--accent)' : 'var(--red)'">
+                        <span class="score-value">{{ analysisResult.score }}</span>
+                        <span class="score-label">/100</span>
+                    </div>
+                    <p class="score-text">{{ analysisResult.overallAssessment }}</p>
+                </div>
+
+                <div class="analysis-sections">
+                    <!-- Strengths -->
+                    <div class="analysis-section" *ngIf="analysisResult.strengths.length">
+                        <h4><i class="fa-solid fa-thumbs-up" style="color: var(--green)"></i> Strengths</h4>
+                        <ul>
+                            <li *ngFor="let item of analysisResult.strengths">{{ item }}</li>
+                        </ul>
+                    </div>
+
+                    <!-- Weaknesses -->
+
+                    <div class="analysis-section" *ngIf="analysisResult.weaknesses.length">
+                        <h4><i class="fa-solid fa-thumbs-down" style="color: var(--red)"></i> Areas to Improve</h4>
+                        <ul>
+                            <li *ngFor="let item of analysisResult.weaknesses">{{ item }}</li>
+                        </ul>
+                    </div>
+
+                    <!-- Checklist suggestions -->
+
+                    <div class="analysis-section" *ngIf="analysisResult.checklistSuggestions.length">
+                        <h4><i class="fa-solid fa-list-check" style="color: var(--accent)"></i> Checklist Suggestions</h4>
+                        <ul>
+                            <li *ngFor="let item of analysisResult.checklistSuggestions">{{ item }}</li>
+                        </ul>
+                    </div>
+
+                    <!-- Strategy suggestions -->
+                    <div class="analysis-section" *ngIf="analysisResult.strategySuggestions.length">
+                        <h4><i class="fa-solid fa-lightbulb" style="color: var(--accent)"></i> Strategy Suggestions</h4>
+                        <ul>
+                            <li *ngFor="let item of analysisResult.strategySuggestions">{{ item }}</li>
+                        </ul>
+                    </div>
+                    <div class="analysis-section" *ngIf="analysisResult.missingElements.length">
+                        <h4><i class="fa-solid fa-triangle-exclamation" style="color: #f59e0b"></i> Missing Elements</h4>
+                        <ul>
+                            <li *ngFor="let item of analysisResult.missingElements">{{ item }}</li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-footer">
+                <button class="btn-cancel" (click)="closeAnalysis()">Close</button>
+            </div>
+        </div>
+    </div>
+</div>

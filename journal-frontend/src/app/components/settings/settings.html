@@ -7,7 +7,7 @@
             <label for="mobile-section-select">Section</label>
             <select id="mobile-section-select" [ngModel]="activeSection" (ngModelChange)="setSection($event)" class="settings-input">
                 <option value="profile">Profile</option>
-                <option value="ai" *ngIf="isSuperAdmin">AI Settings</option>
+                <option value="ai" *ngIf="isOwner">AI Settings</option>
                 <option value="trading">Trading Settings</option>
                 <option value="appearance">Appearance</option>
             </select>
@@ -22,7 +22,7 @@
                     </svg>
                     <span>Broker Settings</span>
                 </div>
-                <div class="menu-item" *ngIf="isSuperAdmin" [class.active]="activeSection === 'ai'" (click)="setSection('ai')">
+                <div class="menu-item" *ngIf="isOwner" [class.active]="activeSection === 'ai'" (click)="setSection('ai')">
                     <svg xmlns="http://www.w3.org/2000/svg" fill="currentColor" viewBox="0 0 256 256">
                         <path d="M200,48H136V16a8,8,0,0,0-16,0V48H56A32,32,0,0,0,24,80V192a32,32,0,0,0,32,32H200a32,32,0,0,0,32-32V80A32,32,0,0,0,200,48ZM172,96a12,12,0,1,1-12,12A12,12,0,0,1,172,96ZM96,184H80a16,16,0,0,1,0-32H96ZM84,120a12,12,0,1,1,12-12A12,12,0,0,1,84,120Zm60,64H112V152h32Zm32,0H160V152h16a16,16,0,0,1,0,32Z"></path>
                     </svg>

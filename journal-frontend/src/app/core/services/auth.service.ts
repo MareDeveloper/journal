@@ -8,6 +8,7 @@ export interface AiConfigResponse {
   provider: string;
   apiKey: string;
   hasApiKey: boolean;
+  isOwner?: boolean;
   role?: {
     id: number;
     name: string;
@@ -34,6 +35,12 @@ export class AuthService {
   );
   public userRole$ = this.userRoleSubject.asObservable();
 
+  // BehaviorSubject za owner status
+  private isOwnerSubject = new BehaviorSubject<boolean>(
+    localStorage.getItem('is_owner') === 'true'
+  );
+  public isOwner$ = this.isOwnerSubject.asObservable();
+
   constructor(private http: HttpClient, private router: Router) {
     // Pokrećemo async potvrdu sa servera, ali localStorage već drži poslednju vrednost
     this.loadInitialAccountType();
@@ -54,11 +61,19 @@ export class AuthService {
   }
 
   logout(): void {
-    this.removeToken();
+    // Clear ALL app-related localStorage items
+    localStorage.removeItem('jwt_token');
     localStorage.removeItem('account_type');
     localStorage.removeItem('user_role');
+    localStorage.removeItem('is_owner');
+    localStorage.removeItem('mentor_trading_style');
+    localStorage.removeItem('journal_theme_mode');
+
+    // Reset all BehaviorSubjects
     this.accountTypeSubject.next('all');
     this.userRoleSubject.next('authenticated');
+    this.isOwnerSubject.next(false);
+
     this.router.navigate(['/login']);
   }
 
@@ -73,6 +88,11 @@ export class AuthService {
   /** Proverava da li je korisnik Super Admin */
   isSuperAdmin(): boolean {
     return this.userRoleSubject.getValue() === 'super-admin';
+  }
+
+  /** Proverava da li je korisnik vlasnik aplikacije (owner) */
+  isOwner(): boolean {
+    return this.isOwnerSubject.getValue();
   }
 
   /** Vraća trenutnu ulogu korisnika */
@@ -98,6 +118,11 @@ export class AuthService {
         if (user && user.role && user.role.type) {
           this.userRoleSubject.next(user.role.type);
           localStorage.setItem('user_role', user.role.type);
+        }
+        // Store owner status
+        if (user && user.isOwner !== undefined) {
+          this.isOwnerSubject.next(user.isOwner);
+          localStorage.setItem('is_owner', String(user.isOwner));
         }
       })
     );
@@ -143,6 +168,11 @@ export class AuthService {
             this.userRoleSubject.next(roleType);
             localStorage.setItem('user_role', roleType);
           }
+          // Store owner status
+          if (config.isOwner !== undefined) {
+            this.isOwnerSubject.next(config.isOwner);
+            localStorage.setItem('is_owner', String(config.isOwner));
+          }
         },
         error: (err) => console.error('[AuthService] Failed to fetch AI config:', err)
       })
@@ -169,9 +199,5 @@ export class AuthService {
 
   private storeToken(token: string): void {
     localStorage.setItem('jwt_token', token);
-  }
-
-  private removeToken(): void {
-    localStorage.removeItem('jwt_token');
   }
 }
