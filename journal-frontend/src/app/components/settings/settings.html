@@ -6,7 +6,7 @@
         <div class="mobile-section-select">
             <label for="mobile-section-select">Section</label>
             <select id="mobile-section-select" [ngModel]="activeSection" (ngModelChange)="setSection($event)" class="settings-input">
-                <option value="profile">Profile</option>
+                <option value="profile">Broker Settings</option>
                 <option value="ai" *ngIf="isOwner">AI Settings</option>
                 <option value="trading">Trading Settings</option>
                 <option value="appearance">Appearance</option>

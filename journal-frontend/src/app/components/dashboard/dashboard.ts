@@ -95,9 +95,7 @@ export class Dashboard implements OnInit, OnDestroy {
 
         }
       },
-      error: (error) => {
-        console.error('Failed to load trades', error);
-      }
+      error: () => {}
     });
   }
 

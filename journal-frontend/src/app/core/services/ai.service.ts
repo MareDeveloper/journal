@@ -1,58 +1,29 @@
 import { Injectable } from '@angular/core';
-import { HttpClient, HttpHeaders } from '@angular/common/http';
-import { Observable, map, tap } from 'rxjs';
+import { HttpClient } from '@angular/common/http';
+import { Observable, map } from 'rxjs';
+import { environment } from '../../../environments/environment';
 
 export type AiProvider = 'gemini' | 'deepseek';
-
-interface GeminiRequest {
-  contents: {
-    parts: {
-      text: string;
-    }[];
-  }[];
-}
-
-interface GeminiResponse {
-  candidates: {
-    content: {
-      parts: {
-        text: string;
-      }[];
-    };
-  }[];
-}
-
-interface DeepSeekMessage {
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-}
-
-interface DeepSeekRequest {
-  model: string;
-  messages: DeepSeekMessage[];
-  thinking?: { type: string };
-  reasoning_effort?: 'high' | 'medium' | 'low';
-  stream?: boolean;
-}
-
-interface DeepSeekResponse {
-  choices: {
-    message: {
-      content: string;
-    };
-  }[];
-}
 
 export interface AiConfig {
   provider: AiProvider;
   apiKey: string;
 }
 
+/**
+ * AI Service — proxies ALL LLM calls through the backend.
+ *
+ * SECURITY: The AI API key NEVER leaves the server.
+ * All calls go to POST /api/agent/llm which runs on the server
+ * and uses the user's configured AI provider + API key.
+ */
 @Injectable({
   providedIn: 'root',
 })
 export class AiService {
-  // Default config - moze biti overridovan od strane user-a
+  private apiUrl = environment.apiUrl;
+
+  // Default config in memory (provider only — apiKey stays server-side)
   private config: AiConfig = {
     provider: 'gemini',
     apiKey: '',
@@ -60,79 +31,27 @@ export class AiService {
 
   constructor(private http: HttpClient) {}
 
-  /** Postavlja AI konfiguraciju (provider + apiKey) */
+  /** Sets the AI provider config (provider only, API key stays on server) */
   setConfig(config: AiConfig) {
-    this.config = config;
+    this.config.provider = config.provider;
   }
 
-  /** Vraca trenutnu AI konfiguraciju */
+  /** Returns the current AI configuration */
   getConfig(): AiConfig {
     return { ...this.config };
   }
 
-  /** Poziva AI model sa datim promptom i vraca tekst odgovora */
-  analyze(promptText: string): Observable<string> {
-    if (this.config.provider === 'deepseek') {
-      return this.callDeepSeek(promptText);
-    }
-    return this.callGemini(promptText);
-  }
-
-  private callGemini(promptText: string): Observable<string> {
-    const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent';
-    const apiKey = this.config.apiKey;
-
-    console.log('[AiService] callGemini - apiKey length:', apiKey?.length, 'preview:', apiKey?.substring(0, 10) + '...');
-
-    const requestBody: GeminiRequest = {
-      contents: [{
-        parts: [{ text: promptText }]
-      }]
-    };
-
-    const httpOptions = {
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey
-      }
-    };
-
-    return this.http.post<GeminiResponse>(url, requestBody, httpOptions).pipe(
-      tap({
-        next: (response) => console.log('[AiService] Gemini response received'),
-        error: (err) => console.error('[AiService] Gemini error:', err)
-      }),
-      map(response => {
-        return response.candidates[0]?.content?.parts[0]?.text || 'No response generated.';
-      })
-    );
-  }
-
-  private callDeepSeek(promptText: string): Observable<string> {
-    const url = 'https://api.deepseek.com';
-
-    const requestBody: DeepSeekRequest = {
-      model: 'deepseek-chat',
-      messages: [
-        { role: 'system', content: 'You are a professional trading coach analyzing a trader\'s journal. Provide concise, actionable insights.' },
-        { role: 'user', content: promptText }
-      ],
-      thinking: { type: 'enabled' },
-      reasoning_effort: 'high',
-      stream: false
-    };
-
-    const httpOptions = {
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${this.config.apiKey}`
-      }
-    };
-
-    return this.http.post<DeepSeekResponse>(url, requestBody, httpOptions).pipe(
-      map(response => {
-        return response.choices[0]?.message?.content || 'No response generated.';
-      })
+  /**
+   * Calls the AI model via the backend proxy.
+   * The backend handles the actual API call with the user's configured
+   * AI provider and API key — the key NEVER reaches the browser.
+   */
+  analyze(promptText: string, systemPrompt?: string): Observable<string> {
+    return this.http.post<{ content: string }>(`${this.apiUrl}/agent/llm`, {
+      systemPrompt: systemPrompt || '',
+      userPrompt: promptText,
+    }).pipe(
+      map(response => response.content)
     );
   }
 }

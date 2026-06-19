@@ -314,7 +314,7 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
         setups: this.setups,
         tradingStyle: this.tradingStyle,
       }).subscribe({
-        error: (err) => console.warn('[Mentor] Failed to persist chat data:', err),
+        error: () => {},
       });
     }
   }
@@ -338,11 +338,11 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
             this.calculateDisciplineStats(trades);
             this.cdr.detectChanges();
           },
-          error: (err) => console.warn('[Mentor] Failed to load trades for discipline stats:', err),
+          error: () => {},
         });
       },
       error: () => {
-        console.warn('[Mentor] Failed to load user settings:');
+
         this.tradeService.getTrades(1, 500, filterAccountType).subscribe({
           next: (response) => {
             const trades = response.data || [];
@@ -486,8 +486,6 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       error: (err) => {
         console.error('[Mentor] API error:', err);
         this.addMentorMessage(
-          '❌ **Mentor agent unavailable.**\n\n' +
-          'The backend could not process your request. This could be because:\n' +
           '• The Strapi backend is not running (`npm run develop`)\n' +
           '• Your Capital.com API credentials are not configured in Settings\n' +
           '• Your AI API key is not set in Settings\n\n' +

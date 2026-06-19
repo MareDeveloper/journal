@@ -15,7 +15,7 @@ export default {
       handler: 'user-settings.updateMe',
       config: {
         policies: [],
-        middlewares: [],
+        middlewares: ['global::rate-limiter'],
       },
     },
   ],

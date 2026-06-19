@@ -9,6 +9,7 @@ import 'dotenv/config';
 
 const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
+const AUTH_CACHE_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours cache (Capital sessions can expire early)
 
 interface CapitalAuth {
   securityToken: string;
@@ -82,16 +83,13 @@ function safeDecrypt(decryptFn: (text: string) => string, value: string): string
 }
 
 /**
- * Get authenticated Capital.com API client for a user
+ * Internal: perform the actual authentication with Capital.com (no caching)
  */
-async function getAuthenticatedClient(strapi: any, userId: number, environment: 'demo' | 'real' = 'demo') {
-  const cacheKey = `${userId}:${environment}`;
-  const cached = authCache.get(cacheKey);
-  
-  if (cached && cached.expiresAt > Date.now()) {
-    return createClient(cached.auth, environment);
-  }
-
+async function authenticateWithCapital(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real'
+): Promise<{ auth: CapitalAuth; baseUrl: string }> {
   const { decrypt } = await import('../../../utils/encryption.js');
 
   const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
@@ -110,32 +108,96 @@ async function getAuthenticatedClient(strapi: any, userId: number, environment: 
 
   const baseUrl = environment === 'demo' ? CAPITAL_API_DEMO_URL : CAPITAL_API_BASE_URL;
 
+  const response = await axios.post(`${baseUrl}/session`, {
+    identifier: credentials.identifier,
+    password: credentials.password,
+  }, {
+    headers: {
+      'X-CAP-API-KEY': credentials.apiKey,
+      'Content-Type': 'application/json',
+    },
+  });
+
+  const auth: CapitalAuth = {
+    securityToken: response.headers['x-security-token'],
+    cstToken: response.headers['cst'],
+  };
+
+  return { auth, baseUrl };
+}
+
+/**
+ * Re-authenticate and update the cache (used when a 401 is detected)
+ */
+async function refreshAuth(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real'
+): Promise<{ auth: CapitalAuth; baseUrl: string }> {
+  const cacheKey = `${userId}:${environment}`;
+  authCache.delete(cacheKey); // clear stale entry
+
+  const result = await authenticateWithCapital(strapi, userId, environment);
+
+  authCache.set(cacheKey, {
+    auth: result.auth,
+    expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+  });
+
+  return result;
+}
+
+/**
+ * Get authenticated Capital.com API client for a user
+ */
+async function getAuthenticatedClient(strapi: any, userId: number, environment: 'demo' | 'real' = 'demo') {
+  const cacheKey = `${userId}:${environment}`;
+  const cached = authCache.get(cacheKey);
+  
+  if (cached && cached.expiresAt > Date.now()) {
+    return createClient(cached.auth, environment);
+  }
+
   try {
-    const response = await axios.post(`${baseUrl}/session`, {
-      identifier: credentials.identifier,
-      password: credentials.password,
-    }, {
-      headers: {
-        'X-CAP-API-KEY': credentials.apiKey,
-        'Content-Type': 'application/json',
-      },
-    });
+    const result = await authenticateWithCapital(strapi, userId, environment);
 
-    const auth: CapitalAuth = {
-      securityToken: response.headers['x-security-token'],
-      cstToken: response.headers['cst'],
-    };
-
-    // Cache for 23 hours (Capital sessions last 24h)
     authCache.set(cacheKey, {
-      auth,
-      expiresAt: Date.now() + 23 * 60 * 60 * 1000,
+      auth: result.auth,
+      expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
     });
 
-    return createClient(auth, environment);
+    return createClient(result.auth, environment);
   } catch (error: any) {
     strapi.log.error(`Capital.com auth failed for user ${userId}:`, error.response?.data || error.message);
     throw new Error('Failed to authenticate with Capital.com');
+  }
+}
+
+/**
+ * Execute an API call with automatic retry on 401 (stale session).
+ * On 401, it refreshes authentication and retries exactly once.
+ */
+async function executeWithRetry<T>(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real',
+  label: string,
+  fn: (client: any) => Promise<T>,
+  retried: boolean = false
+): Promise<T> {
+  const client = await getAuthenticatedClient(strapi, userId, environment);
+
+  try {
+    return await fn(client);
+  } catch (error: any) {
+    // If 401 and we haven't retried yet, refresh auth and retry once
+    if (error?.response?.status === 401 && !retried) {
+      strapi.log.warn(`[Capital] 401 on ${label} — refreshing auth and retrying...`);
+      const result = await refreshAuth(strapi, userId, environment);
+      const freshClient = createClient(result.auth, environment);
+      return await fn(freshClient);
+    }
+    throw error;
   }
 }
 
@@ -413,12 +475,10 @@ export async function getMarketContext(
   else if (timeframe === '1D') candleCount = 200;
   else candleCount = 168; // 7 days of hourly data
 
-  const client = await getAuthenticatedClient(strapi, userId, 'demo');
-
-  // Fetch price and candles in parallel
+  // Fetch price and candles with 401 retry
   const [price, candles] = await Promise.all([
-    fetchPrice(client, epic),
-    fetchCandles(client, epic, resolution, candleCount),
+    executeWithRetry(strapi, userId, 'demo', `price/${epic}`, (client) => fetchPrice(client, epic)),
+    executeWithRetry(strapi, userId, 'demo', `candles/${epic}`, (client) => fetchCandles(client, epic, resolution, candleCount)),
   ]);
 
   if (candles.length === 0) {
@@ -461,45 +521,43 @@ export async function getMarketSnapshots(
   const pairs = Object.keys(INSTRUMENT_EPICS);
   const snapshots: MarketSnapshot[] = [];
 
-  try {
-    const client = await getAuthenticatedClient(strapi, userId, 'demo');
+  // try-catch at the top level so individual failures don't block all pairs
+  for (const pair of pairs) {
+    try {
+      const epic = INSTRUMENT_EPICS[pair];
 
-    for (const pair of pairs) {
-      try {
-        const epic = INSTRUMENT_EPICS[pair];
-        
-        // Get full market detail which includes snapshot
-        const response = await client.get(`/markets/${epic}`);
-        const snapshot = response.data.snapshot;
-        const instrument = response.data.instrument;
-        
-        const bid = snapshot?.bid || 0;
-        const ask = snapshot?.offer || 0;
-        
-        const price: MarketPrice = {
-          bid,
-          ask,
-          mid: (bid + ask) / 2,
-          change: snapshot?.netChange || 0,
-          changePercent: snapshot?.percentageChange || 0,
-          timestamp: snapshot?.updateTime || new Date().toISOString(),
-        };
-        
-        const status = snapshot?.marketStatus === 'TRADEABLE' ? 'open' : 'closed';
+      const response = await executeWithRetry<any>(
+        strapi, userId, 'demo', `markets/${epic}`,
+        (client) => client.get(`/markets/${epic}`)
+      );
 
-        snapshots.push({
-          epic,
-          instrumentName: instrument?.name || pair,
-          price,
-          status,
-          updateTime: price.timestamp,
-        });
-      } catch (err: any) {
-        strapi.log.warn(`Failed to fetch snapshot for ${pair}: ${err.message}`);
-      }
+      const snapshot = response.data.snapshot;
+      const instrument = response.data.instrument;
+
+      const bid = snapshot?.bid || 0;
+      const ask = snapshot?.offer || 0;
+
+      const price: MarketPrice = {
+        bid,
+        ask,
+        mid: (bid + ask) / 2,
+        change: snapshot?.netChange || 0,
+        changePercent: snapshot?.percentageChange || 0,
+        timestamp: snapshot?.updateTime || new Date().toISOString(),
+      };
+
+      const status = snapshot?.marketStatus === 'TRADEABLE' ? 'open' : 'closed';
+
+      snapshots.push({
+        epic,
+        instrumentName: instrument?.name || pair,
+        price,
+        status,
+        updateTime: price.timestamp,
+      });
+    } catch (err: any) {
+      strapi.log.warn(`Failed to fetch snapshot for ${pair}: ${err.message}`);
     }
-  } catch (err: any) {
-    strapi.log.warn(`Market snapshots limited due to: ${err.message}`);
   }
 
   return snapshots;

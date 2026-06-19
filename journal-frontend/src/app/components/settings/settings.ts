@@ -96,7 +96,6 @@ export class Settings implements OnInit {
           }
         });
       },
-      error: (err) => console.error('Failed to load user profile', err)
     });
   }
 
@@ -111,7 +110,6 @@ export class Settings implements OnInit {
   saveChanges() {
     this.saveStatus = 'saving';
     this.cdr.detectChanges();
-    console.log('[Settings] saveChanges called');
 
     const updateData: any = {
       trading_provider: this.trading_provider,
@@ -125,11 +123,12 @@ export class Settings implements OnInit {
     if (this.api_password) updateData.api_password = this.api_password;
     if (this.ai_api_key) updateData.ai_api_key = this.ai_api_key;
 
-    console.log('[Settings] Sending updateProfile with data:', JSON.stringify(updateData));
+
 
     this.authService.updateProfile(updateData).subscribe({
-      next: (response: any) => {
-        console.log('[Settings] updateProfile success:', JSON.stringify(response));
+
+
+      next: () => {
         this.saveStatus = 'success';
         
         // Update hasApiKey if we sent an API key
@@ -155,8 +154,7 @@ export class Settings implements OnInit {
           this.cdr.detectChanges();
         }, 3000);
       },
-      error: (err: any) => {
-        console.error('[Settings] Failed to update profile:', err);
+      error: () => {
         this.saveStatus = 'error';
         this.cdr.detectChanges();
         setTimeout(() => {

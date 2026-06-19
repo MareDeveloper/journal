@@ -11,8 +11,12 @@ export default [
           'img-src': ["'self'", 'data:', 'blob:', 'https://market-assets.strapi.io'],
           'media-src': ["'self'", 'data:', 'blob:', 'https://market-assets.strapi.io'],
           upgradeInsecureRequests: null,
+          'frame-ancestors': ["'none'"],
         },
       },
+      xssProtection: '1; mode=block',
+      nosniff: true,
+      frameguard: { action: 'deny' },
     },
   },
   {
@@ -30,5 +34,5 @@ export default [
   'strapi::session',
   'strapi::favicon',
   'strapi::public',
-  'global::debug-auth',
 ];
+
