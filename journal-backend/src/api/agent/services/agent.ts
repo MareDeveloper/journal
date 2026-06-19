@@ -364,7 +364,8 @@ export async function refreshMarketOverview(
       change: s.price.change,
       changePercent: s.price.changePercent,
       trend: s.price.change >= 0 ? 'bullish' : 'bearish',
-      signal: determineSignal(s.price.change, s.price.changePercent),
+      // Pass the trend + change magnitude for a more meaningful signal
+      signal: determineSignal(s.price.change, s.price.changePercent, s.price.change >= 0 ? 'bullish' : 'bearish'),
     }));
   } catch (err: any) {
     strapi.log.warn('Market overview refresh failed:', err.message);
@@ -372,8 +373,33 @@ export async function refreshMarketOverview(
   }
 }
 
-function determineSignal(change: number, changePercent: number): 'buy' | 'sell' | 'wait' {
-  if (changePercent > 0.3) return 'buy';
-  if (changePercent < -0.3) return 'sell';
+/**
+ * Determine the trading signal based on price change %, magnitude, and trend direction.
+ *
+ * The threshold of 0.3% was too high for forex pairs, which typically move
+ * 0.05%–0.20% daily. Now uses lower thresholds:
+ *   - >= 0.10% → strong move → buy/sell regardless of previous trend
+ *   - >= 0.05% → moderate move → buy/sell only when aligned with trend
+ *   - < 0.05%  → minor move → wait
+ */
+function determineSignal(
+  change: number,
+  changePercent: number,
+  trend: 'bullish' | 'bearish' | 'neutral'
+): 'buy' | 'sell' | 'wait' {
+  const absPct = Math.abs(changePercent);
+
+  // Strong directional move — signal aligns with the move direction
+  if (absPct >= 0.10) {
+    return changePercent > 0 ? 'buy' : 'sell';
+  }
+
+  // Moderate move — only signal if the move aligns with the established trend
+  if (absPct >= 0.05) {
+    if (trend === 'bullish' && changePercent > 0) return 'buy';
+    if (trend === 'bearish' && changePercent < 0) return 'sell';
+  }
+
+  // Small or inconclusive move — WAIT
   return 'wait';
 }
