@@ -3,9 +3,11 @@ import { HttpClient } from '@angular/common/http';
 import { Observable, BehaviorSubject } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { Router } from '@angular/router';
+import { environment } from '../../../environments/environment';
 
 export interface AiConfigResponse {
   provider: string;
+  /** @deprecated API key is no longer sent to front-end for security reasons. Use backend proxy instead. */
   apiKey: string;
   hasApiKey: boolean;
   isOwner?: boolean;
@@ -21,7 +23,7 @@ export interface AiConfigResponse {
 })
 export class AuthService {
 
-  private apiUrl = 'http://localhost:1337/api'; // Assuming Strapi runs on default port
+  private apiUrl = environment.apiUrl || 'http://localhost:1337/api';
 
   // BehaviorSubject za pracenje account_type stanja – init from localStorage
   private accountTypeSubject = new BehaviorSubject<string>(
@@ -155,13 +157,12 @@ export class AuthService {
     );
   }
 
-  /** Vraca AI konfiguraciju (provider + dekriptovani apiKey) sa backenda */
+  /** Vraca AI konfiguraciju (samo provider + hasApiKey status) sa backenda.
+   *  API key se NIKADA ne salje frontendu - backend proxy-juje sve AI zahteve. */
   getAiConfig(): Observable<AiConfigResponse> {
-    console.log('[AuthService] Fetching AI config from backend...');
     return this.http.get<AiConfigResponse>(`${this.apiUrl}/ai-config/me`).pipe(
       tap({
         next: (config) => {
-          console.log('[AuthService] AI config response:', { ...config, apiKey: config.apiKey ? `***${config.apiKey.slice(-4)}` : '(empty)' });
           // Store user role from the response
           if (config.role && config.role.type) {
             const roleType = config.role.type;

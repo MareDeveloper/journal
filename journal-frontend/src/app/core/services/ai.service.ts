@@ -1,6 +1,7 @@
 import { Injectable } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Observable, map, tap } from 'rxjs';
+import { environment } from '../../../environments/environment';
 
 export type AiProvider = 'gemini' | 'deepseek';
 
@@ -70,8 +71,13 @@ export class AiService {
     return { ...this.config };
   }
 
-  /** Poziva AI model sa datim promptom i vraca tekst odgovora */
+  /**
+   * @deprecated All AI analysis now goes through the backend AgentService (/api/agent/analyze).
+   * This method calls the AI provider directly from the browser, which exposes the API key.
+   * It is kept only for backward compatibility but should not be used.
+   */
   analyze(promptText: string): Observable<string> {
+    console.warn('[AiService] analyze() is deprecated. Use AgentService.analyze() which proxies through the backend securely.');
     if (this.config.provider === 'deepseek') {
       return this.callDeepSeek(promptText);
     }
@@ -81,8 +87,6 @@ export class AiService {
   private callGemini(promptText: string): Observable<string> {
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent';
     const apiKey = this.config.apiKey;
-
-    console.log('[AiService] callGemini - apiKey length:', apiKey?.length, 'preview:', apiKey?.substring(0, 10) + '...');
 
     const requestBody: GeminiRequest = {
       contents: [{
@@ -98,10 +102,6 @@ export class AiService {
     };
 
     return this.http.post<GeminiResponse>(url, requestBody, httpOptions).pipe(
-      tap({
-        next: (response) => console.log('[AiService] Gemini response received'),
-        error: (err) => console.error('[AiService] Gemini error:', err)
-      }),
       map(response => {
         return response.candidates[0]?.content?.parts[0]?.text || 'No response generated.';
       })
@@ -136,4 +136,3 @@ export class AiService {
     );
   }
 }
-

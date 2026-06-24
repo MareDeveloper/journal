@@ -161,15 +161,6 @@
     }
 }
 
-.user-avatar {
-    width: 2.5rem;
-    height: 2.5rem;
-    border-radius: 9999px;
-    background-size: cover;
-    background-position: center;
-    background-color: var(--border-color);
-}
-
 /* Mobile responsive styles */
 @media (max-width: 1023px) {
     .navbar-inner {
