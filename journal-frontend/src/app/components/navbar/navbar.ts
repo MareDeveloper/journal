@@ -1,21 +1,23 @@
-import { Component, Input, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
+import { Component, Input, OnInit, OnDestroy, ChangeDetectorRef, HostListener } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule, Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Subscription } from 'rxjs';
 import { AuthService } from '../../core/services/auth.service';
 import { TradeService } from '../../core/services/trade.service';
+import { NotificationBell } from '../notification-bell/notification-bell';
 
 @Component({
   selector: 'navbar',
   standalone: true,
-  imports: [CommonModule, RouterModule, FormsModule],
+  imports: [CommonModule, RouterModule, FormsModule, NotificationBell],
   templateUrl: './navbar.html',
   styleUrl: './navbar.scss',
 })
 export class Navbar implements OnInit, OnDestroy {
   @Input() title: string = '';
   mobileMenuOpen = false;
+  isOwner: boolean = false;
   
   account_type: string = 'all';
   accountTypes: { value: string; label: string }[] = [
@@ -34,6 +36,8 @@ export class Navbar implements OnInit, OnDestroy {
   ) {}
 
   ngOnInit() {
+    this.isOwner = this.authService.isOwner();
+
     // Pretplatimo se na account_type Observable da automatski primamo promene
     this.accountTypeSubscription = this.authService.accountType$.subscribe(
       (accountType) => {
@@ -68,3 +72,4 @@ export class Navbar implements OnInit, OnDestroy {
   }
 
 }
+

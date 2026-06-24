@@ -1,0 +1,440 @@
+<div class="ai-trader-container">
+  <navbar title="AI Trading Mentor"></navbar>
+
+  <div class="ai-trader-layout">
+    
+    <!-- LEFT COLUMN: Market Info + Open Positions -->
+    <div class="left-column">
+      
+      <!-- Settings Bar -->
+      <div class="settings-bar">
+        <div class="settings-toggle" (click)="settingsOpen = !settingsOpen">
+          <i class="fa-solid fa-gear"></i>
+          <span>Settings</span>
+          <i class="fa-solid fa-chevron-down" [class.rotated]="settingsOpen"></i>
+        </div>
+        
+        <div class="settings-panel" *ngIf="settingsOpen">
+          <div class="settings-row">
+            <div class="setting-field">
+              <label>Risk per trade (%)</label>
+              <input type="number" 
+                     [(ngModel)]="settings.riskPercent" 
+                     (ngModelChange)="onSettingsChange()"
+                     min="0.1" max="5" step="0.1" 
+                     class="settings-input">
+            </div>
+            <div class="setting-field">
+              <label>Max trades/day</label>
+              <input type="number" 
+                     [(ngModel)]="settings.maxDailyTrades" 
+                     (ngModelChange)="onSettingsChange()"
+                     min="1" max="20" step="1" 
+                     class="settings-input">
+            </div>
+            <div class="setting-field">
+              <label>Account</label>
+              <select [(ngModel)]="settings.environment" (ngModelChange)="onSettingsChange()" class="settings-input">
+                <option value="demo">Demo</option>
+                <option value="real">Real</option>
+              </select>
+            </div>
+          </div>
+          <button class="save-settings-btn" *ngIf="settingsChanged" (click)="saveSettings()">
+            <i class="fa-solid fa-floppy-disk"></i> Save Settings
+          </button>
+        </div>
+      </div>
+
+      <!-- Account Info Card -->
+      <div class="card account-card">
+        <h3 class="card-title">
+          <i class="fa-solid fa-wallet"></i>
+          {{ settings.environment === 'demo' ? 'Demo' : 'Real' }} Account
+        </h3>
+        
+        <div class="account-loading" *ngIf="loadingAccount">
+          <div class="spinner"></div>
+          <span>Loading account...</span>
+        </div>
+
+        <div class="account-error" *ngIf="accountError">
+          <i class="fa-solid fa-circle-exclamation"></i>
+          {{ accountError }}
+        </div>
+
+        <div class="account-details" *ngIf="!loadingAccount && accountInfo">
+          <div class="account-row">
+            <span class="label">Balance</span>
+            <span class="value highlight">{{ formatCurrency(accountInfo.balance) }}</span>
+          </div>
+          <div class="account-row">
+            <span class="label">Available</span>
+            <span class="value">{{ formatCurrency(accountInfo.available) }}</span>
+          </div>
+          <div class="account-row">
+            <span class="label">Today's P&amp;L</span>
+            <span class="value" [ngClass]="getPnlClass(accountInfo.profitLoss)">
+              {{ formatCurrency(accountInfo.profitLoss) }}
+            </span>
+          </div>
+          <div class="account-row account-divider">
+            <span class="label">Max Risk/Trade</span>
+            <span class="value warning">
+              {{ formatCurrency((accountInfo.balance * settings.riskPercent) / 100) }}
+              <span class="pct">({{ settings.riskPercent }}%)</span>
+            </span>
+          </div>
+          <div class="account-row">
+            <span class="label">Trades Today</span>
+            <span class="value" [ngClass]="todayTradeCount >= settings.maxDailyTrades ? 'danger' : ''">
+              {{ todayTradeCount }} / {{ settings.maxDailyTrades }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Market Snapshots -->
+      <div class="card market-card">
+        <h3 class="card-title">
+          <i class="fa-solid fa-chart-line"></i>
+          Market Watch
+        </h3>
+
+        <div class="market-loading" *ngIf="loadingMarket">
+          <div class="spinner"></div>
+        </div>
+
+        <div class="market-list" *ngIf="!loadingMarket">
+          <div class="market-item" *ngFor="let pair of pairs">
+            <ng-container *ngIf="getSnapshot(pair) as snap">
+              <div class="market-pair">
+                <span class="pair-name">{{ pair }}</span>
+                <span class="pair-status" [class.open]="snap.status === 'open'" [class.closed]="snap.status === 'closed'">
+                  {{ snap.status }}
+                </span>
+              </div>
+              <div class="market-price" [ngClass]="snap.trend">
+                {{ formatPrice(snap.price) }}
+              </div>
+              <div class="market-change" [ngClass]="getPnlClass(snap.changePercent)">
+                {{ snap.changePercent >= 0 ? '+' : '' }}{{ snap.changePercent.toFixed(2) }}%
+              </div>
+            </ng-container>
+            <ng-container *ngIf="!getSnapshot(pair)">
+              <div class="market-item muted">
+                <span>{{ pair }}</span>
+                <span class="text-gray-500">Loading...</span>
+              </div>
+            </ng-container>
+          </div>
+        </div>
+      </div>
+
+      <!-- Open Positions -->
+      <div class="card positions-card">
+        <h3 class="card-title">
+          <i class="fa-solid fa-layer-group"></i>
+          Open Positions
+          <button class="refresh-btn" (click)="loadOpenPositions()" title="Refresh">
+            <i class="fa-solid fa-rotate"></i>
+          </button>
+        </h3>
+
+        <div class="positions-loading" *ngIf="loadingPositions">
+          <div class="spinner"></div>
+        </div>
+
+        <div class="positions-empty" *ngIf="!loadingPositions && openPositions.length === 0">
+          <i class="fa-solid fa-inbox"></i>
+          <p>No open positions</p>
+        </div>
+
+        <div class="positions-list" *ngIf="openPositions.length > 0">
+          <div class="position-item" *ngFor="let pos of openPositions">
+            <div class="pos-header">
+              <span class="pos-pair">{{ pos.pair }}</span>
+              <span class="pos-direction" [ngClass]="pos.direction.toLowerCase()">{{ pos.direction }}</span>
+              <span class="pos-size">{{ pos.size }}</span>
+            </div>
+            <div class="pos-details">
+              <span>Entry: {{ pos.entryLevel }}</span>
+              <span class="pos-pnl" [ngClass]="getPnlClass(pos.pnl)">
+                {{ formatCurrency(pos.pnl) }}
+              </span>
+            </div>
+            <div class="pos-sl-tp">
+              <span *ngIf="pos.stopLoss">SL: {{ pos.stopLoss }}</span>
+              <span *ngIf="pos.takeProfit">TP: {{ pos.takeProfit }}</span>
+            </div>
+            <button class="close-pos-btn" (click)="closeOpenPosition(pos.positionId)">
+              <i class="fa-solid fa-xmark"></i> Close
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Today's Log -->
+      <div class="card log-card">
+        <h3 class="card-title">
+          <i class="fa-solid fa-clock-rotate-left"></i>
+          Today's Trades
+        </h3>
+
+        <div class="log-empty" *ngIf="tradeLog.length === 0">
+          <p>No AI trades executed today</p>
+        </div>
+
+        <div class="log-list" *ngIf="tradeLog.length > 0">
+          <div class="log-item" *ngFor="let entry of tradeLog">
+            <span class="log-time">{{ entry.time }}</span>
+            <span class="log-pair">{{ entry.pair }}</span>
+            <span class="log-dir" [ngClass]="entry.direction.toLowerCase()">{{ entry.direction }}</span>
+            <span class="log-size">{{ entry.size }}</span>
+            <span class="log-status" [ngClass]="entry.status">{{ entry.status }}</span>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- RIGHT COLUMN: AI Chat + Trade Execution -->
+    <div class="right-column">
+
+      <!-- Pair / Timeframe Selector -->
+      <div class="analysis-controls">
+        <div class="control-group">
+          <label>Pair</label>
+          <select [(ngModel)]="selectedPair" (ngModelChange)="clearChat()" class="control-select">
+            <option *ngFor="let p of pairs" [value]="p">{{ p }}</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label>Timeframe</label>
+          <select [(ngModel)]="selectedTimeframe" class="control-select">
+            <option *ngFor="let t of timeframes" [value]="t">{{ t }}</option>
+          </select>
+        </div>
+        <button class="clear-chat-btn" (click)="clearChat()" title="Clear chat">
+          <i class="fa-solid fa-eraser"></i>
+        </button>
+      </div>
+
+      <!-- Chat Messages -->
+      <div class="chat-container" #chatContainer>
+        <div class="chat-messages">
+          <div class="chat-message" *ngFor="let msg of chatMessages" [ngClass]="msg.role">
+            <div class="message-avatar">
+              <i class="fa-solid" [ngClass]="msg.role === 'user' ? 'fa-user' : 'fa-robot'"></i>
+            </div>
+            <div class="message-bubble">
+              <div class="message-text">{{ msg.text }}</div>
+            </div>
+          </div>
+
+          <div class="chat-message mentor" *ngIf="analyzing">
+            <div class="message-avatar">
+              <i class="fa-solid fa-robot"></i>
+            </div>
+            <div class="message-bubble analyzing">
+              <div class="analyzing-dots">
+                <span></span><span></span><span></span>
+              </div>
+              <span class="analyzing-text">Analyzing market...</span>
+            </div>
+          </div>
+
+          <div class="chat-empty" *ngIf="chatMessages.length === 0 && !analyzing">
+            <i class="fa-solid fa-wand-magic-sparkles"></i>
+            <h3>AI Trading Mentor</h3>
+            <p>Ask me to analyze a market setup. For example:</p>
+            <div class="suggestions">
+              <button class="suggestion-chip" (click)="chatInput = 'Analyze ' + selectedPair + ' on ' + selectedTimeframe + ' for a trade setup'; sendMessage()">
+                Analyze {{ selectedPair }} {{ selectedTimeframe }}
+              </button>
+              <button class="suggestion-chip" (click)="chatInput = 'Is there a good entry on ' + selectedPair + ' right now?'; sendMessage()">
+                Any good entry on {{ selectedPair }}?
+              </button>
+              <button class="suggestion-chip" (click)="selectedPair = 'XAU/USD'; selectedTimeframe = '1H'; chatInput = 'Analyze XAU/USD on 1H for supply and demand zones'; sendMessage()">
+                Analyze XAU/USD 1H zones
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Suggested Trade Card -->
+      <div class="trade-suggestion-card" *ngIf="suggestedTrade">
+        <div class="suggestion-header">
+          <div class="suggestion-title">
+            <i class="fa-solid fa-fire"></i>
+            <span>Suggested Trade</span>
+          </div>
+          <div class="suggestion-confidence" [ngClass]="suggestedTrade.confidence >= 70 ? 'high' : suggestedTrade.confidence >= 50 ? 'medium' : 'low'">
+            {{ suggestedTrade.confidence }}% confidence
+          </div>
+        </div>
+
+        <div class="suggestion-body">
+          <div class="suggestion-row">
+            <span class="label">Direction</span>
+            <span class="value direction-badge" [ngClass]="suggestedTrade.direction.toLowerCase()">{{ suggestedTrade.direction }}</span>
+          </div>
+          <div class="suggestion-row">
+            <span class="label">Pair</span>
+            <span class="value">{{ suggestedTrade.pair }}</span>
+          </div>
+          <div class="suggestion-row">
+            <span class="label">Entry Zone</span>
+            <span class="value">{{ suggestedTrade.entryZone }}</span>
+          </div>
+          <div class="suggestion-row editable">
+            <span class="label">Stop Loss</span>
+            <input type="number" 
+                   [(ngModel)]="editableStopLoss" 
+                   (ngModelChange)="onSlTpChange()"
+                   step="0.0001" 
+                   class="sl-tp-input">
+          </div>
+          <div class="suggestion-row editable">
+            <span class="label">Take Profit</span>
+            <input type="number" 
+                   [(ngModel)]="editableTakeProfit" 
+                   (ngModelChange)="onSlTpChange()"
+                   step="0.0001" 
+                   class="sl-tp-input">
+          </div>
+          <div class="suggestion-divider"></div>
+          <div class="suggestion-row">
+            <span class="label">Calculated Size</span>
+            <span class="value highlight">{{ suggestedTrade.calculatedSize }} lots</span>
+          </div>
+          <div class="suggestion-row">
+            <span class="label">Risk Amount</span>
+            <span class="value warning">{{ formatCurrency(suggestedTrade.calculatedRiskAmount) }}</span>
+          </div>
+          <div class="suggestion-row">
+            <span class="label">Risk % of Account</span>
+            <span class="value" [ngClass]="suggestedTrade.riskPercentOfAccount <= settings.riskPercent ? 'safe' : 'danger'">
+              {{ suggestedTrade.riskPercentOfAccount.toFixed(2) }}%
+            </span>
+          </div>
+          <div class="suggestion-row">
+            <span class="label">R:R Ratio</span>
+            <span class="value" [ngClass]="suggestedTrade.rMultiple >= 1.5 ? 'safe' : 'warning'">
+              1:{{ suggestedTrade.rMultiple.toFixed(1) }}
+            </span>
+          </div>
+          <div class="suggestion-reasoning" *ngIf="suggestedTrade.reasoning">
+            <i class="fa-solid fa-quote-left"></i>
+            {{ suggestedTrade.reasoning }}
+          </div>
+        </div>
+
+        <div class="suggestion-actions">
+          <button class="btn-execute" (click)="openConfirmDialog()" [disabled]="todayTradeCount >= settings.maxDailyTrades">
+            <i class="fa-solid fa-play"></i>
+            Execute {{ suggestedTrade.calculatedSize }} lots {{ suggestedTrade.direction }}
+          </button>
+          <button class="btn-reject" (click)="suggestedTrade = null">
+            <i class="fa-solid fa-xmark"></i> Dismiss
+          </button>
+        </div>
+
+        <div class="daily-limit-warning" *ngIf="todayTradeCount >= settings.maxDailyTrades">
+          <i class="fa-solid fa-triangle-exclamation"></i>
+          Daily trade limit ({{ settings.maxDailyTrades }}) reached
+        </div>
+      </div>
+
+      <!-- Execution Status -->
+      <div class="execution-status" *ngIf="executionResult" [ngClass]="executionResult.success ? 'success' : 'error'">
+        <div class="execution-content">
+          <i class="fa-solid" [ngClass]="executionResult.success ? 'fa-circle-check' : 'fa-circle-xmark'"></i>
+          <div class="execution-text">
+            <p>{{ executionResult.message }}</p>
+            <p class="execution-ref" *ngIf="executionResult.dealReference">
+              Deal Ref: {{ executionResult.dealReference }}
+            </p>
+            <p class="execution-ref" *ngIf="executionResult.positionId">
+              Position: {{ executionResult.positionId }}
+            </p>
+          </div>
+        </div>
+        <button class="dismiss-btn" (click)="dismissResult()">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
+
+      <!-- Chat Input -->
+      <div class="chat-input-area">
+        <input type="text" 
+               [(ngModel)]="chatInput" 
+               (keyup.enter)="sendMessage()"
+               placeholder="Ask the AI mentor to analyze a trade setup..."
+               class="chat-input"
+               [disabled]="analyzing">
+        <button class="send-btn" (click)="sendMessage()" [disabled]="!chatInput.trim() || analyzing">
+          <i class="fa-solid fa-paper-plane"></i>
+        </button>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- Confirmation Dialog Overlay -->
+  <div class="confirm-overlay" *ngIf="showConfirmDialog" (click)="closeConfirmDialog()">
+    <div class="confirm-dialog" (click)="$event.stopPropagation()">
+      <div class="confirm-header">
+        <i class="fa-solid fa-triangle-exclamation"></i>
+        <h3>Confirm Trade</h3>
+      </div>
+
+      <div class="confirm-body">
+        <div class="confirm-warning" *ngIf="settings.environment === 'real'">
+          <i class="fa-solid fa-bell"></i>
+          <strong>⚠️ REAL ACCOUNT</strong> — This trade will use real money!
+        </div>
+
+        <div class="confirm-details" *ngIf="suggestedTrade">
+          <div class="confirm-row">
+            <span>Account</span>
+            <span [ngClass]="settings.environment === 'real' ? 'danger' : 'safe'">{{ settings.environment | uppercase }}</span>
+          </div>
+          <div class="confirm-row">
+            <span>Pair</span>
+            <span>{{ suggestedTrade.pair }}</span>
+          </div>
+          <div class="confirm-row">
+            <span>Direction</span>
+            <span class="direction-badge" [ngClass]="suggestedTrade.direction.toLowerCase()">{{ suggestedTrade.direction }}</span>
+          </div>
+          <div class="confirm-row">
+            <span>Size</span>
+            <span>{{ suggestedTrade.calculatedSize }} lots</span>
+          </div>
+          <div class="confirm-row">
+            <span>Stop Loss</span>
+            <span>{{ editableStopLoss }}</span>
+          </div>
+          <div class="confirm-row">
+            <span>Take Profit</span>
+            <span>{{ editableTakeProfit }}</span>
+          </div>
+          <div class="confirm-row highlight">
+            <span>Risk</span>
+            <span>{{ formatCurrency(suggestedTrade.calculatedRiskAmount) }} ({{ suggestedTrade.riskPercentOfAccount.toFixed(2) }}%)</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="confirm-actions">
+        <button class="btn-cancel" (click)="closeConfirmDialog()">Cancel</button>
+        <button class="btn-confirm" (click)="executeTrade()" [disabled]="executing">
+          <i class="fa-solid" [ngClass]="executing ? 'fa-spinner fa-spin' : 'fa-check'"></i>
+          {{ executing ? 'Executing...' : 'Confirm & Execute' }}
+        </button>
+      </div>
+    </div>
+  </div>
+</div>

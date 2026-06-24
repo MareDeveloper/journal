@@ -33,15 +33,10 @@ export default {
         return ctx.notFound('User not found');
       }
 
-      let decryptedApiKey = '';
-      if (dbUser.ai_api_key) {
-        try {
-          decryptedApiKey = decrypt(dbUser.ai_api_key);
-        } catch (e) {
-          // Ako dekripcija ne uspe, mozda nije enkriptovano
-          decryptedApiKey = dbUser.ai_api_key;
-        }
-      }
+      // SECURITY: Do NOT decrypt or return the actual API key to the frontend.
+      // The API key must remain server-side only.
+      // All AI calls should be proxied through backend endpoints.
+      const hasApiKey = !!dbUser.ai_api_key;
 
       // Get user role info
       const role = dbUser.role || await strapi.db.query('plugin::users-permissions.role').findOne({
@@ -54,8 +49,8 @@ export default {
 
       return {
         provider: dbUser.ai_provider || 'gemini',
-        apiKey: decryptedApiKey,
-        hasApiKey: !!dbUser.ai_api_key,
+        apiKey: '',  // Never send the actual API key to the client
+        hasApiKey,
         isOwner,
         role: role ? {
           id: role.id,

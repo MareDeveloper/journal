@@ -1,5 +1,5 @@
-// It is recommended to use a different API key for production
 export const environment = {
   production: true,
-  geminiApiKey: ''
+  apiUrl: 'https://your-production-domain.com/api',
+  strapiUrl: 'https://your-production-domain.com',
 };

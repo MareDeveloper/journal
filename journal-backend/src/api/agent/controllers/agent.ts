@@ -1,9 +1,4 @@
-/**
- * AI Trading Mentor Agent — Controller
- * Exposes the POST /api/agent/analyze endpoint
- */
-
-import { analyzeWithAgent, refreshMarketOverview } from '../services/agent';
+import { analyzeWithAgent, refreshMarketOverview, getUserAiConfig, callLLM } from '../services/agent';
 import { clearAuthCache } from '../services/market-data';
 import {
   saveChatMessages,
@@ -92,6 +87,7 @@ export default ({ strapi }) => ({
           pair: intent.pair || null,
           timeframe: intent.timeframe || null,
           userThesis: intent.userThesis || message,
+          trading_style: intent.trading_style,
         },
         context: {
           accountBalance: context?.accountBalance || 10000,
@@ -118,6 +114,63 @@ export default ({ strapi }) => ({
   },
 
   /**
+   * POST /api/agent/llm
+   * Generic LLM proxy — calls the user's configured AI model with a prompt.
+   * The API key NEVER leaves the server.
+   *
+   * Request body:
+   * {
+   *   systemPrompt: string (optional),
+   *   userPrompt: string
+   * }
+   *
+   * Response:
+   * { content: string }
+   */
+  async callLlm(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    const { systemPrompt, userPrompt } = ctx.request.body;
+
+    if (!userPrompt || typeof userPrompt !== 'string') {
+      return ctx.badRequest('Missing required field: userPrompt');
+    }
+
+    try {
+      let userId: number;
+      if (typeof user.id === 'number') {
+        userId = user.id;
+      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
+        userId = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id },
+        });
+        if (!userByDocId) {
+          return ctx.notFound('User not found');
+        }
+        userId = userByDocId.id;
+      }
+
+      const aiConfig = await getUserAiConfig(strapi, userId);
+
+      if (!aiConfig.apiKey) {
+        return ctx.badRequest('AI API key not configured. Please ask the app owner to set it up in Settings.');
+      }
+
+      const content = await callLLM(aiConfig, systemPrompt || '', userPrompt);
+
+      return { content };
+    } catch (error: any) {
+      strapi.log.error('[LLM Proxy] Call failed:', error.message);
+      return ctx.internalServerError(error.message || 'AI analysis failed');
+    }
+  },
+
+  /**
    * GET /api/agent/market-overview
    * Returns live market snapshots for the overview dashboard strip
    */
@@ -129,7 +182,22 @@ export default ({ strapi }) => ({
 
     try {
       const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
-      const snapshots = await refreshMarketOverview(strapi, userId);
+
+      // Fetch the user's monitor pairs directly from the user record
+      let monitorPairs: string[] | undefined;
+      try {
+        const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: userId },
+        });
+        if (dbUser?.ai_monitor_pairs && Array.isArray(dbUser.ai_monitor_pairs) && dbUser.ai_monitor_pairs.length > 0) {
+          monitorPairs = dbUser.ai_monitor_pairs;
+          strapi.log.info(`[Agent] Market overview using ${monitorPairs.length} monitor pairs`);
+        }
+      } catch {
+        // Ignore — use defaults
+      }
+
+      const snapshots = await refreshMarketOverview(strapi, userId, monitorPairs);
       return { data: snapshots };
     } catch (error: any) {
       strapi.log.error('[Agent] Market overview failed:', error.message);

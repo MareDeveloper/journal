@@ -1,0 +1,92 @@
+import { Component, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { Router } from '@angular/router';
+import { AiMonitorService, MonitorAlert } from '../../core/services/ai-monitor.service';
+import { AiTraderAlertService } from '../../core/services/ai-trader-alert.service';
+import { Subscription } from 'rxjs';
+
+@Component({
+  selector: 'notification-bell',
+  standalone: true,
+  imports: [CommonModule],
+  templateUrl: './notification-bell.html',
+  styleUrl: './notification-bell.scss',
+})
+export class NotificationBell implements OnInit, OnDestroy {
+  unreadCount = 0;
+  pendingAlerts: MonitorAlert[] = [];
+  panelOpen = false;
+  private subs: Subscription[] = [];
+
+  constructor(
+    private monitorService: AiMonitorService,
+    private alertService: AiTraderAlertService,
+    private router: Router,
+    private cdr: ChangeDetectorRef
+  ) {}
+
+  ngOnInit() {
+    this.subs.push(
+      this.monitorService.unreadCount$.subscribe(count => {
+        this.unreadCount = count;
+        this.cdr.detectChanges();
+      })
+    );
+    this.subs.push(
+      this.monitorService.pendingAlerts$.subscribe(alerts => {
+        this.pendingAlerts = alerts;
+        this.cdr.detectChanges();
+      })
+    );
+  }
+
+  ngOnDestroy() {
+    this.subs.forEach(s => s.unsubscribe());
+  }
+
+  togglePanel() {
+    this.panelOpen = !this.panelOpen;
+    if (this.panelOpen) {
+      this.monitorService.refreshAlerts();
+    }
+  }
+
+  /**
+   * Open an alert: navigate to AI Trader page with the alert data pre-filled
+   */
+  openAlert(alert: MonitorAlert) {
+    this.panelOpen = false;
+
+    // Pass the alert data via the shared service
+    this.alertService.setPendingAlert(alert);
+
+    // Navigate to AI Trader page
+    this.router.navigate(['/ai-trader']);
+  }
+
+  dismissAll() {
+    if (this.pendingAlerts.length === 0) return;
+    this.pendingAlerts.forEach(a => {
+      this.monitorService.updateAlert(a.id, 'dismiss').subscribe();
+    });
+    this.monitorService.refreshAlerts();
+  }
+
+  dismiss(event: Event, alert: MonitorAlert) {
+    event.stopPropagation();
+    this.monitorService.updateAlert(alert.id, 'dismiss').subscribe(() => {
+      this.monitorService.refreshAlerts();
+    });
+  }
+
+  refresh() {
+    this.monitorService.refreshAlerts();
+  }
+
+  closePanelOnOutsideClick(event: MouseEvent) {
+    if (this.panelOpen) {
+      this.panelOpen = false;
+      this.cdr.detectChanges();
+    }
+  }
+}

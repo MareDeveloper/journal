@@ -4,16 +4,14 @@
  * Used by the AI Trading Mentor agent to provide live analysis
  */
 
-import axios from 'axios';
+// Use shared Capital.com auth module
+import {
+  executeWithRetry,
+  getAuthenticatedClient,
+  clearAuthCache as clearCapitalAuth,
+} from './capital-auth';
+
 import 'dotenv/config';
-
-const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
-const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
-
-interface CapitalAuth {
-  securityToken: string;
-  cstToken: string;
-}
 
 interface MarketPrice {
   bid: number;
@@ -65,89 +63,55 @@ const INSTRUMENT_EPICS: Record<string, string> = {
   'USD/JPY': 'USDJPY',
 };
 
-// Cache authenticated sessions per user
-const authCache: Map<string, { auth: CapitalAuth; expiresAt: number }> = new Map();
-
 /**
- * Decrypt credentials helper that handles both encrypted and plain text
+ * Get the EPIC for a given pair name.
+ * Checks the static map first, then falls back to a Capital.com API lookup.
  */
-function safeDecrypt(decryptFn: (text: string) => string, value: string): string {
+export async function resolveEpic(
+  strapi: any,
+  userId: number,
+  pairName: string,
+  environment: 'demo' | 'real' = 'demo'
+): Promise<string> {
+  // 1. Check static map
+  if (INSTRUMENT_EPICS[pairName]) {
+    return INSTRUMENT_EPICS[pairName];
+  }
+
+  // 2. Try to look up via Capital.com markets API
   try {
-    const decrypted = decryptFn(value);
-    return decrypted || value;
-  } catch {
-    // If decryption fails, return as-is (might be plain text)
-    return value;
-  }
-}
+    const { getAuthenticatedClient } = await import('./capital-auth.js');
+    const client = await getAuthenticatedClient(strapi, userId, environment);
 
-/**
- * Get authenticated Capital.com API client for a user
- */
-async function getAuthenticatedClient(strapi: any, userId: number, environment: 'demo' | 'real' = 'demo') {
-  const cacheKey = `${userId}:${environment}`;
-  const cached = authCache.get(cacheKey);
-  
-  if (cached && cached.expiresAt > Date.now()) {
-    return createClient(cached.auth, environment);
-  }
-
-  const { decrypt } = await import('../../../utils/encryption.js');
-
-  const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
-    where: { id: userId }
-  });
-
-  if (!dbUser || !dbUser.api_key || !dbUser.api_identifier || !dbUser.api_password) {
-    throw new Error('User has no Capital.com API credentials configured');
-  }
-
-  const credentials = {
-    apiKey: safeDecrypt(decrypt, dbUser.api_key),
-    identifier: safeDecrypt(decrypt, dbUser.api_identifier),
-    password: safeDecrypt(decrypt, dbUser.api_password),
-  };
-
-  const baseUrl = environment === 'demo' ? CAPITAL_API_DEMO_URL : CAPITAL_API_BASE_URL;
-
-  try {
-    const response = await axios.post(`${baseUrl}/session`, {
-      identifier: credentials.identifier,
-      password: credentials.password,
-    }, {
-      headers: {
-        'X-CAP-API-KEY': credentials.apiKey,
-        'Content-Type': 'application/json',
-      },
+    // Search for the instrument by name
+    const response = await client.get('/markets', {
+      params: { searchTerm: pairName, size: 5 },
     });
 
-    const auth: CapitalAuth = {
-      securityToken: response.headers['x-security-token'],
-      cstToken: response.headers['cst'],
-    };
+    const markets = response.data.markets || response.data.instruments || [];
+    // Find the closest match
+    const match = markets.find((m: any) =>
+      m.instrumentName?.toLowerCase() === pairName.toLowerCase() ||
+      m.name?.toLowerCase() === pairName.toLowerCase() ||
+      m.epic?.toLowerCase() === pairName.replace('/', '').toLowerCase()
+    );
 
-    // Cache for 23 hours (Capital sessions last 24h)
-    authCache.set(cacheKey, {
-      auth,
-      expiresAt: Date.now() + 23 * 60 * 60 * 1000,
-    });
+    if (match?.epic) {
+      // Cache it for next time
+      INSTRUMENT_EPICS[pairName] = match.epic;
+      strapi.log.info(`[MarketData] Resolved EPIC for ${pairName}: ${match.epic}`);
+      return match.epic;
+    }
 
-    return createClient(auth, environment);
-  } catch (error: any) {
-    strapi.log.error(`Capital.com auth failed for user ${userId}:`, error.response?.data || error.message);
-    throw new Error('Failed to authenticate with Capital.com');
+    // Fallback: try a direct EPIC format (remove slash)
+    const epicGuess = pairName.replace('/', '');
+    strapi.log.warn(`[MarketData] Could not resolve EPIC for ${pairName}, guessing: ${epicGuess}`);
+    return epicGuess;
+  } catch (err: any) {
+    strapi.log.warn(`[MarketData] EPIC lookup failed for ${pairName}: ${err.message}`);
+    // Fallback: try removing slash
+    return pairName.replace('/', '');
   }
-}
-
-function createClient(auth: CapitalAuth, environment: 'demo' | 'real') {
-  return axios.create({
-    baseURL: environment === 'demo' ? CAPITAL_API_DEMO_URL : CAPITAL_API_BASE_URL,
-    headers: {
-      'X-SECURITY-TOKEN': auth.securityToken,
-      'CST': auth.cstToken,
-      'Content-Type': 'application/json',
-    },
-  });
 }
 
 /**
@@ -391,9 +355,9 @@ export async function getMarketContext(
   pair: string,
   timeframe: '5m' | '15m' | '1H' | '4H' | '1D' = '4H'
 ): Promise<MarketContext> {
-  const epic = INSTRUMENT_EPICS[pair];
+  const epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
   if (!epic) {
-    throw new Error(`Unsupported pair: ${pair}. Supported: ${Object.keys(INSTRUMENT_EPICS).join(', ')}`);
+    throw new Error(`Could not resolve EPIC for pair: ${pair}`);
   }
 
   // Map our timeframe to Capital.com resolution
@@ -413,12 +377,10 @@ export async function getMarketContext(
   else if (timeframe === '1D') candleCount = 200;
   else candleCount = 168; // 7 days of hourly data
 
-  const client = await getAuthenticatedClient(strapi, userId, 'demo');
-
-  // Fetch price and candles in parallel
+  // Fetch price and candles with 401 retry
   const [price, candles] = await Promise.all([
-    fetchPrice(client, epic),
-    fetchCandles(client, epic, resolution, candleCount),
+    executeWithRetry(strapi, userId, 'demo', `price/${epic}`, (client) => fetchPrice(client, epic)),
+    executeWithRetry(strapi, userId, 'demo', `candles/${epic}`, (client) => fetchCandles(client, epic, resolution, candleCount)),
   ]);
 
   if (candles.length === 0) {
@@ -452,54 +414,86 @@ export async function getMarketContext(
 }
 
 /**
- * Get simplified market snapshots for the market overview strip
+ * Get simplified market snapshots for the market overview strip.
+ * If optionalPairs is provided, fetches snapshots for those pairs;
+ * otherwise falls back to the default INSTRUMENT_EPICS.
  */
 export async function getMarketSnapshots(
   strapi: any,
-  userId: number
+  userId: number,
+  optionalPairs?: string[]
 ): Promise<MarketSnapshot[]> {
-  const pairs = Object.keys(INSTRUMENT_EPICS);
+  const pairs = optionalPairs && optionalPairs.length > 0 ? optionalPairs : Object.keys(INSTRUMENT_EPICS);
   const snapshots: MarketSnapshot[] = [];
 
+  // Get global market-hours status (weekend/holiday detection)
+  let marketIsGloballyOpen = true;
+  let marketStatusReason = '';
   try {
-    const client = await getAuthenticatedClient(strapi, userId, 'demo');
+    const { getMarketStatus } = await import('./market-hours.js');
+    const mhStatus = getMarketStatus();
+    marketIsGloballyOpen = mhStatus.open;
+    marketStatusReason = mhStatus.reason || '';
+  } catch {
+    // market-hours module not available, fall back to live API check
+    marketIsGloballyOpen = true;
+  }
 
-    for (const pair of pairs) {
-      try {
-        const epic = INSTRUMENT_EPICS[pair];
-        
-        // Get full market detail which includes snapshot
-        const response = await client.get(`/markets/${epic}`);
-        const snapshot = response.data.snapshot;
-        const instrument = response.data.instrument;
-        
-        const bid = snapshot?.bid || 0;
-        const ask = snapshot?.offer || 0;
-        
-        const price: MarketPrice = {
-          bid,
-          ask,
-          mid: (bid + ask) / 2,
-          change: snapshot?.netChange || 0,
-          changePercent: snapshot?.percentageChange || 0,
-          timestamp: snapshot?.updateTime || new Date().toISOString(),
-        };
-        
-        const status = snapshot?.marketStatus === 'TRADEABLE' ? 'open' : 'closed';
+  // try-catch at the top level so individual failures don't block all pairs
+  for (const pair of pairs) {
+    let epic: string;
+    try {
+      epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
 
-        snapshots.push({
-          epic,
-          instrumentName: instrument?.name || pair,
-          price,
-          status,
-          updateTime: price.timestamp,
-        });
-      } catch (err: any) {
-        strapi.log.warn(`Failed to fetch snapshot for ${pair}: ${err.message}`);
-      }
+      const response = await executeWithRetry<any>(
+        strapi, userId, 'demo', `markets/${epic}`,
+        (client) => client.get(`/markets/${epic}`)
+      );
+
+      const snapshot = response.data.snapshot;
+      const instrument = response.data.instrument;
+
+      const bid = snapshot?.bid || 0;
+      const ask = snapshot?.offer || 0;
+
+      const price: MarketPrice = {
+        bid,
+        ask,
+        mid: (bid + ask) / 2,
+        change: snapshot?.netChange || 0,
+        changePercent: snapshot?.percentageChange || 0,
+        timestamp: snapshot?.updateTime || new Date().toISOString(),
+      };
+
+      // Use market-hours service for status (more accurate than Capital's marketStatus)
+      // Capital.com demo accounts may show TRADEABLE even on weekends
+      const status = marketIsGloballyOpen ? 'open' : 'closed';
+
+      snapshots.push({
+        epic,
+        instrumentName: pair, // Use our standard pair identifier, not Capital.com's name
+        price,
+        status,
+        updateTime: price.timestamp,
+      });
+    } catch (err: any) {
+      strapi.log.warn(`Failed to fetch snapshot for ${pair}: ${err.message}`);
+      // Still add the pair with closed status and a zero price
+      snapshots.push({
+        epic: epic || pair.replace('/', ''),
+        instrumentName: pair,
+        price: {
+          bid: 0,
+          ask: 0,
+          mid: 0,
+          change: 0,
+          changePercent: 0,
+          timestamp: new Date().toISOString(),
+        },
+        status: 'closed',
+        updateTime: new Date().toISOString(),
+      });
     }
-  } catch (err: any) {
-    strapi.log.warn(`Market snapshots limited due to: ${err.message}`);
   }
 
   return snapshots;
@@ -509,9 +503,123 @@ export async function getMarketSnapshots(
  * Clear auth cache (useful when user updates credentials)
  */
 export function clearAuthCache(userId: number) {
-  for (const key of authCache.keys()) {
-    if (key.startsWith(`${userId}:`)) {
-      authCache.delete(key);
+  clearCapitalAuth(userId);
+}
+
+/**
+ * Fetch historical candle data for a specific date range
+ * Used when markets are closed to provide last week's data
+ */
+export async function getHistoricalCandlesForPeriod(
+  strapi: any,
+  userId: number,
+  pair: string,
+  fromDate: string,
+  toDate: string
+): Promise<{ candles: Candle[]; price: MarketPrice | null }> {
+  const epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
+  if (!epic) {
+    throw new Error(`Could not resolve EPIC for pair: ${pair}`);
+  }
+
+  let candles: Candle[] = [];
+  let price: MarketPrice | null = null;
+
+  try {
+    // Fetch 7 days of hourly data for detailed weekly context
+    candles = await executeWithRetry(
+      strapi, userId, 'demo', `history/${epic}`,
+      (client) => fetchCandles(client, epic, 'HOUR', 168) // 7 days of hourly data
+    );
+
+    // Try to get the last known price (from the most recent candle)
+    if (candles.length > 0) {
+      const lastCandle = candles[candles.length - 1];
+      price = {
+        bid: lastCandle.close,
+        ask: lastCandle.close,
+        mid: lastCandle.close,
+        change: candles.length > 1 ? lastCandle.close - candles[candles.length - 2].close : 0,
+        changePercent: candles.length > 1 && candles[candles.length - 2].close > 0
+          ? ((lastCandle.close - candles[candles.length - 2].close) / candles[candles.length - 2].close) * 100
+          : 0,
+        timestamp: lastCandle.timestamp,
+      };
+    }
+  } catch (err: any) {
+    strapi.log.warn(`Failed to fetch historical candles for ${pair}: ${err.message}`);
+  }
+
+  return { candles, price };
+}
+
+/**
+ * Format historical candle data into a concise text summary for the AI prompt
+ * Used when markets are closed to provide context for the LLM
+ */
+export function formatHistoricalSummary(
+  pair: string,
+  candles: Candle[],
+  price: MarketPrice | null
+): string {
+  if (!candles || candles.length === 0) {
+    return `No historical data available for ${pair}.`;
+  }
+
+  const closes = candles.map(c => c.close);
+  const highs = candles.map(c => c.high);
+  const lows = candles.map(c => c.low);
+
+  const weeklyHigh = Math.max(...highs);
+  const weeklyLow = Math.min(...lows);
+  const lastClose = price?.mid || closes[closes.length - 1];
+  const weekOpen = candles[0].open;
+  const weekChange = lastClose - weekOpen;
+  const weekChangePercent = weekOpen > 0 ? (weekChange / weekOpen) * 100 : 0;
+
+  let summary = `--- HISTORICAL DATA: ${pair} (Last 7 Trading Days) ---\n`;
+  summary += `Week Open: ${weekOpen.toFixed(4)}\n`;
+  summary += `Week Close: ${lastClose.toFixed(4)}\n`;
+  summary += `Weekly High: ${weeklyHigh.toFixed(4)}\n`;
+  summary += `Weekly Low: ${weeklyLow.toFixed(4)}\n`;
+  summary += `Weekly Change: ${weekChange >= 0 ? '+' : ''}${weekChange.toFixed(4)} (${weekChangePercent >= 0 ? '+' : ''}${weekChangePercent.toFixed(2)}%)\n\n`;
+
+  // Daily breakdown (last 7 days)
+  summary += `Daily Price Action:\n`;
+  const dailyGroups: { [key: string]: Candle[] } = {};
+  for (const c of candles) {
+    const day = c.timestamp ? c.timestamp.substring(0, 10) : 'unknown';
+    if (!dailyGroups[day]) dailyGroups[day] = [];
+    dailyGroups[day].push(c);
+  }
+
+  const dayKeys = Object.keys(dailyGroups).sort().slice(-7);
+  for (const day of dayKeys) {
+    const dayCandles = dailyGroups[day];
+    const dayHigh = Math.max(...dayCandles.map(c => c.high));
+    const dayLow = Math.min(...dayCandles.map(c => c.low));
+    const dayClose = dayCandles[dayCandles.length - 1].close;
+    const dayOpenVal = dayCandles[0].open;
+    const dayChange = dayClose - dayOpenVal;
+    summary += `  ${day}: O=${dayOpenVal.toFixed(4)} H=${dayHigh.toFixed(4)} L=${dayLow.toFixed(4)} C=${dayClose.toFixed(4)} (${dayChange >= 0 ? '+' : ''}${dayChange.toFixed(4)})\n`;
+  }
+
+  // Key levels
+  summary += `\nKey Levels (from last week's data):\n`;
+  summary += `  Resistance: ${weeklyHigh.toFixed(4)}\n`;
+  summary += `  Support: ${weeklyLow.toFixed(4)}\n`;
+  summary += `  Pivot (Close): ${lastClose.toFixed(4)}\n`;
+
+  // Last 5 hourly candles for recent context
+  const recentCandles = candles.slice(-5);
+  if (recentCandles.length > 0) {
+    summary += `\nLast 5 candles (most recent first):\n`;
+    for (let i = recentCandles.length - 1; i >= 0; i--) {
+      const c = recentCandles[i];
+      const time = c.timestamp ? new Date(c.timestamp).toUTCString() : 'N/A';
+      summary += `  [${time}] O: ${c.open.toFixed(4)} H: ${c.high.toFixed(4)} L: ${c.low.toFixed(4)} C: ${c.close.toFixed(4)}\n`;
     }
   }
+
+  return summary;
 }

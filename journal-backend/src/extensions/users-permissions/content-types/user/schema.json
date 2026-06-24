@@ -117,6 +117,49 @@
     "trading_plan": {
       "type": "json",
       "private": false
+    },
+    "ai_trader_risk_percent": {
+      "type": "float",
+      "default": 1.0,
+      "min": 0.1,
+      "max": 5.0
+    },
+    "ai_trader_max_daily_trades": {
+      "type": "integer",
+      "default": 3,
+      "min": 1,
+      "max": 20
+    },
+    "ai_trader_environment": {
+      "type": "enumeration",
+      "enum": ["demo", "real"],
+      "default": "demo"
+    },
+    "ai_monitor_enabled": {
+      "type": "boolean",
+      "default": false
+    },
+    "ai_monitor_interval": {
+      "type": "integer",
+      "default": 30,
+      "min": 5,
+      "max": 1440
+    },
+    "ai_monitor_pairs": {
+      "type": "json",
+      "default": []
+    },
+    "ai_monitor_timeframe": {
+      "type": "string",
+      "default": "15m"
+    },
+    "ai_monitor_sound": {
+      "type": "boolean",
+      "default": true
+    },
+    "ai_monitor_only_approved": {
+      "type": "boolean",
+      "default": true
     }
   }
 }

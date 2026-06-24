@@ -5,6 +5,9 @@ import { FormsModule } from '@angular/forms';
 import { Navbar } from '../navbar/navbar';
 import { AuthService } from '../../core/services/auth.service';
 import { ThemeService, ThemeMode } from '../../core/services/theme.service';
+import { AiMonitorService, MonitorSettings } from '../../core/services/ai-monitor.service';
+import { AiTraderService, AvailablePair } from '../../core/services/ai-trader.service';
+import { Subject, debounceTime, distinctUntilChanged } from 'rxjs';
 
 @Component({
   selector: 'app-settings',
@@ -41,17 +44,67 @@ export class Settings implements OnInit {
   themeMode: ThemeMode = 'system';
   isDarkModeNow: boolean = false;
 
+  // Trading Settings (AI Trader)
+  traderRiskPercent: number = 1.0;
+  traderMaxDailyTrades: number = 3;
+  traderEnvironment: 'demo' | 'real' = 'demo';
+
+  // AI Monitor Settings
+  monitorSettings: MonitorSettings = {
+    enabled: false,
+    interval: 30,
+    pairs: [],
+    timeframe: '15m',
+    soundEnabled: true,
+    onlyApproved: true,
+  };
+
+  // Pair management
+  /** All available pairs fetched from Capital.com */
+  allPairs: string[] = ['EUR/USD', 'GBP/USD', 'XAU/USD', 'USD/JPY'];
+  /** Raw pairs data from API (for search/picker) */
+  availablePairs: AvailablePair[] = [];
+  /** Whether we're loading pairs from Capital */
+  loadingPairs: boolean = false;
+  /** Error message if pairs fetch failed */
+  pairsError: string = '';
+  /** Search text for the pair picker dropdown */
+  pairSearchText: string = '';
+  /** Filtered available pairs for the search dropdown */
+  filteredAvailablePairs: AvailablePair[] = [];
+  /** Whether the pair picker dropdown is open */
+  pairPickerOpen: boolean = false;
+  /** Debounced search subject */
+  private pairSearchSubject = new Subject<string>();
+
+  // User's custom added pairs (non-default)
+  customPairs: string[] = [];
+
+  saveTradingStatus: string = '';
+
   constructor(
     private authService: AuthService,
     private themeService: ThemeService,
+    private aiMonitorService: AiMonitorService,
+    private aiTraderService: AiTraderService,
     private cdr: ChangeDetectorRef
   ) {}
 
   ngOnInit() {
     this.isOwner = this.authService.isOwner();
     this.loadUserProfile();
+    this.loadMonitorSettings();
+    this.loadAvailablePairs();
     this.themeMode = this.themeService.currentMode;
     this.updateIsDark();
+
+    // Debounced search for pair picker
+    this.pairSearchSubject.pipe(
+      debounceTime(200),
+      distinctUntilChanged()
+    ).subscribe(search => {
+      this.filterAvailablePairs(search);
+    });
   }
 
   setTheme(mode: ThemeMode) {
@@ -78,6 +131,17 @@ export class Settings implements OnInit {
         this.account_type = user.account_type || 'all';
         this.ai_provider = user.ai_provider || 'gemini';
         this.hasAiApiKey = user.hasApiKey || false;
+
+        // Load AI Trader settings
+        if (user.ai_trader_risk_percent !== undefined) {
+          this.traderRiskPercent = user.ai_trader_risk_percent;
+        }
+        if (user.ai_trader_max_daily_trades !== undefined) {
+          this.traderMaxDailyTrades = user.ai_trader_max_daily_trades;
+        }
+        if (user.ai_trader_environment !== undefined) {
+          this.traderEnvironment = user.ai_trader_environment;
+        }
         
         // Fetch AI config to check role and API key status
         this.authService.getAiConfig().subscribe({
@@ -96,8 +160,142 @@ export class Settings implements OnInit {
           }
         });
       },
-      error: (err) => console.error('Failed to load user profile', err)
     });
+  }
+
+  loadAvailablePairs() {
+    this.loadingPairs = true;
+    this.pairsError = '';
+
+    this.aiTraderService.getAvailablePairs(this.traderEnvironment).subscribe({
+      next: (response) => {
+        this.availablePairs = response.data;
+        // Build allPairs string list from available pairs
+        this.allPairs = response.data.map(p => p.name);
+        this.loadingPairs = false;
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.loadingPairs = false;
+        this.pairsError = 'Could not load pairs from broker. Using defaults.';
+        // Keep defaults (already set in declaration)
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  loadMonitorSettings() {
+    this.aiMonitorService.getSettings().subscribe({
+      next: (response: { data: MonitorSettings }) => {
+        this.monitorSettings = response.data;
+      },
+      error: () => {
+        // Use defaults
+      },
+    });
+  }
+
+  toggleMonitorPair(event: any, pair: string) {
+    if (event.target.checked) {
+      this.monitorSettings.pairs = [...this.monitorSettings.pairs, pair];
+    } else {
+      this.monitorSettings.pairs = this.monitorSettings.pairs.filter((p: string) => p !== pair);
+    }
+  }
+
+  /**
+   * Open the pair picker dropdown
+   */
+  openPairPicker() {
+    this.pairPickerOpen = true;
+    this.pairSearchText = '';
+    this.filteredAvailablePairs = this.availablePairs;
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Close the pair picker dropdown
+   */
+  closePairPicker() {
+    this.pairPickerOpen = false;
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Handle search input in pair picker
+   */
+  onPairSearchInput(value: string) {
+    this.pairSearchSubject.next(value);
+  }
+
+  /**
+   * Filter available pairs by search text
+   */
+  filterAvailablePairs(search: string) {
+    if (!search) {
+      this.filteredAvailablePairs = this.availablePairs;
+    } else {
+      const q = search.toLowerCase();
+      this.filteredAvailablePairs = this.availablePairs.filter(p =>
+        p.name.toLowerCase().includes(q) ||
+        p.epic.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q)
+      );
+    }
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Add a pair from the picker to the monitor list
+   */
+  addPairFromPicker(pair: AvailablePair) {
+    const name = pair.name;
+
+    // Check if already in the list
+    if (this.monitorSettings.pairs.includes(name)) {
+      this.closePairPicker();
+      return;
+    }
+
+    // Add to monitor pairs and auto-check it
+    this.monitorSettings.pairs = [...this.monitorSettings.pairs, name];
+
+    // Also add to allPairs if it's not there
+    if (!this.allPairs.includes(name)) {
+      this.allPairs = [...this.allPairs, name];
+      this.allPairs.sort();
+    }
+
+    this.closePairPicker();
+  }
+
+  /**
+   * Add a custom pair that is not in the dropdown
+   */
+  addCustomPair(customName: string) {
+    const name = customName.trim().toUpperCase();
+    if (!name || this.monitorSettings.pairs.includes(name)) return;
+
+    // Add to monitor pairs
+    this.monitorSettings.pairs = [...this.monitorSettings.pairs, name];
+
+    // Add to allPairs for display
+    if (!this.allPairs.includes(name)) {
+      this.allPairs = [...this.allPairs, name];
+      this.allPairs.sort();
+    }
+
+    this.pairSearchText = '';
+    this.closePairPicker();
+  }
+
+  /**
+   * Remove a pair from the monitor list entirely
+   */
+  removeMonitorPair(pair: string) {
+    this.monitorSettings.pairs = this.monitorSettings.pairs.filter((p: string) => p !== pair);
+
+    // Don't remove from allPairs — it can always be re-enabled
   }
 
   setSection(section: string) {
@@ -111,7 +309,6 @@ export class Settings implements OnInit {
   saveChanges() {
     this.saveStatus = 'saving';
     this.cdr.detectChanges();
-    console.log('[Settings] saveChanges called');
 
     const updateData: any = {
       trading_provider: this.trading_provider,
@@ -125,11 +322,8 @@ export class Settings implements OnInit {
     if (this.api_password) updateData.api_password = this.api_password;
     if (this.ai_api_key) updateData.ai_api_key = this.ai_api_key;
 
-    console.log('[Settings] Sending updateProfile with data:', JSON.stringify(updateData));
-
     this.authService.updateProfile(updateData).subscribe({
-      next: (response: any) => {
-        console.log('[Settings] updateProfile success:', JSON.stringify(response));
+      next: () => {
         this.saveStatus = 'success';
         
         // Update hasApiKey if we sent an API key
@@ -155,8 +349,7 @@ export class Settings implements OnInit {
           this.cdr.detectChanges();
         }, 3000);
       },
-      error: (err: any) => {
-        console.error('[Settings] Failed to update profile:', err);
+      error: () => {
         this.saveStatus = 'error';
         this.cdr.detectChanges();
         setTimeout(() => {
@@ -164,6 +357,50 @@ export class Settings implements OnInit {
           this.cdr.detectChanges();
         }, 3000);
       }
+    });
+  }
+
+  saveTradingSettings() {
+    this.saveTradingStatus = 'saving';
+    this.cdr.detectChanges();
+
+    // Save AI Trader settings via user profile
+    const updateData: any = {
+      ai_trader_risk_percent: this.traderRiskPercent,
+      ai_trader_max_daily_trades: this.traderMaxDailyTrades,
+      ai_trader_environment: this.traderEnvironment,
+    };
+
+    // Save monitor settings via monitor API
+    this.aiMonitorService.updateSettings(this.monitorSettings).subscribe({
+      next: () => {
+        // Also save AI Trader settings
+        this.authService.updateProfile(updateData).subscribe({
+          next: () => {
+            this.saveTradingStatus = 'success';
+            setTimeout(() => {
+              this.saveTradingStatus = '';
+              this.cdr.detectChanges();
+            }, 3000);
+          },
+          error: () => {
+            this.saveTradingStatus = 'error';
+            this.cdr.detectChanges();
+            setTimeout(() => {
+              this.saveTradingStatus = '';
+              this.cdr.detectChanges();
+            }, 3000);
+          }
+        });
+      },
+      error: () => {
+        this.saveTradingStatus = 'error';
+        this.cdr.detectChanges();
+        setTimeout(() => {
+          this.saveTradingStatus = '';
+          this.cdr.detectChanges();
+        }, 3000);
+      },
     });
   }
 }

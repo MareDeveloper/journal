@@ -25,6 +25,13 @@ export class Journal implements OnInit, OnDestroy {
   private accountTypeSub?: Subscription;
   private currentAccountType: string = 'all';
 
+  // Pagination state
+  currentPage: number = 1;
+  pageSize: number = 10;
+  totalTradesCount: number = 0;
+  totalPages: number = 1;
+  pageSizeOptions: number[] = [5, 10, 25];
+
   toggleView() {
     this.viewMode = this.viewMode === 'list' ? 'calendar' : 'list';
   }
@@ -74,16 +81,99 @@ export class Journal implements OnInit, OnDestroy {
   }
 
   loadTrades() {
-    this.tradeService.getTrades(1, 100, this.currentAccountType).subscribe({
+    this.tradeService.getTrades(this.currentPage, this.pageSize, this.currentAccountType).subscribe({
       next: (response) => {
         this.trades = response.data;
+        this.totalTradesCount = response.meta?.pagination?.total || this.trades.length;
+        this.totalPages = response.meta?.pagination?.pageCount || 1;
         this.filteredTrades = [...this.trades];
+        this.totalTrades = this.totalTradesCount; // Use total count from server
         this.calculateMetrics();
         this.applySearchFilter();
         this.cdr.detectChanges();
       },
-      error: (err) => console.error('Error loading trades', err)
+
+
+      error: () => {}
     });
+  }
+
+  // ---- Pagination Methods ----
+
+  /** Navigate to a specific page */
+  goToPage(page: number) {
+    if (page < 1 || page > this.totalPages || page === this.currentPage) return;
+    this.currentPage = page;
+    this.loadTrades();
+  }
+
+  /** Navigate to previous page */
+  prevPage() {
+    if (this.currentPage > 1) {
+      this.goToPage(this.currentPage - 1);
+    }
+  }
+
+  /** Navigate to next page */
+  nextPage() {
+    if (this.currentPage < this.totalPages) {
+      this.goToPage(this.currentPage + 1);
+    }
+  }
+
+  /** Change page size */
+  onPageSizeChange(newSize: number) {
+    this.pageSize = newSize;
+    this.currentPage = 1; // Reset to first page
+    this.loadTrades();
+  }
+
+  /** Helper for template: returns the minimum of two numbers */
+  MathMin(a: number, b: number): number {
+    return Math.min(a, b);
+  }
+
+  /** Generate array of page numbers to display */
+  get pageNumbers(): number[] {
+    const pages: number[] = [];
+    const maxVisible = 5; // Show max 5 page buttons
+    
+    if (this.totalPages <= maxVisible) {
+      for (let i = 1; i <= this.totalPages; i++) {
+        pages.push(i);
+      }
+    } else {
+      // Always show first page
+      pages.push(1);
+      
+      let start = Math.max(2, this.currentPage - 1);
+      let end = Math.min(this.totalPages - 1, this.currentPage + 1);
+      
+      // Adjust range if near edges
+      if (this.currentPage <= 2) {
+        end = Math.min(4, this.totalPages - 1);
+      }
+      if (this.currentPage >= this.totalPages - 1) {
+        start = Math.max(2, this.totalPages - 3);
+      }
+      
+      if (start > 2) {
+        pages.push(-1); // Ellipsis marker
+      }
+      
+      for (let i = start; i <= end; i++) {
+        pages.push(i);
+      }
+      
+      if (end < this.totalPages - 1) {
+        pages.push(-2); // Ellipsis marker
+      }
+      
+      // Always show last page
+      pages.push(this.totalPages);
+    }
+    
+    return pages;
   }
 
   getTagNames(trade: any): string[] {
@@ -143,9 +233,15 @@ export class Journal implements OnInit, OnDestroy {
   }
 
   calculateMetrics() {
-    if (this.trades.length === 0) return;
-
-    this.totalTrades = this.trades.length;
+    // Metrics should be calculated based on ALL trades, not just current page
+    // We'll fetch total metrics from the response or keep using all loaded data
+    // For now, keep using this.trades which represents current page data for display
+    // But the stats should ideally come from server-side aggregation
+    
+    if (this.trades.length === 0) {
+      // If we have total count but no trades on this page, skip
+      return;
+    }
 
     let grossProfit = 0;
     let grossLoss = 0;
@@ -163,7 +259,7 @@ export class Journal implements OnInit, OnDestroy {
     this.profitFactor = grossLoss === 0 ? grossProfit : (grossProfit / grossLoss);
 
     const winningTrades = this.trades.filter(t => Number(this.tradeService.getTradeData(t, 'profit_loss')) > 0);
-    this.winRate = (winningTrades.length / this.totalTrades) * 100;
+    this.winRate = this.trades.length > 0 ? (winningTrades.length / this.trades.length) * 100 : 0;
 
     // Determine the best trade
     this.theBestTrade = this.trades.reduce<Trade | null>((best, current) => {
@@ -256,8 +352,7 @@ ${tradeSummaries}`;
         this.aiAnalyzing = false;
         this.cdr.detectChanges();
       },
-      error: (error) => {
-        console.error('AI analysis failed:', error);
+      error: () => {
         this.aiAnalysisResult = 'Failed to analyze trades. Please ensure your API key is configured in Settings and try again.';
         this.aiAnalyzing = false;
         this.cdr.detectChanges();

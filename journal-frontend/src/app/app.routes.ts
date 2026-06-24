@@ -1,6 +1,7 @@
 import { Routes } from '@angular/router';
 import { authGuard } from './core/guards/auth.guard';
 import { authRedirectGuard } from './core/guards/auth-redirect.guard';
+import { ownerGuard } from './core/guards/owner.guard';
 
 export const routes: Routes = [
     {
@@ -46,6 +47,11 @@ export const routes: Routes = [
         path: 'settings',
         loadComponent: () => import('./components/settings/settings').then(m => m.Settings),
         canActivate: [authGuard]
+    },
+    {
+        path: 'ai-trader',
+        loadComponent: () => import('./components/ai-trader/ai-trader').then(m => m.AiTrader),
+        canActivate: [authGuard, ownerGuard]
     },
     {
         path: 'navbar',

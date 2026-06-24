@@ -40,6 +40,7 @@ interface SetupEvaluation {
   type: string;
   pair: string;
   timeframe: string;
+  direction?: 'BUY' | 'SELL' | 'NEUTRAL';
   status: 'approved' | 'rejected' | 'pending';
   confidence: number;
   reasoning: string;
@@ -269,31 +270,114 @@ export async function analyzeWithAgent(
   const tradingStyle: 'swing' | 'day_trading' =
     intent.trading_style === 'day_trading' || intent.type === 'day_trading' ? 'day_trading' : 'swing';
 
-  // 3. Fetch market data if this is a market analysis or setup evaluation
+  // 3. Check if markets are open or closed using market-hours service
+  let marketStatus: { open: boolean; reason?: string; label: string; nextOpen?: string; lastClose?: string } = { open: true, label: 'open' };
+  try {
+    const { getMarketStatus } = await import('./market-hours.js');
+    marketStatus = getMarketStatus();
+  } catch {
+    // market-hours module not available, assume open
+  }
+
+  // 4. Fetch market data if this is a market analysis or setup evaluation
   let marketContextStr: string | undefined;
   let marketContext: any = null;
+  let isMarketClosedAnalysis = false;
+
   if (intent.type === 'market_analysis' || intent.type === 'setup_evaluation') {
     if (intent.pair) {
-      try {
-        marketContext = await getMarketContext(
-          strapi,
-          userIdNum,
-          intent.pair,
-          (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H'
-        );
-        marketContextStr = formatMarketContext(marketContext, tradingStyle);
-      } catch (err: any) {
-        strapi.log.warn(`Market data fetch failed: ${err.message}`);
-        marketContextStr = `Market data temporarily unavailable for ${intent.pair}. Error: ${err.message}`;
+      if (marketStatus.open) {
+        // Market is open — fetch live data as usual
+        try {
+          marketContext = await getMarketContext(
+            strapi,
+            userIdNum,
+            intent.pair,
+            (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H'
+          );
+          marketContextStr = formatMarketContext(marketContext, tradingStyle);
+        } catch (err: any) {
+          strapi.log.warn(`Market data fetch failed: ${err.message}`);
+          marketContextStr = `Market data temporarily unavailable for ${intent.pair}. Error: ${err.message}`;
+        }
+      } else {
+        // Market is CLOSED — fetch historical data for the last 7 trading days
+        isMarketClosedAnalysis = true;
+        strapi.log.info(`[Agent] Market closed for ${intent.pair}. Fetching historical data.`);
+
+        try {
+          const { getMarketStatusMessage, getClosedMarketAnalysisPrompt, getHistoricalPeriod } = await import('./market-hours.js');
+          const { getHistoricalCandlesForPeriod, formatHistoricalSummary } = await import('./market-data.js');
+
+          const period = getHistoricalPeriod();
+          const { candles, price } = await getHistoricalCandlesForPeriod(
+            strapi, userIdNum, intent.pair, period.from, period.to
+          );
+
+          // Build the market status message
+          const statusMsg = getMarketStatusMessage(intent.pair);
+          const historicalSummary = formatHistoricalSummary(intent.pair, candles, price);
+
+          // Build the closed-market analysis prompt
+          marketContextStr = getClosedMarketAnalysisPrompt(intent.pair, historicalSummary);
+
+          // Add the market status at the top
+          marketContextStr = `${statusMsg}\n\n${marketContextStr}`;
+
+          // Create a minimal market context for the setupData fallback
+          if (candles.length > 0) {
+            const lastCandle = candles[candles.length - 1];
+            marketContext = {
+              price: {
+                mid: price?.mid || lastCandle.close,
+                bid: price?.bid || lastCandle.close,
+                ask: price?.ask || lastCandle.close,
+              },
+              candles: candles.slice(-10),
+              trend: lastCandle.close > candles[0].open ? 'bullish' as const : 'bearish' as const,
+              rsi14: undefined,
+            };
+          }
+        } catch (err: any) {
+          strapi.log.warn(`Historical data fetch failed: ${err.message}`);
+          marketContextStr = `Market is currently CLOSED. Historical data could not be retrieved. ${err.message}`;
+        }
       }
     }
   }
 
-  // 4. Determine trading style from intent and build prompts
-  const systemPrompt = buildSystemPrompt(tradingStyle);
+  // 5. Fetch the user's trading plan (if they have one) for additional context
+  let tradingPlanText: string | undefined;
+  try {
+    const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userIdNum },
+    });
+    if (dbUser?.trading_plan) {
+      const { formatTradingPlanForPrompt } = await import('./prompts.js');
+      tradingPlanText = formatTradingPlanForPrompt(dbUser.trading_plan);
+      if (tradingPlanText) {
+        strapi.log.info(`[Agent] Loaded trading plan for user ${userIdNum}`);
+      }
+    }
+  } catch (err: any) {
+    strapi.log.warn(`[Agent] Could not load trading plan for user ${userIdNum}: ${err.message}`);
+  }
+
+  // 6. Build prompts with market status context and optional trading plan
+  const systemPrompt = buildSystemPrompt(tradingStyle, tradingPlanText);
+
+  // Add market status to user prompt context
+  let userPromptExtra = '';
+  if (!marketStatus.open) {
+    userPromptExtra = `\n\n## CURRENT MARKET STATUS\nMarket is CLOSED: ${marketStatus.reason || 'Weekend/holiday'}`;
+    if (marketStatus.nextOpen) {
+      const nextOpenDate = new Date(marketStatus.nextOpen);
+      userPromptExtra += `\nNext open: ${nextOpenDate.toUTCString()}`;
+    }
+  }
 
   const userPrompt = buildUserPrompt({
-    message,
+    message: message + userPromptExtra,
     intent: intent.type,
     pair: intent.pair,
     timeframe: intent.timeframe,
@@ -305,7 +389,7 @@ export async function analyzeWithAgent(
     recentTradesSummary: context.recentTradesSummary,
   });
 
-  // 5. Call the LLM
+  // 7. Call the LLM
   let rawResponse: string;
   try {
     rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
@@ -317,33 +401,54 @@ export async function analyzeWithAgent(
     };
   }
 
-  // 6. Parse the response
+  // 8. Parse the response
   const response = parseLLMResponse(rawResponse);
 
-  // 7. If market analysis but no setupData returned, build one from available data
-  if ((intent.type === 'market_analysis' || intent.type === 'setup_evaluation') && !response.setupData && marketContext) {
-    const currentPrice = marketContext.price?.mid || 0;
-    const currentBid = marketContext.price?.bid || 0;
-    const currentAsk = marketContext.price?.ask || 0;
+  // 9. If market analysis or setup evaluation, ensure setupData is present
+  // The frontend needs setupData to show evaluation info in chat or trade suggestion card
+  if (intent.type === 'market_analysis' || intent.type === 'setup_evaluation') {
+    if (!response.setupData && marketContext) {
+      // LLM didn't include setupData — build a fallback
+      const currentPrice = marketContext.price?.mid || 0;
+      const currentBid = marketContext.price?.bid || 0;
+      const currentAsk = marketContext.price?.ask || 0;
 
-    response.setupData = {
-      type: 'Market Analysis',
-      pair: intent.pair || 'EUR/USD',
-      timeframe: intent.timeframe || '4H',
-      status: response.setupValidity === 'Approved' ? 'approved' :
-              response.setupValidity === 'Rejected' ? 'rejected' : 'pending',
-      confidence: marketContext?.rsi14 ? Math.round(Math.abs(marketContext.rsi14 - 50) * 2 + 30) : 50,
-      reasoning: response.technicalSummary || response.mentorFeedback || response.analysis?.substring(0, 200) || 'Analysis complete.',
-      riskLevel: response.calculatedRiskPercentage && response.calculatedRiskPercentage > 1 ? 'high' :
-                 response.calculatedRiskPercentage && response.calculatedRiskPercentage > 0.5 ? 'medium' : 'low',
-      entryZone: currentBid ? `${(currentBid - (currentPrice * 0.002)).toFixed(4)} – ${currentBid.toFixed(4)}` : undefined,
-      stopLoss: currentBid ? `${(currentBid - (currentPrice * 0.005)).toFixed(4)}` : undefined,
-      takeProfit: currentAsk ? `${(currentAsk + (currentPrice * 0.005)).toFixed(4)}` : undefined,
-      rMultiple: 2.0,
-    };
+      let fallbackStatus: 'approved' | 'rejected' | 'pending';
+      let fallbackDirection: 'BUY' | 'SELL' | 'NEUTRAL';
+
+      if (response.setupValidity === 'Approved') {
+        fallbackStatus = 'approved';
+        fallbackDirection = marketContext?.trend === 'bullish' ? 'BUY' : marketContext?.trend === 'bearish' ? 'SELL' : 'NEUTRAL';
+      } else if (response.setupValidity === 'Rejected') {
+        fallbackStatus = 'rejected';
+        fallbackDirection = 'NEUTRAL';
+      } else {
+        fallbackStatus = 'pending';
+        fallbackDirection = 'NEUTRAL';
+      }
+
+      response.setupData = {
+        type: 'Market Analysis',
+        pair: intent.pair || 'EUR/USD',
+        timeframe: intent.timeframe || '4H',
+        direction: fallbackDirection,
+        status: fallbackStatus,
+        confidence: fallbackStatus === 'approved' ? (marketContext?.rsi14 ? Math.round(Math.abs(marketContext.rsi14 - 50) * 2 + 30) : 50) : 0,
+        reasoning: response.technicalSummary || response.mentorFeedback || response.analysis?.substring(0, 200) || 'Analysis complete.',
+        riskLevel: response.calculatedRiskPercentage && response.calculatedRiskPercentage > 1 ? 'high' :
+                   response.calculatedRiskPercentage && response.calculatedRiskPercentage > 0.5 ? 'medium' : 'low',
+        entryZone: currentBid && fallbackStatus === 'approved' ? `${(currentBid - (currentPrice * 0.002)).toFixed(4)} - ${currentBid.toFixed(4)}` : undefined,
+        stopLoss: currentBid && fallbackStatus === 'approved' ? `${(currentBid - (currentPrice * 0.005)).toFixed(4)}` : undefined,
+        takeProfit: currentAsk && fallbackStatus === 'approved' ? `${(currentAsk + (currentPrice * 0.005)).toFixed(4)}` : undefined,
+        rMultiple: fallbackStatus === 'approved' ? 2.0 : undefined,
+      };
+    }
+
+    // Log what's being returned for debugging
+    strapi.log.info(`[Agent] Returning setupData: ${JSON.stringify(response.setupData)}`);
   }
 
-  // 8. Log the interaction for debugging
+  // 10. Log the interaction for debugging
   strapi.log.debug(`[Agent] ${intent.type} | ${intent.pair || 'N/A'} | Response length: ${response.analysis.length} chars`);
 
   return response;
@@ -351,29 +456,74 @@ export async function analyzeWithAgent(
 
 /**
  * Refresh market overview data for the dashboard strip
+ * If optionalPairs is provided, fetches snapshots for only those pairs.
  */
 export async function refreshMarketOverview(
   strapi: any,
-  userId: number
+  userId: number,
+  optionalPairs?: string[]
 ): Promise<any[]> {
   try {
-    const snapshots = await getMarketSnapshots(strapi, userId);
-    return snapshots.map((s: any) => ({
-      pair: s.instrumentName,
-      price: s.price.mid,
-      change: s.price.change,
-      changePercent: s.price.changePercent,
-      trend: s.price.change >= 0 ? 'bullish' : 'bearish',
-      signal: determineSignal(s.price.change, s.price.changePercent),
-    }));
+    const snapshots = await getMarketSnapshots(strapi, userId, optionalPairs);
+    // Map instrument names back to our standard pair identifiers
+    const instrumentToPair: Record<string, string> = {
+      'EUR/USD': 'EUR/USD',
+      'EURUSD': 'EUR/USD',
+      'GBP/USD': 'GBP/USD',
+      'GBPUSD': 'GBP/USD',
+      'GOLD': 'XAU/USD',
+      'Gold': 'XAU/USD',
+      'USD/JPY': 'USD/JPY',
+      'USDJPY': 'USD/JPY',
+    };
+
+    return snapshots.map((s: any) => {
+      const rawName = s.instrumentName || s.epic || '';
+      const pair = instrumentToPair[rawName] || instrumentToPair[s.epic] || rawName;
+
+      return {
+        pair,
+        price: s.price.mid,
+        change: s.price.change,
+        changePercent: s.price.changePercent,
+        trend: s.price.change >= 0 ? 'bullish' : 'bearish',
+        signal: determineSignal(s.price.change, s.price.changePercent, s.price.change >= 0 ? 'bullish' : 'bearish'),
+        status: s.status || 'closed',
+      };
+    });
   } catch (err: any) {
     strapi.log.warn('Market overview refresh failed:', err.message);
     return [];
   }
 }
 
-function determineSignal(change: number, changePercent: number): 'buy' | 'sell' | 'wait' {
-  if (changePercent > 0.3) return 'buy';
-  if (changePercent < -0.3) return 'sell';
+/**
+ * Determine the trading signal based on price change %, magnitude, and trend direction.
+ *
+ * The threshold of 0.3% was too high for forex pairs, which typically move
+ * 0.05%–0.20% daily. Now uses lower thresholds:
+ *   - >= 0.10% → strong move → buy/sell regardless of previous trend
+ *   - >= 0.05% → moderate move → buy/sell only when aligned with trend
+ *   - < 0.05%  → minor move → wait
+ */
+function determineSignal(
+  change: number,
+  changePercent: number,
+  trend: 'bullish' | 'bearish' | 'neutral'
+): 'buy' | 'sell' | 'wait' {
+  const absPct = Math.abs(changePercent);
+
+  // Strong directional move — signal aligns with the move direction
+  if (absPct >= 0.10) {
+    return changePercent > 0 ? 'buy' : 'sell';
+  }
+
+  // Moderate move — only signal if the move aligns with the established trend
+  if (absPct >= 0.05) {
+    if (trend === 'bullish' && changePercent > 0) return 'buy';
+    if (trend === 'bearish' && changePercent < 0) return 'sell';
+  }
+
+  // Small or inconclusive move — WAIT
   return 'wait';
 }

@@ -1,0 +1,209 @@
+/**
+ * AI Monitor Controller
+ * Manages AI-powered market monitoring settings and alerts
+ */
+
+export default ({ strapi }: { strapi: any }) => ({
+  async getSettings(ctx: any) {
+    const user = ctx.state.user;
+    if (!user) return ctx.unauthorized();
+
+    const userId = await resolveNumericId(strapi, user.id);
+    const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userId },
+    });
+
+    if (!dbUser) return ctx.notFound('User not found');
+
+    return {
+      data: {
+        enabled: dbUser.ai_monitor_enabled || false,
+        interval: dbUser.ai_monitor_interval || 30,
+        pairs: dbUser.ai_monitor_pairs || [],
+        timeframe: dbUser.ai_monitor_timeframe || '15m',
+        soundEnabled: dbUser.ai_monitor_sound !== false,
+        onlyApproved: dbUser.ai_monitor_only_approved !== false,
+      },
+    };
+  },
+
+  async updateSettings(ctx: any) {
+    const user = ctx.state.user;
+    if (!user) return ctx.unauthorized();
+
+    const userId = await resolveNumericId(strapi, user.id);
+    const { enabled, interval, pairs, timeframe, soundEnabled, onlyApproved } = ctx.request.body;
+
+    const updateData: Record<string, any> = {};
+    if (enabled !== undefined) updateData.ai_monitor_enabled = enabled;
+    if (interval !== undefined) updateData.ai_monitor_interval = interval;
+    if (pairs !== undefined) updateData.ai_monitor_pairs = pairs;
+    if (timeframe !== undefined) updateData.ai_monitor_timeframe = timeframe;
+    if (soundEnabled !== undefined) updateData.ai_monitor_sound = soundEnabled;
+    if (onlyApproved !== undefined) updateData.ai_monitor_only_approved = onlyApproved;
+
+    await strapi.db.query('plugin::users-permissions.user').update({
+      where: { id: userId },
+      data: updateData,
+    });
+
+    return { ok: true, message: 'Monitoring settings saved' };
+  },
+
+  async getAlerts(ctx: any) {
+    const user = ctx.state.user;
+    if (!user) return ctx.unauthorized();
+
+    const userId = await resolveNumericId(strapi, user.id);
+
+    const pending = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
+      where: { user: userId, status: 'pending_review' },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const history = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
+      where: { user: userId, status: { $in: ['executed', 'dismissed', 'expired'] } },
+      orderBy: { createdAt: 'desc' },
+      limit: 50,
+    });
+
+    return {
+      data: {
+        pending: (pending || []).map(formatAlert),
+        history: (history || []).map(formatAlert),
+        unreadCount: (pending || []).length,
+      },
+    };
+  },
+
+  async updateAlert(ctx: any) {
+    const user = ctx.state.user;
+    if (!user) return ctx.unauthorized();
+
+    const { id } = ctx.params;
+    const { action } = ctx.request.body;
+    const userId = await resolveNumericId(strapi, user.id);
+
+    const alert = await strapi.db.query('api::ai-monitor.ai-monitor').findOne({
+      where: { id, user: userId },
+    });
+
+    if (!alert) return ctx.notFound('Alert not found');
+
+    const status = action === 'dismiss' ? 'dismissed' : 'expired';
+
+    await strapi.db.query('api::ai-monitor.ai-monitor').update({
+      where: { id },
+      data: { status },
+    });
+
+    return { ok: true, message: `Alert ${status}` };
+  },
+
+  async triggerCheck(ctx: any) {
+    const user = ctx.state.user;
+    if (!user) return ctx.unauthorized();
+
+    const userId = await resolveNumericId(strapi, user.id);
+    const settings = await getMonitorSettings(strapi, userId);
+
+    if (!settings.enabled || !settings.pairs.length) {
+      return { ok: false, message: 'Monitoring is not enabled or no pairs selected' };
+    }
+
+    strapi.log.info(`[AI Monitor] Manual triggerCheck for user ${userId}: pairs=${settings.pairs.join(', ')}, timeframe=${settings.timeframe}`);
+
+    const { checkPairForSetup } = await import('../services/ai-monitor.js');
+    const alerts: any[] = [];
+    const errors: string[] = [];
+
+    for (const pair of settings.pairs) {
+      try {
+        const result = await checkPairForSetup(strapi, userId, pair, settings.timeframe);
+        if (result) {
+          const alert = await strapi.db.query('api::ai-monitor.ai-monitor').create({
+            data: {
+              user: userId,
+              pair: result.pair,
+              direction: result.direction,
+              entryZone: result.entryZone,
+              stopLoss: result.stopLoss,
+              takeProfit: result.takeProfit,
+              confidence: result.confidence,
+              reasoning: result.reasoning,
+              type: result.type,
+              timeframe: settings.timeframe,
+              status: 'pending_review',
+              publishedAt: new Date(),
+            },
+          });
+          alerts.push(formatAlert(alert));
+          strapi.log.info(`[AI Monitor] ✅ Alert created for ${pair}: ${result.direction}`);
+        } else {
+          strapi.log.info(`[AI Monitor] ⏭️ No alert for ${pair} (no valid setup found)`);
+        }
+      } catch (err: any) {
+        strapi.log.warn(`[AI Monitor] Check failed for ${pair}: ${err.message}`);
+        errors.push(`${pair}: ${err.message}`);
+      }
+    }
+
+    strapi.log.info(`[AI Monitor] triggerCheck complete: ${alerts.length} alert(s) created`);
+
+    return {
+      ok: true,
+      message: alerts.length > 0
+        ? `Created ${alerts.length} alert(s)`
+        : `No valid setups found${errors.length > 0 ? ` (${errors.length} error(s))` : ''}`,
+      alerts,
+      details: {
+        pairsChecked: settings.pairs.length,
+        alertsCreated: alerts.length,
+        errors: errors.length > 0 ? errors : undefined,
+      },
+    };
+  },
+});
+
+async function resolveNumericId(strapi: any, id: any): Promise<number> {
+  if (typeof id === 'number') return id;
+  if (typeof id === 'string' && /^\d+$/.test(id)) return parseInt(id, 10);
+  const user = await strapi.db.query('plugin::users-permissions.user').findOne({
+    where: { documentId: id },
+  });
+  if (!user) throw new Error('User not found');
+  return user.id;
+}
+
+export async function getMonitorSettings(strapi: any, userId: number) {
+  const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+    where: { id: userId },
+  });
+  return {
+    enabled: dbUser?.ai_monitor_enabled || false,
+    interval: dbUser?.ai_monitor_interval || 30,
+    pairs: dbUser?.ai_monitor_pairs || [],
+    timeframe: dbUser?.ai_monitor_timeframe || '15m',
+    soundEnabled: dbUser?.ai_monitor_sound !== false,
+    onlyApproved: dbUser?.ai_monitor_only_approved !== false,
+  };
+}
+
+export { resolveNumericId };
+
+function formatAlert(alert: any) {
+  return {
+    id: alert.id,
+    pair: alert.pair,
+    direction: alert.direction,
+    entryZone: alert.entryZone,
+    stopLoss: alert.stopLoss,
+    takeProfit: alert.takeProfit,
+    confidence: alert.confidence,
+    reasoning: alert.reasoning,
+    type: alert.type,
+    timeframe: alert.timeframe,
+    status: alert.status,
+    createdAt: alert.createdAt,
+  };
+}

@@ -1,12 +1,24 @@
 module.exports = {
-    // '0 18 * * *': async () => {
-    //     console.log('Cron task running: Syncing trades with Capital API...');
+  // Run AI Monitor every 5 minutes (to support 5m / 15m timeframes)
+  // Lower timeframes like 5m need frequent checks to catch setups before they expire
+  '*/5 * * * *': async ({ strapi }) => {
+    try {
+      const { runMonitoringCheck } = await import('../src/api/ai-monitor/services/ai-monitor.js');
 
-    //     try {
-    //         await strapi.service('api::trade.trade').syncTrades();
-    //         console.log('Cron task completed: Trades synced.');
-    //     } catch (error) {
-    //         console.error('Error syncing trades:', error);
-    //     }
-    // },
+      const users = await strapi.db.query('plugin::users-permissions.user').findMany({
+        where: {
+          ai_monitor_enabled: true,
+        },
+      });
+
+      for (const user of users) {
+        const pairs = user.ai_monitor_pairs || [];
+        if (pairs.length === 0) continue;
+        
+        await runMonitoringCheck(strapi, user.id);
+      }
+    } catch (err) {
+      console.error('[AI Monitor Cron] Error:', err.message);
+    }
+  },
 };
