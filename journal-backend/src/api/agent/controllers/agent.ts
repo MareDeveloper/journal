@@ -87,6 +87,7 @@ export default ({ strapi }) => ({
           pair: intent.pair || null,
           timeframe: intent.timeframe || null,
           userThesis: intent.userThesis || message,
+          trading_style: intent.trading_style,
         },
         context: {
           accountBalance: context?.accountBalance || 10000,
@@ -181,7 +182,22 @@ export default ({ strapi }) => ({
 
     try {
       const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
-      const snapshots = await refreshMarketOverview(strapi, userId);
+
+      // Fetch the user's monitor pairs directly from the user record
+      let monitorPairs: string[] | undefined;
+      try {
+        const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: userId },
+        });
+        if (dbUser?.ai_monitor_pairs && Array.isArray(dbUser.ai_monitor_pairs) && dbUser.ai_monitor_pairs.length > 0) {
+          monitorPairs = dbUser.ai_monitor_pairs;
+          strapi.log.info(`[Agent] Market overview using ${monitorPairs.length} monitor pairs`);
+        }
+      } catch {
+        // Ignore — use defaults
+      }
+
+      const snapshots = await refreshMarketOverview(strapi, userId, monitorPairs);
       return { data: snapshots };
     } catch (error: any) {
       strapi.log.error('[Agent] Market overview failed:', error.message);

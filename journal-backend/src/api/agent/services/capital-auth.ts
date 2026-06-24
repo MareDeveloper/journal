@@ -1,0 +1,220 @@
+/**
+ * Shared Capital.com Authentication Module
+ *
+ * Both market-data.ts (agent service) and ai-trader.ts use this module
+ * to authenticate with Capital.com. This ensures:
+ * - A single auth cache is shared across all services
+ * - A single concurrency lock prevents hitting the 1 req/sec rate limit
+ * - Credential decryption logic is centralized
+ */
+
+import axios from 'axios';
+import 'dotenv/config';
+
+const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
+const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
+
+export interface CapitalAuth {
+  securityToken: string;
+  cstToken: string;
+}
+
+interface CachedAuth {
+  auth: CapitalAuth;
+  expiresAt: number;
+}
+
+// Auth cache — shared across all services importing this module
+const AUTH_CACHE_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const authCache: Map<string, CachedAuth> = new Map();
+
+// Lock to prevent multiple simultaneous auth calls (Capital.com has 1 req/sec limit)
+const authLocks: Map<string, Promise<CapitalAuth>> = new Map();
+
+/**
+ * Get the base URL for a given environment
+ */
+export function getBaseUrl(environment: 'demo' | 'real'): string {
+  return environment === 'demo' ? CAPITAL_API_DEMO_URL : CAPITAL_API_BASE_URL;
+}
+
+/**
+ * Decrypt credentials helper that handles both encrypted and plain text
+ */
+function safeDecrypt(decryptFn: (text: string) => string, value: string): string {
+  try {
+    const decrypted = decryptFn(value);
+    return decrypted || value;
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Internal: perform the actual authentication with Capital.com (no caching, no locking)
+ */
+async function authenticateWithCapital(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real'
+): Promise<{ auth: CapitalAuth; baseUrl: string }> {
+  const { decrypt } = await import('../../../utils/encryption.js');
+
+  const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+    where: { id: userId },
+  });
+
+  if (!dbUser || !dbUser.api_key || !dbUser.api_identifier || !dbUser.api_password) {
+    throw new Error('No Capital.com API credentials configured. Please set them in Settings.');
+  }
+
+  const credentials = {
+    apiKey: safeDecrypt(decrypt, dbUser.api_key),
+    identifier: safeDecrypt(decrypt, dbUser.api_identifier),
+    password: safeDecrypt(decrypt, dbUser.api_password),
+  };
+
+  const baseUrl = getBaseUrl(environment);
+
+  const response = await axios.post(`${baseUrl}/session`, {
+    identifier: credentials.identifier,
+    password: credentials.password,
+  }, {
+    headers: {
+      'X-CAP-API-KEY': credentials.apiKey,
+      'Content-Type': 'application/json',
+    },
+  });
+
+  return {
+    auth: {
+      securityToken: response.headers['x-security-token'],
+      cstToken: response.headers['cst'],
+    },
+    baseUrl,
+  };
+}
+
+/**
+ * Get authenticated Capital.com API client for a user.
+ *
+ * - Uses a concurrency lock to prevent hitting Capital's 1 req/sec limit on /session
+ * - Caches auth tokens for 8 hours
+ * - When multiple requests arrive simultaneously for the same user+env, only one
+ *   authenticates and the others wait for the cached result
+ */
+export async function getAuthenticatedClient(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real' = 'demo'
+) {
+  const cacheKey = `${userId}:${environment}`;
+  const cached = authCache.get(cacheKey);
+
+  if (cached && cached.expiresAt > Date.now()) {
+    return createClient(cached.auth, environment);
+  }
+
+  // Use a lock to prevent simultaneous auth calls
+  let pendingAuth = authLocks.get(cacheKey);
+
+  if (!pendingAuth) {
+    pendingAuth = (async () => {
+      try {
+        const result = await authenticateWithCapital(strapi, userId, environment);
+
+        authCache.set(cacheKey, {
+          auth: result.auth,
+          expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+        });
+
+        return result.auth;
+      } catch (error: any) {
+        strapi.log.error(`[Capital] Auth failed for user ${userId} (${environment}):`, error.response?.data?.errorCode || error.message);
+        throw new Error(error.response?.data?.errorCode || 'Failed to authenticate with Capital.com');
+      } finally {
+        authLocks.delete(cacheKey);
+      }
+    })();
+
+    authLocks.set(cacheKey, pendingAuth);
+  } else {
+    strapi.log.debug(`[Capital] Waiting for ongoing auth to ${environment}...`);
+  }
+
+  const auth = await pendingAuth;
+  return createClient(auth, environment);
+}
+
+/**
+ * Re-authenticate and update the cache (used when a 401 is detected)
+ */
+export async function refreshAuth(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real'
+): Promise<CapitalAuth> {
+  const cacheKey = `${userId}:${environment}`;
+  authCache.delete(cacheKey); // clear stale entry
+
+  const result = await authenticateWithCapital(strapi, userId, environment);
+
+  authCache.set(cacheKey, {
+    auth: result.auth,
+    expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+  });
+
+  return result.auth;
+}
+
+/**
+ * Clear auth cache for a user (useful when credentials are updated)
+ */
+export function clearAuthCache(userId: number) {
+  for (const key of authCache.keys()) {
+    if (key.startsWith(`${userId}:`)) {
+      authCache.delete(key);
+    }
+  }
+}
+
+/**
+ * Create an axios client with auth headers for subsequent API calls
+ */
+export function createClient(auth: CapitalAuth, environment: 'demo' | 'real') {
+  return axios.create({
+    baseURL: getBaseUrl(environment),
+    headers: {
+      'X-SECURITY-TOKEN': auth.securityToken,
+      'CST': auth.cstToken,
+      'Content-Type': 'application/json',
+    },
+  });
+}
+
+/**
+ * Execute an API call with automatic retry on 401 (stale session).
+ * On 401, it refreshes authentication and retries exactly once.
+ */
+export async function executeWithRetry<T>(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real',
+  label: string,
+  fn: (client: any) => Promise<T>,
+  retried: boolean = false
+): Promise<T> {
+  const client = await getAuthenticatedClient(strapi, userId, environment);
+
+  try {
+    return await fn(client);
+  } catch (error: any) {
+    if (error?.response?.status === 401 && !retried) {
+      strapi.log.warn(`[Capital] 401 on ${label} — refreshing auth and retrying...`);
+      const auth = await refreshAuth(strapi, userId, environment);
+      const freshClient = createClient(auth, environment);
+      return await fn(freshClient);
+    }
+    throw error;
+  }
+}

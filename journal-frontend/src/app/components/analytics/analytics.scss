@@ -86,6 +86,78 @@ $border-radius-badge: 0.5rem;
   margin-bottom: 0;
 }
 
+.market-strip-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 1rem;
+
+  .section-title {
+    margin-bottom: 0;
+  }
+}
+
+// Global market status pill
+.global-market-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.3rem 0.75rem;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+
+  &.status-open {
+    background-color: var(--green-light);
+    color: var(--green);
+
+    .status-dot {
+      background-color: var(--green);
+      box-shadow: 0 0 6px rgba(16, 185, 129, 0.4);
+      animation: pulse-dot 2s infinite;
+    }
+  }
+
+  &.status-closed {
+    background-color: #fef3c7;
+    color: #d97706;
+
+    .status-dot {
+      background-color: #d97706;
+    }
+  }
+
+  .status-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+}
+
+// Closed-market banner
+.market-closed-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.6rem 1rem;
+  border-radius: 0.75rem;
+  background-color: #fef3c7;
+  color: #92400e;
+  font-size: 0.8rem;
+  font-weight: 600;
+  margin-bottom: 1rem;
+  border: 1px solid #fcd34d;
+
+  svg {
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+  }
+}
+
 .market-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -118,6 +190,24 @@ $border-radius-badge: 0.5rem;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
   }
 
+  // Closed market card style
+  &.card-closed {
+    opacity: 0.7;
+    border-color: var(--border-color);
+    background-image: repeating-linear-gradient(
+      45deg,
+      transparent,
+      transparent 6px,
+      rgba(0, 0, 0, 0.02) 6px,
+      rgba(0, 0, 0, 0.02) 12px
+    );
+
+    &:hover {
+      transform: none;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+    }
+  }
+
   @media (max-width: 640px) {
     padding: 0.875rem;
   }
@@ -133,6 +223,26 @@ $border-radius-badge: 0.5rem;
   font-size: 0.9rem;
   font-weight: 700;
   color: var(--text-primary);
+}
+
+.market-pair-right {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.market-closed-badge {
+  display: inline-block;
+  padding: 0.15rem 0.45rem;
+  border-radius: 0.35rem;
+  background-color: #fef3c7;
+  color: #d97706;
+  font-size: 0.6rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border: 1px solid #fcd34d;
+  line-height: 1.2;
 }
 
 .market-trend-icon {

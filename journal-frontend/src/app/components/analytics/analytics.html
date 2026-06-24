@@ -6,12 +6,31 @@
   <div class="analytics-body">
     <!-- ===== MARKET OVERVIEW STRIP ===== -->
     <section class="market-strip">
-      <h2 class="section-title">Market Overview</h2>
+      <div class="market-strip-header">
+        <h2 class="section-title">Market Overview</h2>
+        <!-- Global market status pill -->
+        <span class="global-market-status" [class.status-open]="isAnyMarketOpen()" [class.status-closed]="!isAnyMarketOpen()">
+          <span class="status-dot"></span>
+          {{ isAnyMarketOpen() ? 'Markets Open' : 'Markets Closed' }}
+        </span>
+      </div>
+
+      <!-- Closed-market banner -->
+      <div class="market-closed-banner" *ngIf="!isAnyMarketOpen()">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 256 256">
+          <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-128v64a8,8,0,0,0,16,0V88a8,8,0,0,0-16,0Z"/>
+        </svg>
+        <span>Markets currently closed (Weekend/Holiday). Showing last available prices.</span>
+      </div>
+
       <div class="market-grid">
-        <div class="market-card" *ngFor="let market of markets">
+        <div class="market-card" *ngFor="let market of markets" [class.card-closed]="market.status === 'closed'">
           <div class="market-pair-row">
             <span class="market-pair">{{ market.pair }}</span>
-            <i class="market-trend-icon" [class]="getTrendIcon(market.trend)" [style.color]="getTrendColor(market.trend)"></i>
+            <div class="market-pair-right">
+              <span class="market-closed-badge" *ngIf="market.status === 'closed'" title="Market Closed">Closed</span>
+              <i class="market-trend-icon" [class]="getTrendIcon(market.trend)" [style.color]="getTrendColor(market.trend)"></i>
+            </div>
           </div>
           <div class="market-price-row">
             <span class="market-price">{{ market.pair === 'XAU/USD' ? (market.price | number:'1.2-2') : (market.price | number:'1.4-4') }}</span>

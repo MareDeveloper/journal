@@ -1,0 +1,58 @@
+<div class="notification-wrapper" (click)="$event.stopPropagation()">
+  <button class="notification-bell" (click)="togglePanel()" [class.has-alerts]="unreadCount > 0">
+    <svg xmlns="http://www.w3.org/2000/svg" width="20px" height="20px" fill="currentColor" viewBox="0 0 256 256">
+      <path d="M225.13,186.61,216,164.07V104A88,88,0,0,0,136,18.32V8a8,8,0,0,0-16,0V18.32A88,88,0,0,0,40,104v60.07l-9.13,22.54A8,8,0,0,0,38,196.92l39.75,6.85A40,40,0,0,0,128,240a40,40,0,0,0,50.22-36.23l39.75-6.85a8,8,0,0,0,7.16-12.31ZM128,224a24,24,0,0,1-23.42-18.5l46.85-8.07A24,24,0,0,1,128,224Z"></path>
+    </svg>
+    <span class="badge" *ngIf="unreadCount > 0">{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
+  </button>
+
+  <div class="notification-panel" *ngIf="panelOpen">
+    <div class="panel-header">
+      <h3>AI Alerts</h3>
+      <button class="panel-action-btn" (click)="refresh()" title="Refresh">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16px" height="16px" fill="currentColor" viewBox="0 0 256 256">
+          <path d="M197.67,186.37a8,8,0,0,1,0,11.35C196.58,198.82,163,232,128,232c-31.14,0-55.38-17.08-68.49-38.48L88,168H24v64l22.14-22.15C61.2,233.83,88.53,248,128,248c47.68,0,83.47-33.69,85.75-35.83a8,8,0,0,1,11.32-.11,8,8,0,0,1,.22,11.43C222.55,226.89,183.09,264,128,264,44.91,264,8,183.46,8,128,8,72.29,44.7-8,128-8c62.15,0,97.65,28.76,111.83,48.43L256,24.29V88H192l21.93-21.93-.13-.18C199.25,45.73,167.06,8,128,8,39.31,8,24,93.91,24,128,24,195.8,68.14,248,128,248c35.89,0,62.91-13.43,75.38-32.87a8,8,0,0,1,13.62,8.74l-.82-1.28Z"></path>
+        </svg>
+      </button>
+      <button class="panel-action-btn" (click)="panelOpen = false" title="Close">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16px" height="16px" fill="currentColor" viewBox="0 0 256 256">
+          <path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z"></path>
+        </svg>
+      </button>
+    </div>
+
+    <div class="alerts-list" *ngIf="pendingAlerts.length > 0; else noAlerts">
+      <div class="alert-item clickable" *ngFor="let alert of pendingAlerts" (click)="openAlert(alert)">
+        <div class="alert-direction" [class.buy]="alert.direction === 'BUY'" [class.sell]="alert.direction === 'SELL'">
+          {{ alert.direction }}
+        </div>
+        <div class="alert-body">
+          <div class="alert-header">
+            <span class="alert-pair">{{ alert.pair }}</span>
+            <span class="alert-timeframe">{{ alert.timeframe }}</span>
+          </div>
+          <div class="alert-details">
+            <span *ngIf="alert.entryZone">Entry: {{ alert.entryZone }}</span>
+            <span *ngIf="alert.stopLoss">SL: {{ alert.stopLoss }}</span>
+            <span *ngIf="alert.takeProfit">TP: {{ alert.takeProfit }}</span>
+          </div>
+          <p class="alert-reasoning">{{ alert.reasoning }}</p>
+        </div>
+        <button class="dismiss-btn" (click)="dismiss($event, alert)" title="Dismiss">&times;</button>
+      </div>
+    </div>
+
+    <ng-template #noAlerts>
+      <div class="no-alerts">
+        <svg xmlns="http://www.w3.org/2000/svg" width="40px" height="40px" fill="currentColor" viewBox="0 0 256 256" opacity="0.3">
+          <path d="M225.13,186.61,216,164.07V104A88,88,0,0,0,136,18.32V8a8,8,0,0,0-16,0V18.32A88,88,0,0,0,40,104v60.07l-9.13,22.54A8,8,0,0,0,38,196.92l39.75,6.85A40,40,0,0,0,128,240a40,40,0,0,0,50.22-36.23l39.75-6.85a8,8,0,0,0,7.16-12.31ZM128,224a24,24,0,0,1-23.42-18.5l46.85-8.07A24,24,0,0,1,128,224Z"></path>
+        </svg>
+        <p>No pending alerts</p>
+      </div>
+    </ng-template>
+
+    <div class="panel-footer" *ngIf="pendingAlerts.length > 0">
+      <button class="dismiss-all-btn" (click)="dismissAll()">Dismiss All</button>
+    </div>
+  </div>
+</div>

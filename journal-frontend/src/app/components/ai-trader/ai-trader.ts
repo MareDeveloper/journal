@@ -1,0 +1,710 @@
+import { Component, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
+
+import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
+import { RouterModule } from '@angular/router';
+import { Navbar } from '../navbar/navbar';
+import { AuthService } from '../../core/services/auth.service';
+import { AgentService, AgentResponse, MarketSnapshot, ChatMessage } from '../../core/services/agent.service';
+import { AiTraderService, AccountInfo, OpenPosition, TradeExecutionRequest } from '../../core/services/ai-trader.service';
+import { AiTraderAlertService } from '../../core/services/ai-trader-alert.service';
+import { MonitorAlert, AiMonitorService } from '../../core/services/ai-monitor.service';
+import { Subscription } from 'rxjs';
+
+interface TraderSettings {
+  riskPercent: number;
+  maxDailyTrades: number;
+  environment: 'demo' | 'real';
+}
+
+interface SuggestedTrade {
+  pair: string;
+  direction: 'BUY' | 'SELL';
+  entryZone: string;
+  stopLoss: number;
+  takeProfit: number;
+  confidence: number;
+  riskLevel: string;
+  rMultiple: number;
+  reasoning: string;
+  calculatedSize: number;
+  calculatedRiskAmount: number;
+  riskPercentOfAccount: number;
+}
+
+interface TradeLogEntry {
+  time: string;
+  pair: string;
+  direction: string;
+  size: number;
+  pnl: number;
+  status: 'open' | 'closed' | 'rejected';
+  positionId?: string;
+}
+
+@Component({
+  selector: 'app-ai-trader',
+  standalone: true,
+  imports: [CommonModule, FormsModule, RouterModule, Navbar],
+  templateUrl: './ai-trader.html',
+  styleUrl: './ai-trader.scss',
+})
+export class AiTrader implements OnInit, OnDestroy {
+  // Owner check
+  isOwner: boolean = false;
+
+  // Settings (loaded from saved user profile)
+  settings: TraderSettings = {
+    riskPercent: 1.0,
+    maxDailyTrades: 3,
+    environment: 'demo',
+  };
+  settingsChanged: boolean = false;
+  settingsOpen: boolean = false;
+
+  // Account info
+  accountInfo: AccountInfo | null = null;
+  loadingAccount: boolean = true;
+  accountError: string = '';
+
+  // Market snapshots
+  marketSnapshots: MarketSnapshot[] = [];
+  loadingMarket: boolean = true;
+
+  // Chat
+  chatMessages: ChatMessage[] = [];
+  chatInput: string = '';
+  analyzing: boolean = false;
+
+  // Suggested trade (from chat analysis or from notification alert)
+  suggestedTrade: SuggestedTrade | null = null;
+  executing: boolean = false;
+  executionResult: {
+    success: boolean;
+    dealReference?: string;
+    positionId?: string;
+    message: string;
+  } | null = null;
+  showConfirmDialog: boolean = false;
+
+  // Editable SL/TP
+  editableStopLoss: number = 0;
+  editableTakeProfit: number = 0;
+
+  // Open positions
+  openPositions: OpenPosition[] = [];
+  loadingPositions: boolean = false;
+
+  // Today's trade log
+  tradeLog: TradeLogEntry[] = [];
+  todayTradeCount: number = 0;
+
+  // Selected pair for analysis
+  selectedPair: string = 'EUR/USD';
+  selectedTimeframe: string = '4H';
+
+  // Available pairs — loaded from user's monitor settings
+  pairs: string[] = ['EUR/USD', 'GBP/USD', 'XAU/USD', 'USD/JPY'];
+  // Fallback defaults if monitor settings are empty
+  timeframes: string[] = ['5m', '15m', '1H', '4H', '1D'];
+
+  // Error state
+  errorMessage: string = '';
+
+  // Subscription for incoming alerts from notification bell
+  private alertSub: Subscription | null = null;
+
+  constructor(
+    private authService: AuthService,
+    private agentService: AgentService,
+    private aiTraderService: AiTraderService,
+    private aiMonitorService: AiMonitorService,
+    private alertService: AiTraderAlertService,
+    private cdr: ChangeDetectorRef
+  ) {}
+
+  ngOnInit() {
+    this.isOwner = this.authService.isOwner();
+
+    if (!this.isOwner) {
+      return;
+    }
+
+    // Load settings first — they contain the environment (demo/real)
+    // Account info and positions are loaded after settings are received
+    this.loadUserSettings();
+    this.loadMonitorPairs();
+    this.loadMarketData();
+    this.loadTodaysLog();
+
+    // Check if there's a pending alert from the notification bell
+    this.alertSub = this.alertService.pendingAlert$.subscribe((alert) => {
+      if (alert) {
+        // Auto-populate the trade suggestion from the alert
+        this.buildSuggestedTradeFromAlert(alert);
+        // Clear it so it doesn't re-trigger on page refresh
+        this.alertService.clearPendingAlert();
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  ngOnDestroy() {
+    if (this.alertSub) {
+      this.alertSub.unsubscribe();
+    }
+  }
+
+  // =========================================
+  // SETTINGS
+  // =========================================
+
+  /**
+   * Load the user's monitored pairs from settings and use them
+   * for the Market Watch and pair selector.
+   */
+  loadMonitorPairs() {
+    this.aiMonitorService.getSettings().subscribe({
+      next: (response) => {
+        const monitorPairs = response.data?.pairs || [];
+        if (monitorPairs.length > 0) {
+          this.pairs = monitorPairs;
+          // If the currently selected pair is no longer in the list, reset to first
+          if (!this.pairs.includes(this.selectedPair)) {
+            this.selectedPair = this.pairs[0];
+          }
+        }
+        // Keep defaults if monitor pairs is empty
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        // Keep defaults on error
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  loadUserSettings() {
+    // Load user settings first, then fetch account info with correct environment
+    this.authService.getCurrentUser().subscribe({
+      next: (user) => {
+        if (user.ai_trader_environment !== undefined) {
+          this.settings.environment = user.ai_trader_environment;
+        }
+        if (user.ai_trader_risk_percent !== undefined) {
+          this.settings.riskPercent = user.ai_trader_risk_percent;
+        }
+        if (user.ai_trader_max_daily_trades !== undefined) {
+          this.settings.maxDailyTrades = user.ai_trader_max_daily_trades;
+        }
+        // Now load account and positions with the correct environment
+        this.loadAccountInfo();
+        this.loadOpenPositions();
+      },
+      error: () => {
+        // On error, load with default (demo)
+        this.loadAccountInfo();
+        this.loadOpenPositions();
+      }
+    });
+  }
+
+  saveSettings() {
+    const updateData: any = {
+      ai_trader_risk_percent: this.settings.riskPercent,
+      ai_trader_max_daily_trades: this.settings.maxDailyTrades,
+      ai_trader_environment: this.settings.environment,
+    };
+
+    this.authService.updateProfile(updateData).subscribe({
+      next: () => {
+        this.settingsChanged = false;
+        // Reload account info if environment changed
+        this.loadAccountInfo();
+        this.loadOpenPositions();
+      },
+      error: (err) => {
+        this.errorMessage = 'Failed to save settings';
+      },
+    });
+  }
+
+  onSettingsChange() {
+    this.settingsChanged = true;
+  }
+
+  // =========================================
+  // ACCOUNT INFO
+  // =========================================
+
+  loadAccountInfo() {
+    this.loadingAccount = true;
+    this.accountError = '';
+
+    this.aiTraderService.getAccountInfo(this.settings.environment).subscribe({
+      next: (response) => {
+        this.accountInfo = response.data;
+        this.loadingAccount = false;
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.loadingAccount = false;
+        this.accountError = 'Could not fetch account info. Check your Capital.com API credentials.';
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  // =========================================
+  // MARKET DATA
+  // =========================================
+
+  loadMarketData() {
+    this.loadingMarket = true;
+
+    this.agentService.getMarketOverview().subscribe({
+      next: (response) => {
+        this.marketSnapshots = response.data || [];
+        this.loadingMarket = false;
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.loadingMarket = false;
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  // =========================================
+  // AI ANALYSIS (CHAT)
+  // =========================================
+
+  sendMessage() {
+    if (!this.chatInput.trim() || this.analyzing) return;
+
+    const userMessage = this.chatInput.trim();
+    this.chatInput = '';
+
+    // Add user message to chat
+    this.chatMessages.push({ role: 'user', text: userMessage });
+
+    // Extract pair from the user's message
+    // If they mention a specific pair in their text, use that; otherwise fall back to dropdown
+    const msgLower = userMessage.toLowerCase();
+    const mentionedPair = this.pairs.find(p => msgLower.includes(p.toLowerCase().replace('/', '')) || msgLower.includes(p.toLowerCase()));
+    const effectivePair = mentionedPair || this.selectedPair;
+
+    // Timeframe comes from the dropdown selector
+    const effectiveTf = this.selectedTimeframe;
+
+    // Determine if the user wants day trading or swing analysis based on the selected timeframe
+    const isDayTrading = effectiveTf === '5m' || effectiveTf === '15m' ||
+                        msgLower.includes('day trade') || msgLower.includes('intraday');
+    const effectiveStyle = isDayTrading ? 'day_trading' : 'swing';
+
+    // Call the AI agent for analysis
+    this.analyzing = true;
+    this.executionResult = null;
+    this.suggestedTrade = null;
+
+    this.agentService.analyze({
+      userId: '',
+      message: userMessage,
+      intent: {
+        type: 'market_analysis',
+        pair: effectivePair,
+        timeframe: effectiveTf,
+        userThesis: userMessage,
+        trading_style: effectiveStyle,
+      },
+      context: {
+        accountBalance: this.accountInfo?.balance || 10000,
+        recentTradesSummary: '',
+        disciplineScore: 80,
+        dailyTradeCount: this.todayTradeCount,
+        dailyMaxTrades: this.settings.maxDailyTrades,
+      },
+    }).subscribe({
+      next: (response) => {
+        this.analyzing = false;
+
+        // Add mentor response to chat
+        this.chatMessages.push({ role: 'mentor', text: response.analysis || 'Analysis complete.' });
+
+        // Check if setupData was returned by the LLM/backend
+        if (response.setupData) {
+          if (response.setupData.status === 'approved' && response.setupData.direction !== 'NEUTRAL' 
+              && response.setupData.entryZone && response.setupData.stopLoss && response.setupData.takeProfit) {
+            // Approved trade with clear entry — show trade suggestion card
+            this.buildSuggestedTrade(response);
+          } else {
+            // Not approved, neutral, or missing entry details — show evaluation in chat
+            const directionInfo = response.setupData.direction 
+              ? `Direction: ${response.setupData.direction} | ` 
+              : '';
+            this.chatMessages.push({
+              role: 'mentor',
+              text: `⚠️ Setup evaluation: **${response.setupData.status?.toUpperCase()}** — ${response.setupData.reasoning || 'The AI does not recommend entering this trade.'}\n\n${directionInfo}Risk: ${response.setupData.riskLevel || 'N/A'} | Confidence: ${response.setupData.confidence || 'N/A'}% | R:R: ${response.setupData.rMultiple || 'N/A'}`,
+            });
+          }
+        } else {
+          // No setupData at all — just add a basic note
+          this.chatMessages.push({
+            role: 'mentor',
+            text: '📊 Analysis complete. No trade setup data was generated.',
+          });
+        }
+
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.analyzing = false;
+        this.chatMessages.push({
+          role: 'mentor',
+          text: '❌ Failed to analyze. Please ensure your AI API key is configured in Settings.',
+        });
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /**
+   * Build a suggested trade from an AI Monitor alert (from notification bell)
+   */
+  buildSuggestedTradeFromAlert(alert: MonitorAlert) {
+    const balance = this.accountInfo?.balance || 10000;
+
+    const entryParts = alert.entryZone.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
+    const entryPrice = entryParts[0] || 0;
+    const sl = parseFloat(alert.stopLoss) || 0;
+    const tp = parseFloat(alert.takeProfit) || 0;
+
+    if (!entryPrice || !sl || !tp) {
+      // Fall back to chat message if we can't parse
+      this.chatMessages.push({
+        role: 'mentor',
+        text: `📊 Alert from monitor: **${alert.type || 'Setup'}** for ${alert.pair} (${alert.timeframe})\n\n${alert.reasoning}\n\n⚠️ Could not auto-fill trade card. Please analyze manually.`,
+      });
+      return;
+    }
+
+    // Calculate position size based on risk %
+    const riskPercent = this.settings.riskPercent / 100;
+    const riskAmount = balance * riskPercent;
+    const priceRisk = Math.abs(entryPrice - sl);
+    const calculatedSize = priceRisk > 0 
+      ? Math.round((riskAmount / priceRisk) * 100) / 100 
+      : 0;
+
+    const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
+    const finalSize = Math.min(calculatedSize, maxSize);
+    const actualRiskAmount = finalSize * priceRisk;
+    const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+
+    // Estimate R:R
+    const rMultiple = priceRisk > 0 ? Math.abs(tp - entryPrice) / priceRisk : 0;
+
+    // Auto-select the pair and timeframe for the chart
+    this.selectedPair = alert.pair;
+    this.selectedTimeframe = alert.timeframe;
+
+    this.suggestedTrade = {
+      pair: alert.pair,
+      direction: alert.direction,
+      entryZone: alert.entryZone,
+      stopLoss: sl,
+      takeProfit: tp,
+      confidence: alert.confidence || 50,
+      riskLevel: rMultiple >= 1.5 ? 'low' : rMultiple >= 1 ? 'medium' : 'high',
+      rMultiple: Math.round(rMultiple * 10) / 10,
+      reasoning: alert.reasoning || '',
+      calculatedSize: finalSize,
+      calculatedRiskAmount: Math.round(actualRiskAmount * 100) / 100,
+      riskPercentOfAccount: Math.round(actualRiskPercent * 100) / 100,
+    };
+
+    this.editableStopLoss = sl;
+    this.editableTakeProfit = tp;
+
+    // Add a chat message about the alert
+    this.chatMessages.push({
+      role: 'mentor',
+      text: `📡 **AI Monitor Alert** — ${alert.pair} (${alert.timeframe})\n\n${alert.reasoning}\n\nReview the trade card below and execute if it aligns with your strategy.`,
+    });
+  }
+
+  /**
+   * Build a suggested trade from the AI's setup evaluation
+   * Only called when setupData.status === 'approved'
+   */
+  buildSuggestedTrade(response: AgentResponse) {
+    const setup = response.setupData!;
+    const balance = this.accountInfo?.balance || 10000;
+
+    // Parse entry zone (e.g. "1.0850 - 1.0860") -> use the first value as entry price
+    const entryParts = setup.entryZone!.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
+    const entryPrice = entryParts[0] || 0;
+
+    const sl = parseFloat(setup.stopLoss!);
+    const tp = parseFloat(setup.takeProfit!);
+
+    if (!entryPrice || !sl || !tp) return;
+
+    // Use the direction from the AI's evaluation, or infer from SL/TP
+    // For SELL: SL > entry > TP (sell high, buy back lower)
+    // For BUY:  TP > entry > SL (buy low, sell higher)
+    let direction: 'BUY' | 'SELL';
+    if (setup.direction === 'BUY' || setup.direction === 'SELL') {
+      direction = setup.direction;
+    } else {
+      // Fallback: infer direction from SL/TP relationship
+      direction = tp > sl ? 'BUY' : 'SELL';
+    }
+
+    // Calculate position size based on risk %
+    const riskPercent = this.settings.riskPercent / 100;
+    const riskAmount = balance * riskPercent;
+    const priceRisk = Math.abs(entryPrice - sl);
+    const calculatedSize = priceRisk > 0 
+      ? Math.round((riskAmount / priceRisk) * 100) / 100 
+      : 0;
+
+    // Cap size to reasonable limits
+    const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
+    const finalSize = Math.min(calculatedSize, maxSize);
+
+    // Actual risk with calculated size
+    const actualRiskAmount = finalSize * priceRisk;
+    const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+
+    this.suggestedTrade = {
+      pair: setup.pair,
+      direction,
+      entryZone: setup.entryZone!,
+      stopLoss: sl,
+      takeProfit: tp,
+      confidence: setup.confidence || 50,
+      riskLevel: setup.riskLevel || 'medium',
+      rMultiple: setup.rMultiple || 0,
+      reasoning: setup.reasoning || '',
+      calculatedSize: finalSize,
+      calculatedRiskAmount: Math.round(actualRiskAmount * 100) / 100,
+      riskPercentOfAccount: Math.round(actualRiskPercent * 100) / 100,
+    };
+
+    // Set editable values
+    this.editableStopLoss = sl;
+    this.editableTakeProfit = tp;
+  }
+
+  /**
+   * Update the suggested trade with user-modified SL/TP values
+   */
+  onSlTpChange() {
+    if (!this.suggestedTrade || !this.accountInfo) return;
+
+    const balance = this.accountInfo.balance;
+    const entryParts = this.suggestedTrade.entryZone.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
+    const entryPrice = entryParts[0] || 0;
+    const priceRisk = Math.abs(entryPrice - this.editableStopLoss);
+    const riskPercent = this.settings.riskPercent / 100;
+    const riskAmount = balance * riskPercent;
+    const calculatedSize = priceRisk > 0 
+      ? Math.round((riskAmount / priceRisk) * 100) / 100 
+      : 0;
+
+    const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
+    const finalSize = Math.min(calculatedSize, maxSize);
+    const actualRiskAmount = finalSize * priceRisk;
+    const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+
+    this.suggestedTrade = {
+      ...this.suggestedTrade,
+      stopLoss: this.editableStopLoss,
+      takeProfit: this.editableTakeProfit,
+      calculatedSize: finalSize,
+      calculatedRiskAmount: Math.round(actualRiskAmount * 100) / 100,
+      riskPercentOfAccount: Math.round(actualRiskPercent * 100) / 100,
+    };
+  }
+
+  /**
+   * Open the confirmation dialog before executing
+   */
+  openConfirmDialog() {
+    this.showConfirmDialog = true;
+    this.executionResult = null;
+  }
+
+  closeConfirmDialog() {
+    this.showConfirmDialog = false;
+  }
+
+  /**
+   * Execute the suggested trade
+   */
+  executeTrade() {
+    if (!this.suggestedTrade) return;
+
+    this.showConfirmDialog = false;
+    this.executing = true;
+    this.executionResult = null;
+
+    const entryPrice = parseFloat(this.suggestedTrade.entryZone.split(/[-–]/)[0].trim());
+
+    const request: TradeExecutionRequest = {
+      pair: this.suggestedTrade.pair,
+      direction: this.suggestedTrade.direction,
+      size: this.suggestedTrade.calculatedSize,
+      entryPrice, // <-- send entry price for journal
+      stopLoss: this.editableStopLoss,
+      takeProfit: this.editableTakeProfit,
+      environment: this.settings.environment,
+    };
+
+    this.aiTraderService.executeTrade(request).subscribe({
+      next: (response) => {
+        this.executing = false;
+        const result = response.data;
+
+        if (result.status === 'ACCEPTED') {
+          this.executionResult = {
+            success: true,
+            dealReference: result.dealReference,
+            positionId: result.positionId,
+            message: `✅ Trade executed successfully!`,
+          };
+
+          // Add to trade log
+          this.tradeLog.unshift({
+            time: new Date().toLocaleTimeString(),
+            pair: this.suggestedTrade!.pair,
+            direction: this.suggestedTrade!.direction,
+            size: this.suggestedTrade!.calculatedSize,
+            pnl: 0,
+            status: 'open',
+            positionId: result.positionId,
+          });
+          this.todayTradeCount++;
+          this.saveLog();
+
+          // Clear suggested trade
+          this.suggestedTrade = null;
+
+          // Refresh open positions
+          this.loadOpenPositions();
+        } else {
+          this.executionResult = {
+            success: false,
+            message: `❌ Trade rejected: ${result.reason || 'Unknown error'}`,
+          };
+        }
+
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.executing = false;
+        this.executionResult = {
+          success: false,
+          message: `❌ Failed to execute trade: ${err.error?.error?.message || err.message || 'Unknown error'}`,
+        };
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /**
+   * Dismiss the execution result
+   */
+  dismissResult() {
+    this.executionResult = null;
+  }
+
+  // =========================================
+  // OPEN POSITIONS
+  // =========================================
+
+  loadOpenPositions() {
+    this.loadingPositions = true;
+
+    this.aiTraderService.getOpenPositions(this.settings.environment).subscribe({
+      next: (response) => {
+        this.openPositions = response.data || [];
+        this.loadingPositions = false;
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.loadingPositions = false;
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  closeOpenPosition(positionId: string) {
+    if (!confirm('Close this position?')) return;
+
+    this.aiTraderService.closePosition(positionId, this.settings.environment).subscribe({
+      next: (response) => {
+        if (response.data.status === 'CLOSED') {
+          // Update log
+          const logEntry = this.tradeLog.find(l => l.positionId === positionId);
+          if (logEntry) logEntry.status = 'closed';
+          this.loadOpenPositions();
+        }
+      },
+    });
+  }
+
+  // =========================================
+  // TODAY'S LOG
+  // =========================================
+
+  loadTodaysLog() {
+    // Load from localStorage (simple persistence for the current session)
+    // On page load, this will be empty. We build it as trades are executed.
+    const stored = localStorage.getItem('ai_trader_log');
+    if (stored) {
+      try {
+        this.tradeLog = JSON.parse(stored);
+        this.todayTradeCount = this.tradeLog.filter(
+          l => l.status === 'open' || l.status === 'closed'
+        ).length;
+      } catch {}
+    }
+  }
+
+  private saveLog() {
+    localStorage.setItem('ai_trader_log', JSON.stringify(this.tradeLog));
+  }
+
+  // =========================================
+  // UTILITY
+  // =========================================
+
+  getSnapshot(pair: string): MarketSnapshot | undefined {
+    return this.marketSnapshots.find(s => s.pair === pair);
+  }
+
+  formatPrice(price: number): string {
+    return price.toFixed(4);
+  }
+
+  formatCurrency(value: number): string {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: this.accountInfo?.currency || 'USD',
+    }).format(value);
+  }
+
+  getPnlClass(pnl: number): string {
+    if (pnl > 0) return 'positive';
+    if (pnl < 0) return 'negative';
+    return '';
+  }
+
+  clearChat() {
+    this.chatMessages = [];
+    this.suggestedTrade = null;
+    this.executionResult = null;
+  }
+}
