@@ -5,6 +5,45 @@ import { environment } from '../../../environments/environment';
 
 export type AiProvider = 'gemini' | 'deepseek';
 
+interface GeminiRequest {
+  contents: {
+    parts: {
+      text: string;
+    }[];
+  }[];
+}
+
+interface GeminiResponse {
+  candidates: {
+    content: {
+      parts: {
+        text: string;
+      }[];
+    };
+  }[];
+}
+
+interface DeepSeekMessage {
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+}
+
+interface DeepSeekRequest {
+  model: string;
+  messages: DeepSeekMessage[];
+  thinking?: { type: string };
+  reasoning_effort?: 'high' | 'medium' | 'low';
+  stream?: boolean;
+}
+
+interface DeepSeekResponse {
+  choices: {
+    message: {
+      content: string;
+    };
+  }[];
+}
+
 export interface AiConfig {
   provider: AiProvider;
   apiKey: string;
