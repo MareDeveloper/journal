@@ -2,16 +2,25 @@
   min-height: 100vh;
   background: var(--bg-primary, #0f172a);
   color: var(--text-primary, #e2e8f0);
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 0 20px 20px;
+
+  @media (max-width: 1023px) {
+    max-width: 100%;
+  }
+
+  @media (max-width: 640px) {
+    padding: 0 10px 10px;
+  }
 }
 
 .ai-trader-layout {
   display: grid;
   grid-template-columns: 340px 1fr;
   gap: 16px;
-  padding: 16px;
-  max-width: 1440px;
-  margin: 0 auto;
-  height: calc(100vh - 70px);
+  height: calc(100vh - 90px);
   overflow: hidden;
 }
 
@@ -1111,6 +1120,7 @@ select.settings-input {
     grid-template-columns: 1fr;
     height: auto;
     overflow: visible;
+    gap: 12px;
   }
 
   .left-column {
@@ -1121,28 +1131,89 @@ select.settings-input {
 
   .right-column {
     order: 1;
-    min-height: 70vh;
+    min-height: 60vh;
+  }
+
+  .analysis-controls {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .control-group {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .control-select {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .suggestion-actions {
+    flex-direction: column;
+  }
+
+  .sl-tp-input {
+    width: 100px;
   }
 }
 
 @media (max-width: 640px) {
-  .ai-trader-layout {
-    padding: 8px;
-  }
-
   .settings-row {
     flex-direction: column;
   }
 
   .analysis-controls {
-    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: stretch;
   }
 
-  .control-select {
-    min-width: 100px;
+  .clear-chat-btn {
+    margin-left: 0;
+    align-self: flex-end;
   }
 
   .chat-message {
     max-width: 95%;
   }
+
+  .chat-empty {
+    padding: 24px 16px;
+
+    i {
+      font-size: 36px;
+    }
+
+    h3 {
+      font-size: 16px;
+    }
+  }
+
+  .suggestions {
+    flex-direction: column;
+    align-items: stretch;
+
+    .suggestion-chip {
+      text-align: center;
+    }
+  }
+
+  .suggestion-body {
+    gap: 6px;
+  }
+
+  .suggestion-row {
+    font-size: 12px;
+  }
+
+  .sl-tp-input {
+    width: 90px;
+    font-size: 12px;
+  }
+
+  .confirm-dialog {
+    max-width: 95vw;
+  }
 }
+
+

@@ -82,7 +82,7 @@
               </td>
               <td class="symbol-cell">
                 <div class="icon">
-                    <i class="material-icons">{{ tradeService.getSymbolIcon(tradeService.getTradeData(trade, 'currency')) }}</i>
+                    <i class="material-icons">{{ tradeService.getSymbolIcon(tradeService.getTradeData(trade, 'instrument_name')) }}</i>
                 </div>
                 {{ tradeService.getTradeData(trade, 'currency') }}
             </td>

@@ -23,15 +23,28 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
 
     // Fetch the user's trading plan for additional context
     let tradingPlanText: string | undefined;
+    let hasTradingPlan = false;
+    let accountBalance = 10000; // fallback
     try {
       const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
         where: { id: userId },
       });
       if (dbUser?.trading_plan) {
         tradingPlanText = formatTradingPlanForPrompt(dbUser.trading_plan);
+        hasTradingPlan = !!(dbUser.trading_plan.checklistItems?.length || dbUser.trading_plan.strategies?.length);
+      }
+
+      // Fetch user's account balance from Capital.com
+      try {
+        const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
+        const env = dbUser?.ai_trader_environment || 'demo';
+        const accountInfo = await getAccountInfo(strapi, userId, env);
+        accountBalance = accountInfo.balance;
+      } catch {
+        // fallback
       }
     } catch {
-      // Ignore errors fetching trading plan
+      // Ignore errors
     }
 
     const systemPrompt = buildSystemPrompt(tradingStyle, tradingPlanText);
@@ -56,7 +69,7 @@ You MUST ALWAYS return valid JSON with the setupData object as specified in the 
       pair,
       timeframe,
       marketContext: marketContextStr,
-      accountBalance: 10000,
+      accountBalance: accountBalance || 10000,
       dailyTradeCount: 0,
       dailyMaxTrades: 10,
       disciplineScore: 80,

@@ -3,8 +3,12 @@ module.exports = {
   // Lower timeframes like 5m need frequent checks to catch setups before they expire
   '*/5 * * * *': async ({ strapi }) => {
     try {
-      const { runMonitoringCheck } = await import('../src/api/ai-monitor/services/ai-monitor.js');
-
+      // The cron file runs from dist/config/cron-tasks.js at runtime.
+      // The compiled module is at dist/src/api/ai-monitor/services/ai-monitor.js
+      // So relative to dist/config/ we need: ../src/api/ai-monitor/services/ai-monitor
+      const { runMonitoringCheck } = await import(
+                `${__dirname}/../src/api/ai-monitor/services/ai-monitor.js`
+            );
       const users = await strapi.db.query('plugin::users-permissions.user').findMany({
         where: {
           ai_monitor_enabled: true,

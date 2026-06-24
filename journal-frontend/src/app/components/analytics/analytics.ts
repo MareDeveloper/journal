@@ -333,7 +333,8 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
 
     this.authService.getCurrentUser().subscribe({
       next: (user: any) => {
-        this.maxDailyTrades = user.max_daily_trades || 3;
+        // Use the user's Trading Settings for max daily trades (from Settings → Trading Settings)
+        this.maxDailyTrades = user.ai_trader_max_daily_trades || 3;
 
         this.tradeService.getTrades(1, 500, filterAccountType).subscribe({
           next: (response) => {
@@ -393,56 +394,109 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     this.overallWinRate = closedTrades.length > 0 ? Math.round((wins / closedTrades.length) * 100) : 0;
     this.overallPnL = totalPnL;
 
-    // Consecutive winning streak
-    // Sort by exit_time descending (most recent first)
+    // Consecutive win/loss streak
+    // Sort by exit_time descending (most recent first) to find the current streak
     const sortedTrades = [...closedTrades].sort((a, b) => {
       const aTime = getData(a, 'exit_time') || getData(a, 'entry_time') || getData(a, 'createdAt');
       const bTime = getData(b, 'exit_time') || getData(b, 'entry_time') || getData(b, 'createdAt');
       return new Date(bTime).getTime() - new Date(aTime).getTime();
     });
 
-    let currentStreak = 0;
-    let bestStreak = 0;
-    let tempStreak = 0;
+    let currentWinStreak = 0;
+    let bestWinStreak = 0;
+    let tempWinStreak = 0;
     let trackingCurrent = true;
 
     sortedTrades.forEach((t) => {
       const pnl = Number(getData(t, 'profit_loss') || 0);
       if (pnl > 0) {
-        tempStreak++;
-        if (tempStreak > bestStreak) bestStreak = tempStreak;
-        if (trackingCurrent) currentStreak = tempStreak;
+        tempWinStreak++;
+        if (tempWinStreak > bestWinStreak) bestWinStreak = tempWinStreak;
+        if (trackingCurrent) currentWinStreak = tempWinStreak;
       } else if (pnl < 0) {
         if (trackingCurrent) {
-          // First loss breaks the current streak
-          currentStreak = 0;
+          currentWinStreak = 0;
           trackingCurrent = false;
         }
-        tempStreak = 0;
+        tempWinStreak = 0;
       }
     });
 
-    this.consecutiveWins = currentStreak;
+    this.consecutiveWins = currentWinStreak;
 
-    // Plan adherence: trades where close_reason is not emotional/impulsive
-    const tradesWithCloseReason = closedTrades.filter((t) => getData(t, 'close_reason'));
+    // Plan Adherence:
+    // Capital.com sync produces close_reason values:
+    //   "Manual close"     → Trader chose to close manually (good adherence)
+    //   "Stop Loss"        → Hit SL, trade went against plan (poor adherence)
+    //   "Take Profit"      → Hit TP, trade followed the plan (good adherence)
+    //   undefined/empty    → No close reason data (assume neutral)
+    //
+    // Adherence scoring:
+    //   "Take Profit"      → 100%  (followed the plan perfectly)
+    //   "Manual close"     → 80%   (followed the plan, closed manually)
+    //   "Stop Loss"        → 30%   (did not follow the plan, SL was hit)
+    //   undefined/empty    → 50%   (unknown, neutral)
+    //
+    // Portfolio average: weighted average of all closed trades
+
+    const tradesWithCloseReason = closedTrades.filter((t) => {
+      const reason = getData(t, 'close_reason');
+      return reason !== null && reason !== undefined && reason !== '';
+    });
+
     if (tradesWithCloseReason.length > 0) {
-      const disciplinedTrades = tradesWithCloseReason.filter((t) => {
+      let totalAdherenceScore = 0;
+      tradesWithCloseReason.forEach((t) => {
         const reason = (getData(t, 'close_reason') || '').toLowerCase();
-        return !['emotional', 'impulsive', 'fomo', 'panic'].includes(reason);
+        if (reason.includes('take profit') || reason === 'tp') {
+          totalAdherenceScore += 100;
+        } else if (reason.includes('manual') || reason.includes('user')) {
+          totalAdherenceScore += 80;
+        } else if (reason.includes('stop loss') || reason === 'sl') {
+          totalAdherenceScore += 30;
+        } else {
+          totalAdherenceScore += 50; // unknown reason
+        }
       });
-      this.planAdherence = Math.round((disciplinedTrades.length / tradesWithCloseReason.length) * 100);
+      this.planAdherence = Math.round(totalAdherenceScore / tradesWithCloseReason.length);
+    } else if (closedTrades.length > 0) {
+      // Trades exist but none have close_reason — assume neutral
+      this.planAdherence = 50;
     } else {
-      this.planAdherence = 100; // No close reason data = assume disciplined
+      // No trades at all
+      this.planAdherence = 100;
     }
 
     // Discipline score (composite: win rate weight + plan adherence weight)
+    // If user is profitable AND follows the plan → high score
+    // If user is profitable but doesn't follow the plan → medium score
+    // If user loses money and doesn't follow the plan → low score
     const winRateScore = this.overallWinRate; // 0-100
     const adherenceScore = this.planAdherence; // 0-100
     const tradeCountBonus = Math.min(this.totalTradesCount * 2, 20); // up to +20 for having many trades
     this.disciplineScore = Math.min(Math.round(winRateScore * 0.4 + adherenceScore * 0.4 + tradeCountBonus), 100);
 
     // Mentor stats
+    let currentStreak = 0;
+    let bestStreak = 0;
+    let tempStreak = 0;
+    let trackingCurrentStreak = true;
+
+    sortedTrades.forEach((t) => {
+      const pnl = Number(getData(t, 'profit_loss') || 0);
+      if (pnl > 0) {
+        tempStreak++;
+        if (tempStreak > bestStreak) bestStreak = tempStreak;
+        if (trackingCurrentStreak) currentStreak = tempStreak;
+      } else if (pnl < 0) {
+        if (trackingCurrentStreak) {
+          currentStreak = 0;
+          trackingCurrentStreak = false;
+        }
+        tempStreak = 0;
+      }
+    });
+
     this.mentorStats = {
       totalAnalyses: this.totalTradesCount,
       approvedRate: this.overallWinRate,
@@ -469,7 +523,8 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       message: question,
       intent,
       context: {
-        accountBalance: 10000,
+        // Backend now fetches the real account balance from Capital.com
+        // These values are still provided for the backend to combine with its own data
         recentTradesSummary: this.getRecentTradesSummary(),
         disciplineScore: this.disciplineScore,
         dailyTradeCount: this.dailyTrades,
@@ -488,12 +543,18 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       },
       error: (err) => {
         console.error('[Mentor] API error:', err);
-        this.addMentorMessage(
-          '• The Strapi backend is not running (`npm run develop`)\n' +
-          '• Your Capital.com API credentials are not configured in Settings\n' +
-          '• Your AI API key is not set in Settings\n\n' +
-          'Please check your Settings page and try again.'
-        );
+        if (err.error && err.error.analysis) {
+          // Backend returned a structured error message (e.g., "configure your settings")
+          this.addMentorMessage(err.error.analysis);
+        } else {
+          this.addMentorMessage(
+            'I\'m having trouble connecting to the server. Please check:\n\n' +
+            '• The Strapi backend is running (`npm run develop`)\n' +
+            '• Your Capital.com API credentials are configured in Settings\n' +
+            '• Your AI API key is set in Settings\n\n' +
+            '👉 [Go to Settings](/journal/settings)'
+          );
+        }
         this.isAnalyzing = false;
         this.cdr.detectChanges();
       },

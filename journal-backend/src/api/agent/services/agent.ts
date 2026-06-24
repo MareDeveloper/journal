@@ -33,6 +33,9 @@ interface AgentRequest {
     disciplineScore: number;
     dailyTradeCount: number;
     dailyMaxTrades: number;
+    riskPercent: number;
+    traderEnvironment: string;
+    hasTradingPlan: boolean;
   };
 }
 
@@ -364,6 +367,12 @@ export async function analyzeWithAgent(
   }
 
   // 6. Build prompts with market status context and optional trading plan
+  //
+  // IMPORTANT: If the user HAS a custom trading plan (checklist + strategies),
+  // the trading plan text is injected into the system prompt. The LLM will then
+  // use the user's own rules as primary instructions instead of hardcoded defaults.
+  // If they DON'T have a plan, the LLM falls back to the default built-in rules
+  // (1% risk, R:R 1:1.5, etc.).
   const systemPrompt = buildSystemPrompt(tradingStyle, tradingPlanText);
 
   // Add market status to user prompt context
@@ -374,6 +383,17 @@ export async function analyzeWithAgent(
       const nextOpenDate = new Date(marketStatus.nextOpen);
       userPromptExtra += `\nNext open: ${nextOpenDate.toUTCString()}`;
     }
+  }
+
+  // Add user's actual risk settings
+  userPromptExtra += `\n\n## USER'S RISK SETTINGS\n`;
+  userPromptExtra += `- Risk per trade: ${context.riskPercent}% of account balance\n`;
+  userPromptExtra += `- Trading environment: ${context.traderEnvironment}\n`;
+  userPromptExtra += `- Account balance (live from Capital.com): $${context.accountBalance.toLocaleString()}\n`;
+  if (context.hasTradingPlan && tradingPlanText) {
+    userPromptExtra += `- Custom trading plan: YES (see system prompt for details)\n`;
+  } else {
+    userPromptExtra += `- Custom trading plan: NO (use default rules)\n`;
   }
 
   const userPrompt = buildUserPrompt({

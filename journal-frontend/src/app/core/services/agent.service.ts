@@ -16,7 +16,7 @@ export interface AgentRequestPayload {
   message: string;
   intent: AnalysisIntent;
   context: {
-    accountBalance: number;
+    accountBalance?: number;
     recentTradesSummary: string;
     disciplineScore: number;
     dailyTradeCount: number;
