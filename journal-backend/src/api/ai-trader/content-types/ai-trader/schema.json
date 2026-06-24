@@ -1,0 +1,14 @@
+{
+  "kind": "singleType",
+  "collectionName": "ai_traders",
+  "info": {
+    "singularName": "ai-trader",
+    "pluralName": "ai-traders",
+    "displayName": "AI Trader"
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {}
+}

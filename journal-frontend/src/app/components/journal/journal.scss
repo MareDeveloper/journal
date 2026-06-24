@@ -20,6 +20,10 @@
     flex-direction: column;
     height: 100%;
     overflow: hidden;
+
+    @media (max-width: 1023px) {
+        overflow: visible;
+    }
 }
 
 // Header (Matched to Dashboard)
@@ -40,6 +44,10 @@
     display: flex;
     align-items: center;
     gap: 1.5rem;
+
+    @media (max-width: 640px) {
+        gap: 0.75rem;
+    }
 }
 
 .logo-link {
@@ -157,12 +165,26 @@
         color: var(--text-secondary);
         font-size: 1rem;
     }
+
+    @media (max-width: 1023px) {
+        margin-left: 0;
+    }
+
+    @media (max-width: 640px) {
+        input {
+            width: 100%;
+        }
+    }
 }
 
 .header-right {
     display: flex;
     align-items: center;
     gap: 1rem;
+
+    @media (max-width: 1023px) {
+        gap: 0.5rem;
+    }
 }
 
 .btn-ai {
@@ -189,6 +211,7 @@
 .journal-content {
     flex: 1;
     overflow-y: auto;
+    overflow-x: hidden;
     background-color: var(--bg-primary);
     width: 100%;
     max-width: 1200px;
@@ -221,6 +244,12 @@
   align-items: center;
   gap: 1rem;
   flex-wrap: wrap;
+
+  @media (max-width: 640px) {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+  }
 }
 
 .filter-right {
@@ -254,6 +283,10 @@
       outline: none;
       box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.1);
     }
+
+    @media (max-width: 640px) {
+      width: 100%;
+    }
   }
 
   i {
@@ -267,6 +300,10 @@
 
   &.has-value input {
     padding-right: 2.5rem;
+  }
+
+  @media (max-width: 640px) {
+    width: 100%;
   }
 }
 
@@ -1043,5 +1080,141 @@ tr {
             cursor: pointer;
         }
     }
+}
+
+// ===== Pagination Footer =====
+
+.table-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.75rem 1.5rem;
+    border-top: 1px solid var(--border-color);
+    background-color: var(--bg-card);
+    flex-wrap: wrap;
+    gap: 0.75rem;
+
+    @media (max-width: 640px) {
+        padding: 0.75rem;
+        flex-direction: column;
+        align-items: stretch;
+    }
+}
+
+.pagination-info {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.rows-per-page-label {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.page-size-selector {
+    display: flex;
+    gap: 2px;
+}
+
+.page-size-btn {
+    padding: 0.25rem 0.6rem;
+    border: 1px solid var(--border-color);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    border-radius: 4px;
+
+    &:hover:not(.active) {
+        background-color: var(--hover-bg);
+        color: var(--text-primary);
+    }
+
+    &.active {
+        background-color: var(--accent);
+        border-color: var(--accent);
+        color: white;
+    }
+
+    &:first-child {
+        border-radius: 4px 2px 2px 4px;
+    }
+
+    &:last-child {
+        border-radius: 2px 4px 4px 2px;
+    }
+}
+
+.pagination-controls {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+}
+
+.pagination-range {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    font-weight: 500;
+    white-space: nowrap;
+}
+
+.pagination-buttons {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.pagination-btn {
+    width: 2rem;
+    height: 2rem;
+    border: 1px solid var(--border-color);
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 4px;
+    transition: all 0.15s ease;
+
+    i {
+        font-size: 0.75rem;
+    }
+
+    &:hover:not(.disabled):not(.active) {
+        background-color: var(--hover-bg);
+        border-color: var(--accent);
+    }
+
+    &.disabled {
+        opacity: 0.35;
+        cursor: not-allowed;
+    }
+
+    &.page-num {
+        font-size: 0.8rem;
+
+        &.active {
+            background-color: var(--accent);
+            border-color: var(--accent);
+            color: white;
+        }
+    }
+}
+
+.pagination-ellipsis {
+    width: 1.5rem;
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    font-weight: 600;
+    letter-spacing: 2px;
 }
 

@@ -17,6 +17,7 @@ interface MarketItem {
   changePercent: number;
   trend: 'bullish' | 'bearish' | 'neutral';
   signal: 'buy' | 'sell' | 'wait';
+  status?: 'open' | 'closed';
 }
 
 interface MentorStats {
@@ -243,7 +244,8 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     this.agentService.getMarketOverview().subscribe({
       next: (response: { data: any[] }) => {
         const snapshots = response.data || [];
-        // Backend already returns { pair, price, change, changePercent, trend, signal }
+        // Backend returns { pair, price, change, changePercent, trend, signal }
+        // Status field added via market-hours service
         this.markets = snapshots.map((s: any) => ({
           pair: s.pair,
           price: s.price,
@@ -251,6 +253,7 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
           changePercent: s.changePercent,
           trend: s.trend || 'neutral',
           signal: s.signal || 'wait',
+          status: s.status || 'closed',
         }));
 
         this.marketsLoading = false;
@@ -260,10 +263,10 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
         console.warn('[Mentor] Failed to load market overview, using fallback:', err);
         // Fallback — show generic cards with loading failed state
         this.markets = [
-          { pair: 'EUR/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait' },
-          { pair: 'GBP/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait' },
-          { pair: 'XAU/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait' },
-          { pair: 'USD/JPY', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait' },
+          { pair: 'EUR/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait', status: 'closed' },
+          { pair: 'GBP/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait', status: 'closed' },
+          { pair: 'XAU/USD', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait', status: 'closed' },
+          { pair: 'USD/JPY', price: 0, change: 0, changePercent: 0, trend: 'neutral', signal: 'wait', status: 'closed' },
         ];
         this.marketsLoading = false;
         this.cdr.detectChanges();
@@ -314,7 +317,7 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
         setups: this.setups,
         tradingStyle: this.tradingStyle,
       }).subscribe({
-        error: (err) => console.warn('[Mentor] Failed to persist chat data:', err),
+        error: () => {},
       });
     }
   }
@@ -338,11 +341,11 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
             this.calculateDisciplineStats(trades);
             this.cdr.detectChanges();
           },
-          error: (err) => console.warn('[Mentor] Failed to load trades for discipline stats:', err),
+          error: () => {},
         });
       },
       error: () => {
-        console.warn('[Mentor] Failed to load user settings:');
+
         this.tradeService.getTrades(1, 500, filterAccountType).subscribe({
           next: (response) => {
             const trades = response.data || [];
@@ -486,8 +489,6 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       error: (err) => {
         console.error('[Mentor] API error:', err);
         this.addMentorMessage(
-          '❌ **Mentor agent unavailable.**\n\n' +
-          'The backend could not process your request. This could be because:\n' +
           '• The Strapi backend is not running (`npm run develop`)\n' +
           '• Your Capital.com API credentials are not configured in Settings\n' +
           '• Your AI API key is not set in Settings\n\n' +
@@ -642,6 +643,11 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       case 'sell': return 'signal-sell';
       default: return 'signal-wait';
     }
+  }
+
+  /** Check if any market is currently open */
+  isAnyMarketOpen(): boolean {
+    return this.markets.some(m => m.status === 'open');
   }
 
   getStatusClass(status: string): string {

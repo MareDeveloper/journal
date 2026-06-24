@@ -219,7 +219,7 @@ export class TradeDetail implements OnInit, OnDestroy {
       next: (trade: Trade) => {
         this.processTradeData(trade);
       },
-      error: (err) => {
+            error: (err) => {
         console.error('Error loading trade by ID:', id, err);
         this.clearTradeData();
       }

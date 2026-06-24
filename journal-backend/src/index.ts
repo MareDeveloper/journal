@@ -111,20 +111,39 @@ export default {
         'api::trading-plan.trading-plan.saveMine',
         'api::trading-plan.trading-plan.save-mine',
         'api::trading-plan.trading-plan.analyze',
+        // AI Trader
+        'api::ai-trader.ai-trader.accountInfo',
+        'api::ai-trader.ai-trader.account-info',
+        'api::ai-trader.ai-trader.execute',
+        'api::ai-trader.ai-trader.positions',
+        'api::ai-trader.ai-trader.close',
+        'api::ai-trader.ai-trader.modify',
+        'api::ai-trader.ai-trader.availablePairs',
+        'api::ai-trader.ai-trader.available-pairs',
+        // AI Monitor
+        'api::ai-monitor.ai-monitor.getSettings',
+        'api::ai-monitor.ai-monitor.get-settings',
+        'api::ai-monitor.ai-monitor.updateSettings',
+        'api::ai-monitor.ai-monitor.update-settings',
+        'api::ai-monitor.ai-monitor.getAlerts',
+        'api::ai-monitor.ai-monitor.get-alerts',
+        'api::ai-monitor.ai-monitor.updateAlert',
+        'api::ai-monitor.ai-monitor.update-alert',
+        'api::ai-monitor.ai-monitor.triggerCheck',
+        'api::ai-monitor.ai-monitor.trigger-check',
       ];
 
       for (const action of permissionsToGrant) {
         try {
-          const permission = await strapi.db.query('plugin::users-permissions.permission').findOne({
+          // First delete any existing permission for this action (in case role changed)
+          await strapi.db.query('plugin::users-permissions.permission').deleteMany({
             where: { role: authenticatedRole.id, action },
           });
-
-          if (!permission) {
-            strapi.log.info(`👤 Granting "${action}" permission to User role...`);
-            await strapi.db.query('plugin::users-permissions.permission').create({
-              data: { action, role: authenticatedRole.id },
-            });
-          }
+          
+          strapi.log.info(`👤 Granting "${action}" permission to User role...`);
+          await strapi.db.query('plugin::users-permissions.permission').create({
+            data: { action, role: authenticatedRole.id },
+          });
         } catch (e) {
           strapi.log.warn(`Could not grant permission "${action}": ${e.message}`);
         }

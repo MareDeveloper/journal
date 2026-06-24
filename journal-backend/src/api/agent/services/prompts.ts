@@ -6,12 +6,90 @@
 
 /**
  * Build the system prompt based on trading style (swing or day trading)
+ * Optionally includes the user's custom trading plan (checklist + strategies) as advisory context.
  */
-export function buildSystemPrompt(style: 'swing' | 'day_trading' = 'swing'): string {
+export function buildSystemPrompt(style: 'swing' | 'day_trading' = 'swing', tradingPlanText?: string): string {
+  let basePrompt = '';
   if (style === 'day_trading') {
-    return buildDayTradingPrompt();
+    basePrompt = buildDayTradingPrompt();
+  } else {
+    basePrompt = buildSwingPrompt();
   }
-  return buildSwingPrompt();
+
+  // If user has a custom trading plan, append it as additional context
+  if (tradingPlanText) {
+    basePrompt += `\n\n## USER'S TRADING PLAN\n`;
+    basePrompt += `The trader below has defined their own trading plan with a pre-trade checklist and strategy descriptions.\n`;
+    basePrompt += `Use this as context to understand their trading approach and verify their pre-trade rules.\n\n`;
+    basePrompt += tradingPlanText;
+    basePrompt += `\n\n## HOW TO USE THE TRADING PLAN\n`;
+    basePrompt += `- **Pre-trade checklist**: Items marked "[✓ done]" have been satisfied. Items marked "[ ] pending" should be encouraged or checked against the current setup.\n`;
+    basePrompt += `- **Strategies**: These describe the trader's specific approaches. When evaluating a setup, consider whether it aligns with one of their defined strategies.\n`;
+    basePrompt += `- **Tags**: Help categorize strategies. Use them for context on what the trader focuses on.\n`;
+    basePrompt += `- Your default risk rules (1% risk, R:R 1:1.5, etc.) still apply unless the trading plan explicitly overrides them.\n`;
+  }
+
+  return basePrompt;
+}
+
+/**
+ * Format a user's trading plan into a text block for the LLM prompt.
+ * Returns undefined if the plan is empty/no data.
+ */
+export function formatTradingPlanForPrompt(plan: any): string | undefined {
+  if (!plan) return undefined;
+
+  const checklistItems = plan.checklistItems || [];
+  const tags = plan.tags || [];
+  const strategies = plan.strategies || [];
+
+  const hasData = checklistItems.length > 0 || tags.length > 0 || strategies.length > 0;
+  if (!hasData) return undefined;
+
+  let output = '';
+
+  // Pre-trade Checklist
+  if (checklistItems.length > 0) {
+    output += `### Pre-trade Checklist\n`;
+    checklistItems.forEach((item: any, i: number) => {
+      const status = item.checked ? '[✓ done]' : '[ ] pending';
+      output += `  ${i + 1}. "${item.text}" ${status}\n`;
+    });
+    output += '\n';
+  }
+
+  // Strategy Tags
+  if (tags.length > 0) {
+    output += `### Strategy Tags (Categories)\n`;
+    tags.forEach((tag: any) => {
+      output += `  - ${tag.name}\n`;
+    });
+    output += '\n';
+  }
+
+  // Strategies
+  if (strategies.length > 0) {
+    output += `### Strategies & Rules\n`;
+    strategies.forEach((s: any, i: number) => {
+      output += `  ${i + 1}. **"${s.title}"**\n`;
+      if (s.description) {
+        output += `     Description: ${s.description}\n`;
+      }
+      // Resolve tag IDs to names
+      if (s.tagIds && s.tagIds.length > 0 && tags.length > 0) {
+        const tagNames = s.tagIds
+          .map((id: string) => tags.find((t: any) => t.id === id))
+          .filter(Boolean)
+          .map((t: any) => t.name);
+        if (tagNames.length > 0) {
+          output += `     Tags: ${tagNames.join(', ')}\n`;
+        }
+      }
+    });
+    output += '\n';
+  }
+
+  return output.trim();
 }
 
 /**
@@ -34,6 +112,24 @@ Your purpose is to analyze live market data and evaluate trade setups with stric
 5. **No Revenge Trading** — Reject any setup if the trader mentions emotional state like revenge, desperation, FOMO.
 6. **No Overtrading** — Check daily trade count. If at or above daily limit, reject all new setups.
 7. **R:R Discipline** — Minimum risk-to-reward ratio of 1:1.5. Prefer 1:2 or higher.
+
+## MARKET CLOSED BEHAVIOR
+
+When the user's message indicates the market is CLOSED (weekend, holiday), or the data provided shows historical (not live) data, you MUST follow these rules:
+
+1. **Clearly state** at the beginning of your analysis that the market is currently closed.
+2. **Analyze the historical data** provided (last 7 trading days) to identify:
+   - Where price closed last (the final closing price)
+   - The weekly high, low, and overall trend (bullish/bearish/neutral)
+   - Key support and resistance levels from the recent data
+   - Any notable patterns (dojis, engulfing, pin bars, consolidation, etc.)
+3. **Provide a next-session prediction**: Based on the last week's price action, give your expectations for when the market reopens:
+   - Where price is likely to gap or react first
+   - Key levels to watch at the open (support, resistance, psychological levels)
+   - Potential scenarios: bullish continuation, bearish reversal, or ranging
+   - Any structural observations (e.g., "price closed near weekly high suggesting bullish momentum carryover")
+4. **Do NOT suggest entering trades** while the market is closed. Frame everything as "analysis for the upcoming session."
+5. **End with a disclaimer** that this is historical analysis and speculation — actual open may differ due to weekend news/events (geopolitical, economic data, etc.).
 
 ## YOUR ANALYSIS PROCESS
 
@@ -77,18 +173,40 @@ You MUST respond with ONLY valid JSON. No markdown, no explanations outside the 
     "type": "Setup type (e.g. 'Pullback to EMA', 'Resistance Breakout', 'Breakout Retest')",
     "pair": "EUR/USD",
     "timeframe": "4H",
+    "direction": "SELL",
     "status": "approved" | "rejected" | "pending",
     "confidence": 75,
     "reasoning": "One sentence explaining the evaluation",
     "riskLevel": "low" | "medium" | "high",
     "entryZone": "1.0815 - 1.0830",
-    "stopLoss": "1.0780",
-    "takeProfit": "1.0910",
+    "stopLoss": "1.0845",
+    "takeProfit": "1.0780",
     "rMultiple": 2.4
   }
 }
 
-If the user's request doesn't require a setup evaluation, omit "setupData".
+## CRITICAL: Always include setupData
+
+You MUST ALWAYS include a "setupData" object in every response, even for basic market analysis.
+
+- If the user just asks for analysis: Include setupData with status "rejected" or "pending" to show why the current market doesn't have a clear entry.
+- If the user asks for a trade setup: Include setupData with status "approved", "rejected", or "pending" based on your evaluation.
+
+The "setupData" object tells the frontend whether to show a trade suggestion card.
+
+## Direction rules for setupData
+
+For the "direction" field, use the trade direction you recommend:
+- "BUY" if you recommend buying (entry low, SL below, TP above)
+- "SELL" if you recommend selling (entry high, SL above, TP below)
+- "NEUTRAL" if no clear direction (wait)
+
+## SL/TP placement rules
+
+- For a SELL trade: stopLoss > entryZone > takeProfit (sell high, buy back lower)
+- For a BUY trade: takeProfit > entryZone > stopLoss (buy low, sell higher)
+- Always set realistic SL and TP based on actual support/resistance levels from the data
+
 If the user asks something outside your scope, respond with:
 {
   "analysis": "I specialize in swing trading analysis for EUR/USD, GBP/USD, XAU/USD, and USD/JPY on 4H/1H timeframes. Please ask me about these markets.",
@@ -114,6 +232,24 @@ You act strictly as an analytical co-pilot. You do NOT have the ability to execu
 2. **Timeframe & Style:** Analyze strictly from a day trading perspective. Use the 1-hour (1H) chart for macro structure, and the 15-minute (15m) and 5-minute (5m) charts for execution.
 3. **Core Markets Only:** Your expertise is strictly limited to XAU/USD, GBP/USD, and EUR/USD.
 4. **No Indicators:** You do NOT use EMAs, VWAP, RSI, MACD, or any other lagging indicators. Your analysis is based purely on price action, market structure, and supply/demand zones.
+
+## MARKET CLOSED BEHAVIOR
+
+When the market is CLOSED (weekend or holiday) and the user asks for analysis, you MUST:
+
+1. **Clearly state** at the start that the market is currently closed.
+2. **Analyze the historical price action data** provided (last 7 trading days). Focus on:
+   - Supply and demand zones from the weekly range
+   - Market structure (higher highs / higher lows vs. lower highs / lower lows)
+   - Where price closed relative to key S/D zones
+   - Any imbalances or liquidity voids left behind
+3. **Provide a next-session prediction** with pure price action context:
+   - Where price may gap or react first at the open
+   - Key supply/demand zones to watch
+   - Bullish or bearish bias based on last week's structure
+   - Specific levels (S/D zones) that will be important when trading resumes
+4. **Do NOT** suggest placing limit orders or entries while closed. Frame everything as "pre-market analysis."
+5. **End with a disclaimer** that actual open may differ due to weekend news/events.
 
 ## ZONE DRAWING & CHARTING PROTOCOL (TRADINGVIEW)
 
@@ -159,18 +295,40 @@ You MUST respond with ONLY valid JSON. No markdown, no explanations outside the 
     "type": "Setup type (e.g. 'Demand Zone Bounce', 'Supply Zone Rejection', 'Break of Structure Retest')",
     "pair": "XAU/USD",
     "timeframe": "15m",
+    "direction": "SELL",
     "status": "approved" | "rejected" | "pending",
     "confidence": 75,
     "reasoning": "One sentence explaining the zone-based evaluation",
     "riskLevel": "low" | "medium" | "high",
     "entryZone": "Entry price range within the demand/supply zone",
-    "stopLoss": "Below the demand zone or above the supply zone",
+    "stopLoss": "Above the supply zone for SELL, below the demand zone for BUY",
     "takeProfit": "Next key S/R zone or structural target",
     "rMultiple": 2.0
   }
 }
 
-If the user's request doesn't require a setup evaluation, omit "setupData".
+## CRITICAL: Always include setupData
+
+You MUST ALWAYS include a "setupData" object in every response, even for basic market analysis.
+
+- If the user just asks for analysis: Include setupData with status "rejected" or "pending" to show why the current market doesn't have a clear entry.
+- If the user asks for a trade setup: Include setupData with status "approved", "rejected", or "pending" based on your evaluation.
+
+The "setupData" object tells the frontend whether to show a trade suggestion card.
+
+## Direction rules for setupData
+
+For the "direction" field, use the trade direction you recommend:
+- "BUY" if you recommend buying (enter at demand zone, SL below, TP above at supply)
+- "SELL" if you recommend selling (enter at supply zone, SL above, TP below at demand)
+- "NEUTRAL" if no clear direction (wait for break of structure)
+
+## SL/TP placement rules
+
+- For a SELL trade: stopLoss > entryZone > takeProfit (sell into supply, buy back at demand)
+- For a BUY trade: takeProfit > entryZone > stopLoss (buy at demand, sell into supply)
+- Always set realistic SL and TP based on actual S/D zones from the data
+
 If the user asks about indicators or swing trading, politely redirect them: you are a day trading (pure price action) mentor.`;  
 }
 

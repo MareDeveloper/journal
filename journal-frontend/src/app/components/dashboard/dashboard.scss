@@ -173,6 +173,7 @@
     flex-direction: column;
     width: 100%;
     gap: 2rem;
+    overflow-x: hidden;
 
     @media (max-width: 640px) {
         gap: 1rem;

@@ -120,7 +120,7 @@
                   <p>Analyzing trade with Gemini AI...</p>
               </div>
 
-              <div *ngIf="aiReviewResult && !analyzing" class="ai-review-result-content" [innerHTML]="aiReviewResult"></div>
+              <div *ngIf="aiReviewResult && !analyzing" class="ai-review-result-content">{{ aiReviewResult }}</div>
           </div>
       </div> 
 
