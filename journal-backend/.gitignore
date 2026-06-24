@@ -129,3 +129,5 @@ dist
 build
 .strapi-cloud.json
 /.trade_service_explanation.txt
+# Local machine state file - changes on every Strapi startup due to update checks
+.strapi-updater.json
