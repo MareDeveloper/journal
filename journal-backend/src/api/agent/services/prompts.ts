@@ -6,7 +6,11 @@
 
 /**
  * Build the system prompt based on trading style (swing or day trading)
- * Optionally includes the user's custom trading plan (checklist + strategies) as advisory context.
+ * Optionally includes the user's custom trading plan (checklist + strategies) as PRIMARY instructions.
+ *
+ * IMPORTANT: If the user has defined their own trading plan (checklist + strategies),
+ * those rules become the PRIMARY instructions. The default built-in rules (1% risk, etc.)
+ * are only used as fallback when the user hasn't defined their own plan.
  */
 export function buildSystemPrompt(style: 'swing' | 'day_trading' = 'swing', tradingPlanText?: string): string {
   let basePrompt = '';
@@ -16,17 +20,20 @@ export function buildSystemPrompt(style: 'swing' | 'day_trading' = 'swing', trad
     basePrompt = buildSwingPrompt();
   }
 
-  // If user has a custom trading plan, append it as additional context
+  // If user has a custom trading plan, it becomes PRIMARY — the AI should follow
+  // the user's own rules instead of the generic defaults.
   if (tradingPlanText) {
-    basePrompt += `\n\n## USER'S TRADING PLAN\n`;
-    basePrompt += `The trader below has defined their own trading plan with a pre-trade checklist and strategy descriptions.\n`;
-    basePrompt += `Use this as context to understand their trading approach and verify their pre-trade rules.\n\n`;
+    basePrompt += `\n\n## USER'S TRADING PLAN (PRIMARY INSTRUCTIONS)\n`;
+    basePrompt += `The trader has defined their OWN trading plan below. This takes PRIORITY over the default rules.\n`;
+    basePrompt += `Follow these rules FIRST. The default rules in this prompt are only fallbacks.\n\n`;
     basePrompt += tradingPlanText;
     basePrompt += `\n\n## HOW TO USE THE TRADING PLAN\n`;
+    basePrompt += `- This is the PRIMARY source of truth for evaluating this trader's strategies and pre-trade discipline.\n`;
     basePrompt += `- **Pre-trade checklist**: Items marked "[✓ done]" have been satisfied. Items marked "[ ] pending" should be encouraged or checked against the current setup.\n`;
     basePrompt += `- **Strategies**: These describe the trader's specific approaches. When evaluating a setup, consider whether it aligns with one of their defined strategies.\n`;
     basePrompt += `- **Tags**: Help categorize strategies. Use them for context on what the trader focuses on.\n`;
-    basePrompt += `- Your default risk rules (1% risk, R:R 1:1.5, etc.) still apply unless the trading plan explicitly overrides them.\n`;
+    basePrompt += `- IMPORTANT: The trading plan covers only STRATEGIES and CHECKLIST items. Risk parameters (max risk %, daily limits, position sizing) come from the user's TRADING SETTINGS (provided in the user prompt under ## USER'S RISK SETTINGS), not from this plan.\n`;
+    basePrompt += `- If the trading plan does NOT cover a specific rule, fall back to the default rules in this prompt.\n`;
   }
 
   return basePrompt;
@@ -334,6 +341,10 @@ If the user asks about indicators or swing trading, politely redirect them: you 
 
 /**
  * Build the user prompt with market context injected
+ *
+ * The system prompt (buildSystemPrompt) already contains the trading plan and default rules.
+ * This function adds the user's current trading context: account balance, risk settings,
+ * daily trade count, discipline score, and live market data.
  */
 export function buildUserPrompt(params: {
   message: string;

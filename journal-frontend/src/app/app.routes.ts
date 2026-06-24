@@ -51,7 +51,7 @@ export const routes: Routes = [
     {
         path: 'ai-trader',
         loadComponent: () => import('./components/ai-trader/ai-trader').then(m => m.AiTrader),
-        canActivate: [authGuard, ownerGuard]
+        canActivate: [authGuard]
     },
     {
         path: 'navbar',

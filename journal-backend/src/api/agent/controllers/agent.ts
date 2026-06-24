@@ -46,7 +46,6 @@ export default ({ strapi }) => ({
       } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
         userId = parseInt(user.id, 10);
       } else {
-        // Fallback: find by documentId
         const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
           where: { documentId: user.id },
         });
@@ -56,20 +55,26 @@ export default ({ strapi }) => ({
         userId = userByDocId.id;
       }
 
-      // Check if user has Capital.com API credentials configured
-      const userWithCredentials = await strapi.db.query('plugin::users-permissions.user').findOne({
+      // ================================================================
+      // FETCH USER'S COMPLETE PROFILE WITH ALL SETTINGS
+      // ================================================================
+      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
         where: { id: userId },
       });
 
-      const hasBrokerCredentials = userWithCredentials &&
-        userWithCredentials.trading_provider === 'Capital' &&
-        userWithCredentials.api_key &&
-        userWithCredentials.api_identifier &&
-        userWithCredentials.api_password;
+      if (!dbUser) {
+        return ctx.notFound('User not found');
+      }
+
+      // -------- 1. Check Broker Credentials --------
+      const hasBrokerCredentials = dbUser.trading_provider === 'Capital' &&
+        dbUser.api_key &&
+        dbUser.api_identifier &&
+        dbUser.api_password;
 
       if (!hasBrokerCredentials) {
         return {
-          analysis: 'I understand your question, but before we begin, please configure your **Broker Settings** first.\n\n👉 [Go to Settings → Broker Settings](/journal/settings)\n\nYou need to add your Capital.com API credentials so I can access live market data and analyze your trades.',
+          analysis: 'Hello! Before we can start analyzing markets, please configure your **Broker Settings** first.\n\n👉 [Go to Settings → Broker Settings](/journal/settings)\n\nYou need to add your Capital.com API credentials (API Key, Email, and Password) so I can access live market data.',
           setupValidity: null,
           calculatedRiskPercentage: null,
           technicalSummary: null,
@@ -79,6 +84,57 @@ export default ({ strapi }) => ({
         };
       }
 
+      // -------- 2. Check Trading Settings --------
+      const riskPercent = dbUser.ai_trader_risk_percent;
+      const maxDailyTrades = dbUser.ai_trader_max_daily_trades;
+      const traderEnvironment = dbUser.ai_trader_environment || 'demo';
+
+      const hasTradingSettings = riskPercent !== undefined && riskPercent !== null &&
+        maxDailyTrades !== undefined && maxDailyTrades !== null;
+
+      if (!hasTradingSettings) {
+        return {
+          analysis: 'Your broker is connected, but your **Trading Settings** are not configured yet.\n\n👉 [Go to Settings → Trading Settings](/journal/settings)\n\nPlease set:\n• **Risk per trade (%)** — Maximum risk per trade (e.g., 1%)\n• **Max trades per day** — Daily trade limit (e.g., 3)\n• **Account** — Demo or Real trading environment\n\nOnce configured, I can analyze trades with your actual risk parameters and account balance.',
+          setupValidity: null,
+          calculatedRiskPercentage: null,
+          technicalSummary: null,
+          mentorFeedback: null,
+          actionItems: ['Configure your Trading Settings in Settings', 'Set Risk per trade, Max trades per day, and Account type'],
+          setupData: null,
+        };
+      }
+
+      // -------- 3. Fetch Real Account Balance from Capital.com --------
+      let realAccountBalance = 10000; // fallback if API fails
+      try {
+        const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
+        const accountInfo = await getAccountInfo(strapi, userId, traderEnvironment);
+        realAccountBalance = accountInfo.balance;
+        strapi.log.info(`[Agent] Real account balance for user ${userId} (${traderEnvironment}): $${realAccountBalance}`);
+      } catch (err: any) {
+        strapi.log.warn(`[Agent] Could not fetch account balance from Capital.com: ${err.message}. Using fallback.`);
+      }
+
+      // -------- 4. Check if user has a Trading Plan --------
+      const hasTradingPlan = !!(dbUser.trading_plan &&
+        ((Array.isArray(dbUser.trading_plan.checklistItems) && dbUser.trading_plan.checklistItems.length > 0) ||
+         (Array.isArray(dbUser.trading_plan.strategies) && dbUser.trading_plan.strategies.length > 0)));
+
+      // -------- 5. Build Context with Real User Settings --------
+      const agentContext = {
+        accountBalance: realAccountBalance,
+        recentTradesSummary: context?.recentTradesSummary || '',
+        disciplineScore: context?.disciplineScore || 0,
+        dailyTradeCount: context?.dailyTradeCount || 0,
+        dailyMaxTrades: maxDailyTrades || 3,
+        riskPercent: riskPercent || 1.0,
+        traderEnvironment: traderEnvironment,
+        hasTradingPlan: hasTradingPlan,
+      };
+
+      // ================================================================
+      // CALL AI AGENT WITH REAL USER CONTEXT
+      // ================================================================
       const result = await analyzeWithAgent(strapi, {
         userId: String(userId),
         message,
@@ -89,13 +145,7 @@ export default ({ strapi }) => ({
           userThesis: intent.userThesis || message,
           trading_style: intent.trading_style,
         },
-        context: {
-          accountBalance: context?.accountBalance || 10000,
-          recentTradesSummary: context?.recentTradesSummary || '',
-          disciplineScore: context?.disciplineScore || 0,
-          dailyTradeCount: context?.dailyTradeCount || 0,
-          dailyMaxTrades: context?.dailyMaxTrades || 3,
-        },
+        context: agentContext,
       });
 
       // Save chat history and setup evaluations for persistence

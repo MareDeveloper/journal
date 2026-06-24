@@ -7,6 +7,7 @@ import { Navbar } from '../navbar/navbar';
 import { AuthService } from '../../core/services/auth.service';
 import { AgentService, AgentResponse, MarketSnapshot, ChatMessage } from '../../core/services/agent.service';
 import { AiTraderService, AccountInfo, OpenPosition, TradeExecutionRequest } from '../../core/services/ai-trader.service';
+import { TradeService } from '../../core/services/trade.service';
 import { AiTraderAlertService } from '../../core/services/ai-trader-alert.service';
 import { MonitorAlert, AiMonitorService } from '../../core/services/ai-monitor.service';
 import { Subscription } from 'rxjs';
@@ -118,6 +119,7 @@ export class AiTrader implements OnInit, OnDestroy {
     private authService: AuthService,
     private agentService: AgentService,
     private aiTraderService: AiTraderService,
+    private tradeService: TradeService,
     private aiMonitorService: AiMonitorService,
     private alertService: AiTraderAlertService,
     private cdr: ChangeDetectorRef
@@ -125,10 +127,6 @@ export class AiTrader implements OnInit, OnDestroy {
 
   ngOnInit() {
     this.isOwner = this.authService.isOwner();
-
-    if (!this.isOwner) {
-      return;
-    }
 
     // Load settings first — they contain the environment (demo/real)
     // Account info and positions are loaded after settings are received
@@ -222,6 +220,7 @@ export class AiTrader implements OnInit, OnDestroy {
         // Reload account info if environment changed
         this.loadAccountInfo();
         this.loadOpenPositions();
+        this.loadTodaysLog(); // Refresh trade count for the new environment
       },
       error: (err) => {
         this.errorMessage = 'Failed to save settings';
@@ -586,7 +585,6 @@ export class AiTrader implements OnInit, OnDestroy {
             positionId: result.positionId,
           });
           this.todayTradeCount++;
-          this.saveLog();
 
           // Clear suggested trade
           this.suggestedTrade = null;
@@ -656,25 +654,57 @@ export class AiTrader implements OnInit, OnDestroy {
   }
 
   // =========================================
-  // TODAY'S LOG
+  // TODAY'S TRADE COUNT (from synced journal trades)
   // =========================================
 
+  /**
+   * Fetch today's trades from the journal (synced from Capital.com)
+   * This gives us the real trade count regardless of which device/browser
+   * the user executed from, and it resets automatically at midnight.
+   */
   loadTodaysLog() {
-    // Load from localStorage (simple persistence for the current session)
-    // On page load, this will be empty. We build it as trades are executed.
-    const stored = localStorage.getItem('ai_trader_log');
-    if (stored) {
-      try {
-        this.tradeLog = JSON.parse(stored);
-        this.todayTradeCount = this.tradeLog.filter(
-          l => l.status === 'open' || l.status === 'closed'
-        ).length;
-      } catch {}
-    }
-  }
+    this.authService.getCurrentUser().subscribe({
+      next: () => {
+        const accountType = this.settings.environment === 'real' ? 'real' : 'demo';
 
-  private saveLog() {
-    localStorage.setItem('ai_trader_log', JSON.stringify(this.tradeLog));
+        this.tradeService.getTrades(1, 100, accountType).subscribe({
+          next: (response) => {
+            const trades = response.data || [];
+
+            // Filter only today's trades by entry_time
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+
+            const todayTrades = trades.filter((t) => {
+              const entryTime = t.entry_time || t.createdAt;
+              if (!entryTime) return false;
+              return new Date(entryTime) >= today;
+            });
+
+            // Build the trade log from today's trades
+            this.tradeLog = todayTrades.map((t) => ({
+              time: new Date(t.entry_time || t.createdAt).toLocaleTimeString(),
+              pair: t.instrument_name || '',
+              direction: t.direction || '',
+              size: t.lot_size || 0,
+              pnl: t.profit_loss || 0,
+              status: t.status_type === 'CLOSED' ? 'closed' as const : 'open' as const,
+              positionId: t.external_id || undefined,
+            }));
+
+            this.todayTradeCount = todayTrades.length;
+            this.cdr.detectChanges();
+          },
+          error: () => {
+            this.todayTradeCount = 0;
+            this.cdr.detectChanges();
+          },
+        });
+      },
+      error: () => {
+        this.todayTradeCount = 0;
+      },
+    });
   }
 
   // =========================================

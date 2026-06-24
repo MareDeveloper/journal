@@ -1,4 +1,4 @@
-import { getAccountInfo, executeTrade, getOpenPositions, closePosition, modifyPosition, isOwner, resolveUserId } from '../services/ai-trader';
+import { getAccountInfo, executeTrade, getOpenPositions, closePosition, modifyPosition, resolveUserId } from '../services/ai-trader';
 import { getAuthenticatedClient } from '../../agent/services/capital-auth';
 
 // Default instrument pairs (shown as fallback if Capital API is unreachable)
@@ -24,11 +24,6 @@ export default ({ strapi }) => ({
 
     try {
       const userId = await resolveUserId(strapi, user);
-
-      // Only the owner can use AI Trader
-      if (!(await isOwner(strapi, userId))) {
-        return ctx.forbidden('Only the app owner can use the AI Trader');
-      }
 
       const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
 
@@ -61,10 +56,6 @@ export default ({ strapi }) => ({
 
     try {
       const userId = await resolveUserId(strapi, user);
-
-      if (!(await isOwner(strapi, userId))) {
-        return ctx.forbidden('Only the app owner can use the AI Trader');
-      }
 
       const { pair, direction, size, entryPrice, stopLoss, takeProfit, environment } = ctx.request.body;
 
@@ -152,10 +143,6 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
-      if (!(await isOwner(strapi, userId))) {
-        return ctx.forbidden('Only the app owner can use the AI Trader');
-      }
-
       const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
 
       const openPositions = await getOpenPositions(strapi, userId, environment);
@@ -182,10 +169,6 @@ export default ({ strapi }) => ({
 
     try {
       const userId = await resolveUserId(strapi, user);
-
-      if (!(await isOwner(strapi, userId))) {
-        return ctx.forbidden('Only the app owner can use the AI Trader');
-      }
 
       const { positionId } = ctx.params;
       const { environment } = ctx.request.body || {};
@@ -267,10 +250,6 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
-      if (!(await isOwner(strapi, userId))) {
-        return ctx.forbidden('Only the app owner can use the AI Trader');
-      }
-
       const { positionId } = ctx.params;
       const { stopLoss, takeProfit, environment } = ctx.request.body;
 
@@ -318,10 +297,6 @@ export default ({ strapi }) => ({
 
     try {
       const userId = await resolveUserId(strapi, user);
-
-      if (!(await isOwner(strapi, userId))) {
-        return ctx.forbidden('Only the app owner can use the AI Trader');
-      }
 
       const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
       const search = (ctx.query.search || '').toLowerCase();

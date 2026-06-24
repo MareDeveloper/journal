@@ -66,21 +66,27 @@ export class AiMonitorService {
 
   private pollingSubscription: any = null;
 
+  private prepareSoundEnabled = false;
+
   startPolling(minutes: number) {
     this.stopPolling();
+    this.prepareSoundEnabled = false; // Don't play sound on first load
     const ms = minutes * 60 * 1000;
     this.pollingSubscription = interval(ms)
       .pipe(startWith(0), switchMap(() => this.getAlerts()))
       .subscribe((res) => {
         const data = res.data;
         this.unreadCountSource.next(data.unreadCount);
-        this.pendingAlertsSource.next(data.pending);
 
-        // Play sound if new alerts arrived
-        if (data.pending.length > this.lastAlertCount && this.soundEnabled) {
+        // Play sound only if NEW alerts arrived (pending count increased)
+        // Skip sound on the very first load to avoid playing for existing alerts
+        if (this.prepareSoundEnabled && data.pending.length > this.lastAlertCount && this.soundEnabled) {
           this.playNotificationSound();
         }
+
         this.lastAlertCount = data.pending.length;
+        this.prepareSoundEnabled = true;
+        this.pendingAlertsSource.next(data.pending);
       });
   }
 
@@ -93,19 +99,42 @@ export class AiMonitorService {
 
   private playNotificationSound() {
     try {
+      // Use AudioContext for a short beep
       const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
-      const oscillator = audioCtx.createOscillator();
-      const gainNode = audioCtx.createGain();
-      oscillator.connect(gainNode);
-      gainNode.connect(audioCtx.destination);
-      oscillator.frequency.value = 800;
-      oscillator.type = 'sine';
-      gainNode.gain.setValueAtTime(0.3, audioCtx.currentTime);
-      gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
-      oscillator.start(audioCtx.currentTime);
-      oscillator.stop(audioCtx.currentTime + 0.5);
+
+      // Resume if suspended (browser autoplay policy)
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+
+      // Create a short double-beep: 800Hz for 100ms, pause 80ms, then 1000Hz for 100ms
+      const now = audioCtx.currentTime;
+
+      // First beep — 800Hz, 100ms
+      const osc1 = audioCtx.createOscillator();
+      const gain1 = audioCtx.createGain();
+      osc1.connect(gain1);
+      gain1.connect(audioCtx.destination);
+      osc1.frequency.value = 800;
+      osc1.type = 'sine';
+      gain1.gain.setValueAtTime(0.3, now);
+      gain1.gain.exponentialRampToValueAtTime(0.01, now + 0.1);
+      osc1.start(now);
+      osc1.stop(now + 0.1);
+
+      // Second beep — 1000Hz, 100ms (after short pause)
+      const osc2 = audioCtx.createOscillator();
+      const gain2 = audioCtx.createGain();
+      osc2.connect(gain2);
+      gain2.connect(audioCtx.destination);
+      osc2.frequency.value = 1000;
+      osc2.type = 'sine';
+      gain2.gain.setValueAtTime(0.3, now + 0.18);
+      gain2.gain.exponentialRampToValueAtTime(0.01, now + 0.28);
+      osc2.start(now + 0.18);
+      osc2.stop(now + 0.28);
     } catch {
-      // Audio not supported
+      // Audio not supported — silently ignore
     }
   }
 
