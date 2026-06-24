@@ -1,7 +1,3 @@
-/**
- * AI Trading Mentor Agent — Routes
- */
-
 export default {
   routes: [
     {
@@ -10,7 +6,16 @@ export default {
       handler: 'agent.analyze',
       config: {
         policies: [],
-        middlewares: [],
+        middlewares: ['global::rate-limiter'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/agent/llm',
+      handler: 'agent.callLlm',
+      config: {
+        policies: [],
+        middlewares: ['global::rate-limiter'],
       },
     },
     {

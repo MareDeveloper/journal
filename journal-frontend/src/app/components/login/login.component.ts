@@ -33,9 +33,8 @@ export class LoginComponent implements OnInit {
     if (this.loginForm.valid) {
       this.authService.login(this.loginForm.value).subscribe({
         next: () => this.router.navigate(['/']), // Redirect to trade list
-        error: (err) => {
+        error: () => {
           this.errorMessage = 'Failed to login. Check your credentials.';
-          console.error(err);
         }
       });
     }

@@ -147,9 +147,7 @@ export class AuthService {
       tap({
         next: () => {
         },
-        error: (err) => {
-          // Ako je zahtev neuspešan, vrati staru vrednost
-          console.error('Failed to update profile:', err);
+        error: () => {
           this.accountTypeSubject.next(previousValue);
           localStorage.setItem('account_type', previousValue);
         }
@@ -175,7 +173,8 @@ export class AuthService {
             localStorage.setItem('is_owner', String(config.isOwner));
           }
         },
-        error: (err) => console.error('[AuthService] Failed to fetch AI config:', err)
+
+        error: () => {}
       })
     );
   }
@@ -187,7 +186,7 @@ export class AuthService {
       },
       error: () => {
         // Ako ne možemo da dobijemo podatke, zadrži trenutnu vrednost
-        console.warn('Could not load account_type from server, keeping current value');
+        // Could not load account_type from server, keeping current value
       }
     });
   }

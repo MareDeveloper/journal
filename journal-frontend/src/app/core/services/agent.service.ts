@@ -28,6 +28,7 @@ export interface SetupEvaluation {
   type: string;
   pair: string;
   timeframe: string;
+  direction?: 'BUY' | 'SELL' | 'NEUTRAL';
   status: 'approved' | 'rejected' | 'pending';
   confidence: number;
   reasoning: string;
@@ -55,6 +56,7 @@ export interface MarketSnapshot {
   changePercent: number;
   trend: 'bullish' | 'bearish' | 'neutral';
   signal: 'buy' | 'sell' | 'wait';
+  status?: 'open' | 'closed';
 }
 
 export interface ChatMessage {

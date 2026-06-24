@@ -112,6 +112,57 @@
             </tr>
           </tbody>
         </table>
+
+        <!-- Pagination Footer -->
+        <div class="table-footer" *ngIf="totalTradesCount > 0">
+          <div class="pagination-info">
+            <span class="rows-per-page-label">Rows per page:</span>
+            <div class="page-size-selector">
+              <button 
+                *ngFor="let size of pageSizeOptions" 
+                class="page-size-btn" 
+                [class.active]="pageSize === size"
+                (click)="onPageSizeChange(size)">
+                {{ size }}
+              </button>
+            </div>
+          </div>
+
+          <div class="pagination-controls">
+            <span class="pagination-range">
+              {{ ((currentPage - 1) * pageSize) + 1 }}–{{ MathMin((currentPage * pageSize), totalTradesCount) }} of {{ totalTradesCount }}
+            </span>
+            
+            <div class="pagination-buttons">
+              <button 
+                class="pagination-btn" 
+                (click)="prevPage()" 
+                [class.disabled]="currentPage <= 1"
+                [disabled]="currentPage <= 1">
+                <i class="fa-solid fa-chevron-left"></i>
+              </button>
+
+              <ng-container *ngFor="let page of pageNumbers">
+                <button 
+                  *ngIf="page > 0" 
+                  class="pagination-btn page-num" 
+                  [class.active]="page === currentPage"
+                  (click)="goToPage(page)">
+                  {{ page }}
+                </button>
+                <span *ngIf="page < 0" class="pagination-ellipsis">...</span>
+              </ng-container>
+
+              <button 
+                class="pagination-btn" 
+                (click)="nextPage()" 
+                [class.disabled]="currentPage >= totalPages"
+                [disabled]="currentPage >= totalPages">
+                <i class="fa-solid fa-chevron-right"></i>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
       <!-- Calendar View -->
       <app-calendar *ngIf="viewMode === 'calendar'" [trades]="filteredTrades"></app-calendar>

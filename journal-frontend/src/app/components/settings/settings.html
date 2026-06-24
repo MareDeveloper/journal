@@ -6,7 +6,7 @@
         <div class="mobile-section-select">
             <label for="mobile-section-select">Section</label>
             <select id="mobile-section-select" [ngModel]="activeSection" (ngModelChange)="setSection($event)" class="settings-input">
-                <option value="profile">Profile</option>
+                <option value="profile">Broker Settings</option>
                 <option value="ai" *ngIf="isOwner">AI Settings</option>
                 <option value="trading">Trading Settings</option>
                 <option value="appearance">Appearance</option>
@@ -126,6 +126,184 @@
                 </div>
             </section>
 
+            <!-- Trading Settings Section -->
+            <section *ngIf="activeSection === 'trading'">
+                <h2 class="section-title">Trading Settings</h2>
+                <p class="section-desc">Configure your AI Trader risk parameters and market monitoring.</p>
+
+                <h3 class="subsection-title">AI Trader</h3>
+                <div class="setting-group">
+                    <div class="input-row">
+                        <label>Risk per trade (%)</label>
+                        <input type="number" [(ngModel)]="traderRiskPercent" min="0.1" max="5" step="0.1" class="settings-input">
+                        <p class="input-hint">Maximum risk per trade as a percentage of your account balance (0.1% – 5%).</p>
+                    </div>
+                    <div class="input-row">
+                        <label>Max trades / day</label>
+                        <input type="number" [(ngModel)]="traderMaxDailyTrades" min="1" max="20" step="1" class="settings-input">
+                        <p class="input-hint">Maximum number of trades the AI Trader can execute per day (1 – 20).</p>
+                    </div>
+                    <div class="input-row">
+                        <label>Account</label>
+                        <select [(ngModel)]="traderEnvironment" class="settings-input">
+                            <option value="demo">Demo</option>
+                            <option value="real">Real</option>
+                        </select>
+                        <p class="input-hint">Choose which Capital.com account to use for AI Trader execution.</p>
+                    </div>
+                </div>
+
+                <div class="setting-divider"></div>
+
+                <h3 class="subsection-title">AI Market Monitor</h3>
+                <p class="section-desc">The AI can automatically check the markets on a schedule and alert you when it finds a trade setup.</p>
+
+                <div class="setting-group">
+                    <div class="setting-row">
+                        <div class="setting-info">
+                            <p class="setting-label">Enable Monitoring</p>
+                            <p class="setting-desc">When enabled, the AI will periodically check your selected pairs for setups and notify you.</p>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" [(ngModel)]="monitorSettings.enabled">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+
+                    <ng-container *ngIf="monitorSettings.enabled">
+                        <div class="input-row">
+                            <label>Check Interval (minutes)</label>
+                            <select [(ngModel)]="monitorSettings.interval" class="settings-input">
+                                <option [value]="5">Every 5 minutes</option>
+                                <option [value]="15">Every 15 minutes</option>
+                                <option [value]="30">Every 30 minutes</option>
+                                <option [value]="60">Every hour</option>
+                                <option [value]="240">Every 4 hours</option>
+                                <option [value]="480">Every 8 hours</option>
+                                <option [value]="1440">Once per day</option>
+                            </select>
+                            <p class="input-hint">How often the AI checks for new setups. Shorter intervals use more API credits.</p>
+                        </div>
+
+                        <div class="input-row">
+                            <label>Pairs to Monitor</label>
+
+                            <!-- Loading state -->
+                            <div *ngIf="loadingPairs" class="pairs-loading">
+                                <span>Loading pairs from broker...</span>
+                            </div>
+
+                            <!-- Error state -->
+                            <div *ngIf="pairsError" class="pairs-error">
+                                <span>{{ pairsError }}</span>
+                            </div>
+
+                            <!-- Pair management area -->
+                            <div class="pairs-manager" *ngIf="!loadingPairs">
+                                <!-- Add pair button + search dropdown -->
+                                <div class="add-pair-row">
+                                    <button class="add-pair-btn" (click)="openPairPicker()">
+                                        <svg xmlns="http://www.w3.org/2000/svg" width="14px" height="14px" fill="currentColor" viewBox="0 0 256 256">
+                                            <path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z"></path>
+                                        </svg>
+                                        Add Pair
+                                    </button>
+
+                                    <!-- Pair picker dropdown -->
+                                    <div class="pair-picker" *ngIf="pairPickerOpen" (clickOutside)="closePairPicker()">
+                                        <div class="pair-picker-header">
+                                            <input 
+                                                type="text" 
+                                                class="pair-search-input" 
+                                                placeholder="Search pairs..."
+                                                [(ngModel)]="pairSearchText"
+                                                (ngModelChange)="onPairSearchInput($event)"
+                                                (keydown.escape)="closePairPicker()"
+                                                autofocus>
+                                            <button class="close-picker-btn" (click)="closePairPicker()">&times;</button>
+                                        </div>
+                                        <div class="pair-picker-list">
+                                            <div class="pair-option" 
+                                                 *ngFor="let pair of filteredAvailablePairs"
+                                                 (click)="addPairFromPicker(pair)"
+                                                 [class.already-monitored]="monitorSettings.pairs.includes(pair.name)">
+                                                <span class="pair-option-name">{{ pair.name }}</span>
+                                                <span class="pair-option-category">{{ pair.category }}</span>
+                                                <span class="pair-option-check" *ngIf="monitorSettings.pairs.includes(pair.name)">✓</span>
+                                            </div>
+                                            <div class="pair-option-empty" *ngIf="filteredAvailablePairs.length === 0">
+                                                <span>No pairs found. Type a name to add custom pair.</span>
+                                                <button class="add-custom-btn" *ngIf="pairSearchText.trim()" (click)="addCustomPair(pairSearchText)">
+                                                    Add "{{ pairSearchText.trim().toUpperCase() }}" as custom pair
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <!-- Monitored pairs list with checkboxes -->
+                                <div class="monitored-pairs">
+                                    <div class="pair-item" *ngFor="let pair of monitorSettings.pairs">
+                                        <label class="pair-checkbox-label">
+                                            <input type="checkbox" 
+                                                   [checked]="monitorSettings.pairs.includes(pair)"
+                                                   (change)="toggleMonitorPair($event, pair)">
+                                            <span class="pair-name">{{ pair }}</span>
+                                        </label>
+                                        <button class="remove-pair-btn" (click)="removeMonitorPair(pair)" title="Remove pair">
+                                            <svg xmlns="http://www.w3.org/2000/svg" width="14px" height="14px" fill="currentColor" viewBox="0 0 256 256">
+                                                <path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z"></path>
+                                            </svg>
+                                        </button>
+                                    </div>
+                                    <div class="pair-item-empty" *ngIf="monitorSettings.pairs.length === 0">
+                                        <span>No pairs selected. Click "Add Pair" to choose instruments to monitor.</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <p class="input-hint">Select which pairs the AI should monitor for trade setups. Click "Add Pair" to browse all available instruments from your broker.</p>
+                        </div>
+
+                        <div class="input-row">
+                            <label>Timeframe</label>
+                            <select [(ngModel)]="monitorSettings.timeframe" class="settings-input">
+                                <option value="5m">5 minutes (scalping)</option>
+                                <option value="15m">15 minutes (intraday)</option>
+                                <option value="1H">1 hour (swing)</option>
+                                <option value="4H">4 hours (swing)</option>
+                                <option value="1D">1 day (position)</option>
+                            </select>
+                            <p class="input-hint">The timeframe the AI uses to analyze the markets.</p>
+                        </div>
+
+                        <div class="setting-row">
+                            <div class="setting-info">
+                                <p class="setting-label">Sound Alerts</p>
+                                <p class="setting-desc">Play a sound when a new alert is received.</p>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" [(ngModel)]="monitorSettings.soundEnabled">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </ng-container>
+                </div>
+
+                <div class="setting-divider"></div>
+
+                <div class="action-bar">
+                    <button class="save-btn" (click)="saveTradingSettings()" [disabled]="saveTradingStatus === 'saving'">
+                        <span *ngIf="saveTradingStatus !== 'saving'">Save Trading Settings</span>
+                        <span *ngIf="saveTradingStatus === 'saving'">Saving...</span>
+                    </button>
+                    <span class="status-msg" [class.success]="saveTradingStatus === 'success'" [class.error]="saveTradingStatus === 'error'">
+                        <span *ngIf="saveTradingStatus === 'success'">✓ Settings saved successfully!</span>
+                        <span *ngIf="saveTradingStatus === 'error'">✗ Failed to save settings.</span>
+                    </span>
+                </div>
+            </section>
+
             <!-- Appearance Section -->
             <section *ngIf="activeSection === 'appearance'">
                 <h2 class="section-title">Appearance</h2>
@@ -173,7 +351,7 @@
                 </div>
             </section>
 
-            <div class="action-bar" *ngIf="activeSection !== 'appearance'">
+            <div class="action-bar" *ngIf="activeSection !== 'appearance' && activeSection !== 'trading'">
                 <button class="save-btn" (click)="saveChanges()" [disabled]="saveStatus === 'saving'">
                     <span *ngIf="saveStatus !== 'saving'">Save Changes</span>
                     <span *ngIf="saveStatus === 'saving'">Saving...</span>

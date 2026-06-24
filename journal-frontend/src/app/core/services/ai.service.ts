@@ -5,55 +5,25 @@ import { environment } from '../../../environments/environment';
 
 export type AiProvider = 'gemini' | 'deepseek';
 
-interface GeminiRequest {
-  contents: {
-    parts: {
-      text: string;
-    }[];
-  }[];
-}
-
-interface GeminiResponse {
-  candidates: {
-    content: {
-      parts: {
-        text: string;
-      }[];
-    };
-  }[];
-}
-
-interface DeepSeekMessage {
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-}
-
-interface DeepSeekRequest {
-  model: string;
-  messages: DeepSeekMessage[];
-  thinking?: { type: string };
-  reasoning_effort?: 'high' | 'medium' | 'low';
-  stream?: boolean;
-}
-
-interface DeepSeekResponse {
-  choices: {
-    message: {
-      content: string;
-    };
-  }[];
-}
-
 export interface AiConfig {
   provider: AiProvider;
   apiKey: string;
 }
 
+/**
+ * AI Service — proxies ALL LLM calls through the backend.
+ *
+ * SECURITY: The AI API key NEVER leaves the server.
+ * All calls go to POST /api/agent/llm which runs on the server
+ * and uses the user's configured AI provider + API key.
+ */
 @Injectable({
   providedIn: 'root',
 })
 export class AiService {
-  // Default config - moze biti overridovan od strane user-a
+  private apiUrl = environment.apiUrl;
+
+  // Default config in memory (provider only — apiKey stays server-side)
   private config: AiConfig = {
     provider: 'gemini',
     apiKey: '',
@@ -61,12 +31,12 @@ export class AiService {
 
   constructor(private http: HttpClient) {}
 
-  /** Postavlja AI konfiguraciju (provider + apiKey) */
+  /** Sets the AI provider config (provider only, API key stays on server) */
   setConfig(config: AiConfig) {
-    this.config = config;
+    this.config.provider = config.provider;
   }
 
-  /** Vraca trenutnu AI konfiguraciju */
+  /** Returns the current AI configuration */
   getConfig(): AiConfig {
     return { ...this.config };
   }

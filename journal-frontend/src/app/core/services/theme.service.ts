@@ -50,7 +50,6 @@ export class ThemeService {
   /** Applies (or removes) the 'dark' class on the document element */
   private applyTheme(): void {
     const isDark = this.isDarkMode();
-    console.log('[ThemeService] applyTheme: isDark=' + isDark, 'mode=' + this.themeModeSubject.value);
     const root = document.documentElement;
     if (isDark) {
       this.renderer.addClass(root, 'dark-theme');

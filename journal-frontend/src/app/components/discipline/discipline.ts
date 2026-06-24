@@ -64,10 +64,8 @@ export class Discipline implements OnInit {
   // DATA LOADING
   // ============================================================
   private loadPlan() {
-    console.log('[Discipline] Loading trading plan...');
     this.planService.getMine().subscribe({
       next: (plan) => {
-        console.log('[Discipline] Plan loaded:', plan);
         this.plan = plan;
         this.cdr.detectChanges();
       },
@@ -91,14 +89,12 @@ export class Discipline implements OnInit {
     // by deferring state changes outside of Angular's current change detection cycle
     setTimeout(() => {
       this.isSaving = true;
-      console.log('[Discipline] Auto-saving plan...', this.plan);
       this.planService.saveMine({
         checklistItems: this.plan.checklistItems,
         tags: this.plan.tags,
         strategies: this.plan.strategies,
       }).subscribe({
         next: (res) => {
-          console.log('[Discipline] Auto-save successful:', res);
           this.isSaving = false;
         },
         error: (err) => {

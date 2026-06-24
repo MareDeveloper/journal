@@ -2,15 +2,11 @@ import { factories } from '@strapi/strapi';
 
 export default factories.createCoreController('api::trade.trade', ({ strapi }) => ({
   async create(ctx) {
-    console.log('Trade create method hit.');
     if (ctx.state.user) {
       const { id } = ctx.state.user;
-      console.log('Authenticated user ID:', id);
       ctx.request.body.data.owner = id;
     }
-    console.log('Request body data before super.create:', ctx.request.body.data);
     const response = await super.create(ctx);
-    console.log('Response after super.create:', response);
     return response;
   },
 

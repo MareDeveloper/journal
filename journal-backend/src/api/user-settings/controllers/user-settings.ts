@@ -63,7 +63,7 @@ export default {
       return ctx.unauthorized('You must be logged in');
     }
 
-    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key } = ctx.request.body;
+    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_max_daily_trades, ai_trader_environment } = ctx.request.body;
 
     // Only allow updating specific fields
     const updateData: any = {};
@@ -74,6 +74,9 @@ export default {
     if (account_type !== undefined) updateData.account_type = account_type;
     if (ai_provider !== undefined) updateData.ai_provider = ai_provider;
     if (ai_api_key !== undefined) updateData.ai_api_key = ai_api_key;
+    if (ai_trader_risk_percent !== undefined) updateData.ai_trader_risk_percent = ai_trader_risk_percent;
+    if (ai_trader_max_daily_trades !== undefined) updateData.ai_trader_max_daily_trades = ai_trader_max_daily_trades;
+    if (ai_trader_environment !== undefined) updateData.ai_trader_environment = ai_trader_environment;
 
     if (Object.keys(updateData).length === 0) {
       return ctx.badRequest('No valid fields to update');
@@ -82,8 +85,8 @@ export default {
     // ======================================
     // PROTECT AI SETTINGS — only the app owner (email from .env) can update AI fields
     // ======================================
-    const hasAiUpdate = ai_provider !== undefined || ai_api_key !== undefined;
-    if (hasAiUpdate) {
+    const hasOwnerUpdate = ai_provider !== undefined || ai_api_key !== undefined || ai_trader_risk_percent !== undefined || ai_trader_max_daily_trades !== undefined || ai_trader_environment !== undefined;
+    if (hasOwnerUpdate) {
       // Resolve numeric ID to check the user's email
       let idForCheck: number;
       if (typeof user.id === 'number') {
