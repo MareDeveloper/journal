@@ -1,5 +1,6 @@
 export const environment = {
   production: true,
-  apiUrl: 'https://your-production-domain.com/api',
-  strapiUrl: 'https://your-production-domain.com',
+  geminiApiKey: '',
+  apiUrl: 'http://localhost:1337/api',
+  strapiUrl: 'http://localhost:1337',
 };

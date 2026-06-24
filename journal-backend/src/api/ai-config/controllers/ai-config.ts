@@ -1,5 +1,3 @@
-import { decrypt } from '../../../utils/encryption';
-
 export default {
   async getConfig(ctx) {
     const user = ctx.state.user;
@@ -33,11 +31,6 @@ export default {
         return ctx.notFound('User not found');
       }
 
-      // SECURITY: Do NOT decrypt or return the actual API key to the frontend.
-      // The API key must remain server-side only.
-      // All AI calls should be proxied through backend endpoints.
-      const hasApiKey = !!dbUser.ai_api_key;
-
       // Get user role info
       const role = dbUser.role || await strapi.db.query('plugin::users-permissions.role').findOne({
         where: { id: dbUser.role }
@@ -49,8 +42,10 @@ export default {
 
       return {
         provider: dbUser.ai_provider || 'gemini',
-        apiKey: '',  // Never send the actual API key to the client
-        hasApiKey,
+        // NEVER send the decrypted API key to the front-end
+        // The backend proxies all AI requests securely
+        apiKey: 'REDACTED',
+        hasApiKey: !!dbUser.ai_api_key,
         isOwner,
         role: role ? {
           id: role.id,
