@@ -160,6 +160,11 @@
     "ai_monitor_only_approved": {
       "type": "boolean",
       "default": true
+    },
+    "ai_monitor_auto_execute_users": {
+      "type": "json",
+      "default": [],
+      "private": false
     }
   }
 }

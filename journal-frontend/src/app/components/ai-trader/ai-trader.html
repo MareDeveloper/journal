@@ -111,7 +111,10 @@
               <div class="market-pair">
                 <span class="pair-name">{{ pair }}</span>
                 <span class="pair-status" [class.open]="snap.status === 'open'" [class.closed]="snap.status === 'closed'">
-                  {{ snap.status }}
+                  <ng-container *ngIf="snap.status === 'closed'">
+                    <span class="closed-icon">🌙</span>
+                  </ng-container>
+                  {{ snap.status === 'closed' ? 'Sleeping' : snap.status }}
                 </span>
               </div>
               <div class="market-price" [ngClass]="snap.trend">

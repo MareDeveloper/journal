@@ -506,7 +506,28 @@ tr {
     margin-right: 0.25rem;
 }
 
-// Emotion Icons
+// Tag badges for the journal list — distinct colored pills
+.tag-badge {
+    display: inline-block;
+    background: linear-gradient(135deg, var(--accent-light), rgba(79, 70, 229, 0.06));
+    color: var(--accent);
+    padding: 0.15rem 0.55rem;
+    border-radius: 9999px;
+    font-size: 0.65rem;
+    font-weight: 700;
+    margin-right: 0.25rem;
+    margin-bottom: 0.15rem;
+    border: 1px solid rgba(79, 70, 229, 0.12);
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+
+    &:hover {
+        border-color: rgba(79, 70, 229, 0.3);
+        box-shadow: 0 1px 3px rgba(79, 70, 229, 0.1);
+    }
+}
+
 .emotion-icon {
     font-size: 1.25rem;
     margin-right: 0.25rem;

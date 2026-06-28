@@ -124,6 +124,43 @@
                         </p>
                     </div>
                 </div>
+
+                <div class="setting-divider"></div>
+
+                <h2 class="section-title">Auto-Execute Permissions</h2>
+                <p class="section-desc">Manage which users can have their AI Monitor alerts automatically executed. When enabled, if a user doesn't respond to an alert within 1 minute, the trade will be executed automatically using their AI Trader settings.</p>
+
+                <div class="setting-group">
+                    <div class="input-row">
+                        <button class="save-btn" (click)="loadUsers()" [disabled]="loadingUsers" style="margin-bottom: 16px;">
+                            <span *ngIf="!loadingUsers">Load Users</span>
+                            <span *ngIf="loadingUsers">Loading...</span>
+                        </button>
+                    </div>
+
+                    <div *ngIf="usersError" class="pairs-error">
+                        <span>{{ usersError }}</span>
+                    </div>
+
+                    <div *ngIf="allUsers.length > 0" class="users-list">
+                        <div class="user-item" *ngFor="let user of allUsers">
+                            <div class="user-info">
+                                <span class="user-username">{{ user.username || 'N/A' }}</span>
+                                <span class="user-email">{{ user.email }}</span>
+                            </div>
+                            <label class="toggle-switch">
+                                <input type="checkbox" 
+                                       [checked]="isAutoExecuteEnabled(user)"
+                                       (change)="toggleUserAutoExecute(user, $event)">
+                                <span class="slider"></span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div *ngIf="!loadingUsers && allUsers.length === 0" class="pairs-item-empty">
+                        <span>Click "Load Users" to manage auto-execute permissions.</span>
+                    </div>
+                </div>
             </section>
 
             <!-- Trading Settings Section -->

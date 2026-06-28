@@ -380,6 +380,87 @@ textarea.add-input {
     }
 }
 
+/* AI Follow toggle switch — positioned in card-actions bottom-right */
+.strategy-toggle {
+    position: relative;
+    display: inline-block;
+    width: 38px;
+    height: 20px;
+    flex-shrink: 0;
+    cursor: pointer;
+
+    input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+        position: absolute;
+    }
+
+    .toggle-slider {
+        position: absolute;
+        inset: 0;
+        background-color: var(--text-secondary);
+        opacity: 0.35;
+        border-radius: 9999px;
+        transition: all 0.25s ease;
+        cursor: pointer;
+
+        &::before {
+            content: '';
+            position: absolute;
+            left: 2px;
+            top: 2px;
+            width: 16px;
+            height: 16px;
+            background-color: white;
+            border-radius: 50%;
+            transition: all 0.25s ease;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+        }
+    }
+
+    input:checked + .toggle-slider {
+        background-color: var(--green, #22c55e);
+        opacity: 1;
+
+        &::before {
+            transform: translateX(18px);
+        }
+    }
+
+    &:hover .toggle-slider {
+        opacity: 0.5;
+    }
+
+    input:checked:hover + .toggle-slider {
+        opacity: 0.9;
+    }
+}
+
+.toggle-label {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    transition: color 0.2s;
+
+    &.active {
+        color: var(--green, #22c55e);
+    }
+}
+
+.card-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 0.5rem;
+
+    .card-actions-spacer {
+        flex: 1;
+    }
+}
+
 .card-delete-btn {
     position: absolute;
     top: -0.5rem;
@@ -424,12 +505,6 @@ textarea.add-input {
     border-radius: 4px;
     font-size: 0.75rem;
     font-weight: 500;
-}
-
-.card-actions {
-    display: flex;
-    gap: 0.5rem;
-    margin-top: 0.5rem;
 }
 
 .btn-icon-sm {

@@ -179,6 +179,16 @@ export class AuthService {
     );
   }
 
+  /** GET /user-settings/users — returns all registered users (owner only) */
+  getAllUsers(): Observable<any> {
+    return this.http.get(`${this.apiUrl}/user-settings/users`);
+  }
+
+  /** POST /user-settings/toggle-auto-execute — toggle auto-execute for a user (owner only) */
+  toggleAutoExecute(userId: number, allow: boolean): Observable<any> {
+    return this.http.post(`${this.apiUrl}/user-settings/toggle-auto-execute`, { userId, allow });
+  }
+
   private loadAccountTypeFromServer(): void {
     this.getCurrentUser().subscribe({
       next: () => {

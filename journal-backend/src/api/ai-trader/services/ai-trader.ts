@@ -9,6 +9,7 @@ import 'dotenv/config';
 // Use shared Capital.com auth module — same cache/locks as market-data.ts
 import {
   executeWithRetry,
+  getAuthenticatedClient,
 } from '../../agent/services/capital-auth';
 
 // EPIC mapping (shared with market-data service)
@@ -18,6 +19,9 @@ const INSTRUMENT_EPICS: Record<string, string> = {
   'XAU/USD': 'GOLD',
   'USD/JPY': 'USDJPY',
 };
+
+// In-memory cache for dealing rules per epic (survives the session lifetime)
+const dealingRulesCache = new Map<string, { minDealSize: number; increment: number }>();
 
 /**
  * Check if the user is the app owner
@@ -44,6 +48,79 @@ async function resolveUserId(strapi: any, user: any): Promise<number> {
   });
   if (!userByDocId) throw new Error('User not found');
   return userByDocId.id;
+}
+
+/**
+ * Fetch dealing rules for a specific epic from Capital.com.
+ *
+ * Calls GET /markets/{epic} and extracts:
+ *   - minDealSize: minimum position size for this instrument
+ *   - increment:   the step size (e.g. 0.01 for most forex)
+ *
+ * Results are cached in-memory so we only call the API once per epic per session.
+ */
+async function getDealingRules(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real',
+  epic: string
+): Promise<{ minDealSize: number; increment: number }> {
+  const cacheKey = epic.toUpperCase();
+  const cached = dealingRulesCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const client = await getAuthenticatedClient(strapi, userId, environment);
+    const response = await client.get(`/markets/${epic}`);
+
+    // Capital.com returns marketDetails array
+    const data = response.data;
+    const marketDetail = data.marketDetails?.[0] || data;
+    const dealingRules = marketDetail.dealingRules || {};
+
+    // minDealSize is the absolute minimum deal size for this instrument
+    // Common values: 0.01 (forex), 0.1 (commodities/gold), 1 (indices)
+    const minDealSize = dealingRules.minDealSize?.value ?? 0.01;
+
+    // increment (step size) – not always present in dealingRules,
+    // so default to 0.01 which covers most instruments
+    const increment = dealingRules.increment?.value ?? 0.01;
+
+    strapi.log.info(`[AITrader] Dealing rules for ${epic}: minDealSize=${minDealSize}, increment=${increment}`);
+
+    const result = { minDealSize, increment };
+    dealingRulesCache.set(cacheKey, result);
+    return result;
+  } catch (error: any) {
+    // Cannot reach Capital or market not found — use safe defaults
+    strapi.log.warn(`[AITrader] Failed to fetch dealing rules for ${epic}: ${error.message}. Using safe defaults.`);
+    const defaults = { minDealSize: 0.01, increment: 0.01 };
+    dealingRulesCache.set(cacheKey, defaults);
+    return defaults;
+  }
+}
+
+/**
+ * Adjust a requested trade size so it complies with the instrument's dealing rules.
+ *
+ * 1. Rounds the size down to the nearest valid increment (step).
+ * 2. Ensures the result is at least the minimum deal size.
+ */
+function adjustSizeForDealingRules(
+  requestedSize: number,
+  minDealSize: number,
+  increment: number
+): { adjustedSize: number; wasAdjusted: boolean } {
+  let adjustedSize = requestedSize;
+
+  // Round to nearest valid increment (e.g. 0.33 -> 0.33 for step 0.01)
+  const rounded = Math.round(adjustedSize / increment) * increment;
+
+  // Clamp to at least the minimum
+  adjustedSize = Math.max(rounded, minDealSize);
+
+  const wasAdjusted = Math.abs(adjustedSize - requestedSize) > 0.0000001;
+  return { adjustedSize, wasAdjusted };
 }
 
 // ================================================
@@ -119,17 +196,30 @@ export async function executeTrade(
   positionId?: string;
   status: string;
   reason?: string;
+  actualSize?: number;
 }> {
   const epic = INSTRUMENT_EPICS[params.pair];
   if (!epic) {
     throw new Error(`Unsupported pair: ${params.pair}. Supported: ${Object.keys(INSTRUMENT_EPICS).join(', ')}`);
   }
 
-  // Build payload for POST /positions (Capital.com API for opening a market position)
+  // ---------------------------------------------------------------
+  // 1. Fetch dealing rules for this instrument and validate/adjust size
+  // ---------------------------------------------------------------
+  const { minDealSize, increment } = await getDealingRules(strapi, userId, environment, epic);
+  const { adjustedSize, wasAdjusted } = adjustSizeForDealingRules(params.size, minDealSize, increment);
+
+  if (wasAdjusted) {
+    strapi.log.warn(`[AITrader] Adjusted size for ${epic}: ${params.size} → ${adjustedSize} (minDealSize=${minDealSize}, increment=${increment})`);
+  }
+
+  // ---------------------------------------------------------------
+  // 2. Build payload for POST /positions (Capital.com API)
+  // ---------------------------------------------------------------
   const orderPayload: any = {
     epic,
     direction: params.direction,
-    size: params.size,
+    size: adjustedSize,
   };
 
   // SL/TP are set as stopLevel and profitLevel (price-level based), per Capital.com API spec
@@ -141,7 +231,7 @@ export async function executeTrade(
   }
 
   try {
-    strapi.log.info(`[AITrader] Sending order: epic=${epic}, dir=${params.direction}, size=${params.size}, SL=${params.stopLoss}, TP=${params.takeProfit}`);
+    strapi.log.info(`[AITrader] Sending order: epic=${epic}, dir=${params.direction}, size=${adjustedSize} (requested=${params.size}), SL=${params.stopLoss}, TP=${params.takeProfit}`);
     strapi.log.info(`[AITrader] Order payload: ${JSON.stringify(orderPayload)}`);
 
     const response = await executeWithRetry<any>(
@@ -157,9 +247,10 @@ export async function executeTrade(
     const dealReference = payload.dealReference || '';
     const positionId = payload.positionId || payload.dealId || '';
 
-    strapi.log.info(`[AITrader] Trade executed: ${params.direction} ${params.size} ${params.pair} (env: ${environment}) - dealRef: ${dealReference}`);
+    strapi.log.info(`[AITrader] Trade executed: ${params.direction} ${adjustedSize} ${params.pair} (env: ${environment}) - dealRef: ${dealReference}`);
 
-    return { dealReference, positionId, status: 'ACCEPTED' };
+    // Return actualSize so the caller (controller) can log the real executed size
+    return { dealReference, positionId, status: 'ACCEPTED', actualSize: adjustedSize };
   } catch (error: any) {
     const errorMsg = error.response?.data?.errorCode || error.message;
     strapi.log.error(`[AITrader] Trade execution failed: ${errorMsg}`);
@@ -212,6 +303,11 @@ export async function getOpenPositions(
 
 /**
  * Close an open position by its position ID
+ *
+ * Returns dealReference from the close, plus additional fields
+ * (exitPrice, profitLoss, instrumentName, direction, closeDate)
+ * parsed from the Capital.com API response so the caller can
+ * update the journal entry with accurate data.
  */
 export async function closePosition(
   strapi: any,
@@ -223,6 +319,12 @@ export async function closePosition(
   dealReference: string;
   status: string;
   reason?: string;
+  exitPrice?: number;
+  profitLoss?: number;
+  instrumentName?: string;
+  direction?: string;
+  closeDate?: string;
+  source?: string;
 }> {
   try {
     const payload: any = {};
@@ -235,7 +337,25 @@ export async function closePosition(
 
     // axios client.delete() returns AxiosResponse — need to access .data
     const closePayload = response.data;
-    return { dealReference: closePayload.dealReference || '', status: 'CLOSED' };
+
+    // Capital.com close response includes:
+    //   dealReference - the deal ID for the close event (NOT same as open dealReference)
+    //   level - the exit price
+    //   size - the P&L amount
+    //   instrumentName / epic
+    //   direction
+    //   date - when the close occurred
+    //   source - how the position was closed: 'USER', 'SL', 'TP', 'CLOSE_OUT', 'SYSTEM'
+    return {
+      dealReference: closePayload.dealReference || '',
+      status: 'CLOSED',
+      exitPrice: closePayload.level !== undefined ? closePayload.level : undefined,
+      profitLoss: closePayload.size !== undefined ? parseFloat(closePayload.size) : undefined,
+      instrumentName: closePayload.instrumentName || closePayload.epic || undefined,
+      direction: closePayload.direction || undefined,
+      closeDate: closePayload.date || undefined,
+      source: closePayload.source || undefined,
+    };
   } catch (error: any) {
     const errorMsg = error.response?.data?.errorCode || error.message;
     return { dealReference: '', status: 'REJECTED', reason: errorMsg };

@@ -22,7 +22,13 @@ export default [
   {
     name: 'strapi::cors',
     config: {
-      origin: ['http://localhost:4200', 'http://127.0.0.1:4200', 'http://localhost:1337'],
+      origin: [
+        process.env.ALLOWED_ORIGIN_localhost ,
+        process.env.ALLOWED_ORIGIN_STABLE,
+        process.env.ALLOWED_ORIGIN_ANGULAR,
+        process.env.ALLOWED_ORIGIN_PROD,
+        'http://127.0.0.1:4200', 
+        'http://localhost:1337'],
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
       headers: ['Content-Type', 'Authorization', 'Origin', 'Accept'],
       keepHeaderOnError: true,

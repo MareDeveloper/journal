@@ -131,6 +131,11 @@ export default {
         'api::ai-monitor.ai-monitor.update-alert',
         'api::ai-monitor.ai-monitor.triggerCheck',
         'api::ai-monitor.ai-monitor.trigger-check',
+        // User Settings (owner-only, but route needs permission to reach controller)
+        'api::user-settings.user-settings.getAllUsers',
+        'api::user-settings.user-settings.get-all-users',
+        'api::user-settings.user-settings.toggleAutoExecute',
+        'api::user-settings.user-settings.toggle-auto-execute',
       ];
 
       for (const action of permissionsToGrant) {

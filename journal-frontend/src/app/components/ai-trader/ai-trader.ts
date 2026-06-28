@@ -301,6 +301,16 @@ export class AiTrader implements OnInit, OnDestroy {
                         msgLower.includes('day trade') || msgLower.includes('intraday');
     const effectiveStyle = isDayTrading ? 'day_trading' : 'swing';
 
+    // ============================================================
+    // NEW: Detect user intent type dynamically
+    // ============================================================
+    // If the user asks about a trade setup, entry, buy/sell signal, or opportunity,
+    // send intent.type = 'setup_evaluation' so the LLM knows to actively look for setups.
+    // If they just ask for general market analysis, use 'market_analysis'.
+    const isSetupQuestion = /entry|setup|good trade|opportunity|signal|should I|is there|watch|find/i.test(msgLower);
+    const isDirectionalQuestion = /\b(buy|sell|long|short)\b/i.test(msgLower);
+    const analysisType = (isSetupQuestion || isDirectionalQuestion) ? 'setup_evaluation' : 'market_analysis';
+
     // Call the AI agent for analysis
     this.analyzing = true;
     this.executionResult = null;
@@ -310,7 +320,7 @@ export class AiTrader implements OnInit, OnDestroy {
       userId: '',
       message: userMessage,
       intent: {
-        type: 'market_analysis',
+        type: analysisType,
         pair: effectivePair,
         timeframe: effectiveTf,
         userThesis: userMessage,

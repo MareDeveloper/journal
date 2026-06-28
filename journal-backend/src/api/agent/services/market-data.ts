@@ -159,14 +159,35 @@ async function fetchCandles(
     });
 
     const prices = response.data.prices || [];
-    return prices.map((p: any) => ({
-      open: typeof p.openPrice === 'object' ? (p.openPrice?.bid || 0) : (p.openPrice || 0),
-      high: typeof p.highPrice === 'object' ? (p.highPrice?.bid || 0) : (p.highPrice || 0),
-      low: typeof p.lowPrice === 'object' ? (p.lowPrice?.bid || 0) : (p.lowPrice || 0),
-      close: typeof p.closePrice === 'object' ? (p.closePrice?.bid || 0) : (p.closePrice || 0),
-      volume: p.lastTradedVolume || 0,
-      timestamp: p.snapshotTime || p.lastUpdated,
-    }));
+    return prices.map((p: any) => {
+      /**
+       * Parse a Capital.com price value which can be:
+       * 1. An object { bid, ask } — use midpoint (bid+ask)/2
+       * 2. A plain number — use directly
+       * 3. null/undefined — return 0
+       */
+      const parsePrice = (val: any): number => {
+        if (val === null || val === undefined) return 0;
+        if (typeof val === 'object') {
+          const bid = typeof val.bid === 'number' ? val.bid : 0;
+          const ask = typeof val.ask === 'number' ? val.ask : 0;
+          if (bid > 0 && ask > 0) return (bid + ask) / 2;
+          if (bid > 0) return bid;
+          if (ask > 0) return ask;
+          return 0;
+        }
+        return typeof val === 'number' ? val : parseFloat(val) || 0;
+      };
+
+      return {
+        open: parsePrice(p.openPrice),
+        high: parsePrice(p.highPrice),
+        low: parsePrice(p.lowPrice),
+        close: parsePrice(p.closePrice),
+        volume: p.lastTradedVolume || 0,
+        timestamp: p.snapshotTime || p.lastUpdated,
+      };
+    });
   } catch (error: any) {
     throw new Error(`Failed to fetch candles for ${epic}: ${error.message}`);
   }
@@ -353,7 +374,8 @@ export async function getMarketContext(
   strapi: any,
   userId: number,
   pair: string,
-  timeframe: '5m' | '15m' | '1H' | '4H' | '1D' = '4H'
+  timeframe: '5m' | '15m' | '1H' | '4H' | '1D' = '4H',
+  environment: 'demo' | 'real' = 'demo'
 ): Promise<MarketContext> {
   const epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
   if (!epic) {
@@ -379,8 +401,8 @@ export async function getMarketContext(
 
   // Fetch price and candles with 401 retry
   const [price, candles] = await Promise.all([
-    executeWithRetry(strapi, userId, 'demo', `price/${epic}`, (client) => fetchPrice(client, epic)),
-    executeWithRetry(strapi, userId, 'demo', `candles/${epic}`, (client) => fetchCandles(client, epic, resolution, candleCount)),
+    executeWithRetry(strapi, userId, environment, `price/${epic}`, (client) => fetchPrice(client, epic)),
+    executeWithRetry(strapi, userId, environment, `candles/${epic}`, (client) => fetchCandles(client, epic, resolution, candleCount)),
   ]);
 
   if (candles.length === 0) {
@@ -421,7 +443,8 @@ export async function getMarketContext(
 export async function getMarketSnapshots(
   strapi: any,
   userId: number,
-  optionalPairs?: string[]
+  optionalPairs?: string[],
+  environment: 'demo' | 'real' = 'demo'
 ): Promise<MarketSnapshot[]> {
   const pairs = optionalPairs && optionalPairs.length > 0 ? optionalPairs : Object.keys(INSTRUMENT_EPICS);
   const snapshots: MarketSnapshot[] = [];
@@ -446,7 +469,7 @@ export async function getMarketSnapshots(
       epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
 
       const response = await executeWithRetry<any>(
-        strapi, userId, 'demo', `markets/${epic}`,
+        strapi, userId, environment, `markets/${epic}`,
         (client) => client.get(`/markets/${epic}`)
       );
 
@@ -515,7 +538,8 @@ export async function getHistoricalCandlesForPeriod(
   userId: number,
   pair: string,
   fromDate: string,
-  toDate: string
+  toDate: string,
+  environment: 'demo' | 'real' = 'demo'
 ): Promise<{ candles: Candle[]; price: MarketPrice | null }> {
   const epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
   if (!epic) {
@@ -528,7 +552,7 @@ export async function getHistoricalCandlesForPeriod(
   try {
     // Fetch 7 days of hourly data for detailed weekly context
     candles = await executeWithRetry(
-      strapi, userId, 'demo', `history/${epic}`,
+      strapi, userId, environment, `history/${epic}`,
       (client) => fetchCandles(client, epic, 'HOUR', 168) // 7 days of hourly data
     );
 

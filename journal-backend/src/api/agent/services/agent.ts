@@ -36,6 +36,7 @@ interface AgentRequest {
     riskPercent: number;
     traderEnvironment: string;
     hasTradingPlan: boolean;
+    monitorPairs?: string[];
   };
 }
 
@@ -139,17 +140,23 @@ async function callLLM(
 }
 
 async function callGemini(apiKey: string, systemPrompt: string, userPrompt: string): Promise<string> {
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent';
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 
   const response = await axios.post(
     url,
     {
+      system_instruction: {
+        parts: [{ text: systemPrompt }],
+      },
       contents: [
         {
           role: 'user',
-          parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }],
+          parts: [{ text: userPrompt }],
         },
       ],
+      generationConfig: {
+        response_mime_type: 'application/json',
+      },
     },
     {
       headers: {
@@ -171,15 +178,17 @@ async function callGemini(apiKey: string, systemPrompt: string, userPrompt: stri
 async function callDeepSeek(apiKey: string, systemPrompt: string, userPrompt: string): Promise<string> {
   const url = 'https://api.deepseek.com/chat/completions';
 
+  // deepseek-reasoner does NOT support response_format: { type: 'json_object' }
+  // Instead, we rely on parseLLMResponse() to extract JSON from the text output.
+  // We instruct the model to output JSON in the system prompt.
   const response = await axios.post(
     url,
     {
-      model: 'deepseek-chat',
+      model: 'deepseek-reasoner',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      response_format: { type: 'json_object' },
       stream: false,
     },
     {
@@ -187,7 +196,7 @@ async function callDeepSeek(apiKey: string, systemPrompt: string, userPrompt: st
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${apiKey}`,
       },
-      timeout: 30000,
+      timeout: 120000,
     }
   );
 
@@ -296,7 +305,8 @@ export async function analyzeWithAgent(
             strapi,
             userIdNum,
             intent.pair,
-            (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H'
+            (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H',
+            context.traderEnvironment as 'demo' | 'real'
           );
           marketContextStr = formatMarketContext(marketContext, tradingStyle);
         } catch (err: any) {
@@ -396,6 +406,16 @@ export async function analyzeWithAgent(
     userPromptExtra += `- Custom trading plan: NO (use default rules)\n`;
   }
 
+  // Add user's monitored pairs (from AI Monitor settings)
+  const monitorPairs = context.monitorPairs;
+  userPromptExtra += `\n## USER'S MONITORED PAIRS\n`;
+  if (monitorPairs && monitorPairs.length > 0) {
+    userPromptExtra += `Your configured pairs: ${monitorPairs.join(', ')}\n`;
+  } else {
+    userPromptExtra += `No specific pairs configured. Default: EUR/USD, GBP/USD, XAU/USD, USD/JPY\n`;
+  }
+  userPromptExtra += `When asked to scan markets, focus on these monitored pairs.\n`;
+
   const userPrompt = buildUserPrompt({
     message: message + userPromptExtra,
     intent: intent.type,
@@ -413,6 +433,12 @@ export async function analyzeWithAgent(
   let rawResponse: string;
   try {
     rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
+    
+    // Log the raw response for debugging (first 2000 chars to see full JSON)
+    strapi.log.info(`[Agent] Raw LLM response from ${aiConfig.provider} (first 2000 chars): ${rawResponse.substring(0, 2000)}`);
+    if (rawResponse.length > 2000) {
+      strapi.log.info(`[Agent] Response total length: ${rawResponse.length} chars (truncated in log)`);
+    }
   } catch (err: any) {
     strapi.log.error('LLM call failed:', err.message);
     return {
@@ -428,40 +454,157 @@ export async function analyzeWithAgent(
   // The frontend needs setupData to show evaluation info in chat or trade suggestion card
   if (intent.type === 'market_analysis' || intent.type === 'setup_evaluation') {
     if (!response.setupData && marketContext) {
-      // LLM didn't include setupData — build a fallback
+      // LLM didn't include setupData — build a smarter fallback using actual market data
       const currentPrice = marketContext.price?.mid || 0;
       const currentBid = marketContext.price?.bid || 0;
       const currentAsk = marketContext.price?.ask || 0;
+
+      // Use actual support/resistance from market data if available
+      const supportLevels = marketContext.supportLevels || [];
+      const resistanceLevels = marketContext.resistanceLevels || [];
+      const ema20 = marketContext.ema20;
+      const ema50 = marketContext.ema50;
+      const vwap = marketContext.vwap;
+      const rsi14 = marketContext.rsi14;
+      const trend = marketContext.trend || 'neutral';
+
+      // Detect if price is near a key level (within 0.15% of price)
+      const nearSupport = supportLevels.length > 0 && supportLevels.some((s: number) => Math.abs(currentPrice - s) / currentPrice < 0.0015);
+      const nearResistance = resistanceLevels.length > 0 && resistanceLevels.some((r: number) => Math.abs(currentPrice - r) / currentPrice < 0.0015);
+      const nearEma20 = ema20 ? Math.abs(currentPrice - ema20) / currentPrice < 0.0015 : false;
+      const nearEma50 = ema50 ? Math.abs(currentPrice - ema50) / currentPrice < 0.0015 : false;
+      const nearVwap = vwap ? Math.abs(currentPrice - vwap) / currentPrice < 0.0015 : false;
+
+      // If price is near a key level, this is a potential setup
+      const hasKeyLevelTouch = nearSupport || nearResistance || nearEma20 || nearEma50 || nearVwap;
+      const rsiNeutral = rsi14 ? (rsi14 > 30 && rsi14 < 70) : true;
 
       let fallbackStatus: 'approved' | 'rejected' | 'pending';
       let fallbackDirection: 'BUY' | 'SELL' | 'NEUTRAL';
 
       if (response.setupValidity === 'Approved') {
         fallbackStatus = 'approved';
-        fallbackDirection = marketContext?.trend === 'bullish' ? 'BUY' : marketContext?.trend === 'bearish' ? 'SELL' : 'NEUTRAL';
+        fallbackDirection = trend === 'bullish' ? 'BUY' : trend === 'bearish' ? 'SELL' : 'NEUTRAL';
       } else if (response.setupValidity === 'Rejected') {
         fallbackStatus = 'rejected';
         fallbackDirection = 'NEUTRAL';
+      } else if (hasKeyLevelTouch && rsiNeutral && trend !== 'neutral') {
+        // Price is at a key level with reasonable RSI — THIS IS A VALID SETUP
+        // Changed from 'pending' to 'approved' so the frontend shows a trade card
+        fallbackStatus = 'approved';
+        fallbackDirection = trend === 'bullish' ? 'BUY' : 'SELL';
+      } else if (hasKeyLevelTouch) {
+        // Price at a key level but RSI might be extreme — still mark as potential
+        fallbackStatus = 'pending';
+        fallbackDirection = trend === 'bullish' ? 'BUY' : trend === 'bearish' ? 'SELL' : 'NEUTRAL';
       } else {
         fallbackStatus = 'pending';
         fallbackDirection = 'NEUTRAL';
       }
 
+      // Build realistic SL and TP based on actual market structure
+      let entryZone: string | undefined;
+      let stopLoss: string | undefined;
+      let takeProfit: string | undefined;
+      let rMultiple: number | undefined;
+
+      if (fallbackDirection === 'BUY') {
+        const slPrice = supportLevels.length > 0
+          ? supportLevels[0] * 0.999
+          : ema20 ? ema20 * 0.998
+          : currentPrice * 0.995;
+        const tpPrice = resistanceLevels.length > 0
+          ? resistanceLevels[resistanceLevels.length - 1]
+          : currentPrice * 1.008;
+
+        entryZone = `${(currentBid * 0.999).toFixed(4)} - ${currentBid.toFixed(4)}`;
+        stopLoss = slPrice.toFixed(4);
+        takeProfit = tpPrice.toFixed(4);
+        rMultiple = Math.abs(tpPrice - currentPrice) / Math.abs(currentPrice - slPrice);
+      } else if (fallbackDirection === 'SELL') {
+        const slPrice = resistanceLevels.length > 0
+          ? resistanceLevels[0] * 1.001
+          : ema20 ? ema20 * 1.002
+          : currentPrice * 1.005;
+        const tpPrice = supportLevels.length > 0
+          ? supportLevels[supportLevels.length - 1]
+          : currentPrice * 0.992;
+
+        entryZone = `${currentAsk.toFixed(4)} - ${(currentAsk * 1.001).toFixed(4)}`;
+        stopLoss = slPrice.toFixed(4);
+        takeProfit = tpPrice.toFixed(4);
+        rMultiple = Math.abs(currentPrice - tpPrice) / Math.abs(slPrice - currentPrice);
+      }
+
       response.setupData = {
-        type: 'Market Analysis',
+        type: hasKeyLevelTouch ? 'Key Level Touch' : 'Market Analysis',
         pair: intent.pair || 'EUR/USD',
         timeframe: intent.timeframe || '4H',
         direction: fallbackDirection,
         status: fallbackStatus,
-        confidence: fallbackStatus === 'approved' ? (marketContext?.rsi14 ? Math.round(Math.abs(marketContext.rsi14 - 50) * 2 + 30) : 50) : 0,
+        confidence: fallbackStatus === 'approved' ? 60 :
+                    (hasKeyLevelTouch && trend !== 'neutral' ? 40 : 0),
         reasoning: response.technicalSummary || response.mentorFeedback || response.analysis?.substring(0, 200) || 'Analysis complete.',
-        riskLevel: response.calculatedRiskPercentage && response.calculatedRiskPercentage > 1 ? 'high' :
-                   response.calculatedRiskPercentage && response.calculatedRiskPercentage > 0.5 ? 'medium' : 'low',
-        entryZone: currentBid && fallbackStatus === 'approved' ? `${(currentBid - (currentPrice * 0.002)).toFixed(4)} - ${currentBid.toFixed(4)}` : undefined,
-        stopLoss: currentBid && fallbackStatus === 'approved' ? `${(currentBid - (currentPrice * 0.005)).toFixed(4)}` : undefined,
-        takeProfit: currentAsk && fallbackStatus === 'approved' ? `${(currentAsk + (currentPrice * 0.005)).toFixed(4)}` : undefined,
-        rMultiple: fallbackStatus === 'approved' ? 2.0 : undefined,
+        riskLevel: rMultiple && rMultiple >= 1.5 ? 'low' : rMultiple && rMultiple >= 1 ? 'medium' : 'high',
+        entryZone,
+        stopLoss,
+        takeProfit,
+        rMultiple: rMultiple ? Math.round(rMultiple * 10) / 10 : undefined,
       };
+    }
+
+    // If setupData exists but has no entryZone/stopLoss/takeProfit for an approved direction,
+    // fill in realistic values based on market data
+    if (response.setupData &&
+        response.setupData.status === 'approved' &&
+        response.setupData.direction !== 'NEUTRAL' &&
+        (!response.setupData.entryZone || !response.setupData.stopLoss) &&
+        marketContext) {
+
+      const currentPrice = marketContext.price?.mid || 0;
+      const currentBid = marketContext.price?.bid || 0;
+      const currentAsk = marketContext.price?.ask || 0;
+      const supportLevels = marketContext.supportLevels || [];
+      const resistanceLevels = marketContext.resistanceLevels || [];
+      const ema20 = marketContext.ema20;
+
+      if (response.setupData.direction === 'BUY') {
+        const slPrice = supportLevels.length > 0
+          ? supportLevels[0] * 0.999
+          : ema20 ? ema20 * 0.998
+          : currentPrice * 0.995;
+        const tpPrice = resistanceLevels.length > 0
+          ? resistanceLevels[resistanceLevels.length - 1]
+          : currentPrice * 1.008;
+
+        response.setupData.entryZone = response.setupData.entryZone || `${(currentBid * 0.999).toFixed(4)} - ${currentBid.toFixed(4)}`;
+        response.setupData.stopLoss = response.setupData.stopLoss || slPrice.toFixed(4);
+        response.setupData.takeProfit = response.setupData.takeProfit || tpPrice.toFixed(4);
+
+        const sl = parseFloat(response.setupData.stopLoss);
+        const tp = parseFloat(response.setupData.takeProfit);
+        if (sl > 0 && !response.setupData.rMultiple) {
+          response.setupData.rMultiple = Math.round(Math.abs(tp - currentPrice) / Math.abs(currentPrice - sl) * 10) / 10;
+        }
+      } else if (response.setupData.direction === 'SELL') {
+        const slPrice = resistanceLevels.length > 0
+          ? resistanceLevels[0] * 1.001
+          : ema20 ? ema20 * 1.002
+          : currentPrice * 1.005;
+        const tpPrice = supportLevels.length > 0
+          ? supportLevels[supportLevels.length - 1]
+          : currentPrice * 0.992;
+
+        response.setupData.entryZone = response.setupData.entryZone || `${currentAsk.toFixed(4)} - ${(currentAsk * 1.001).toFixed(4)}`;
+        response.setupData.stopLoss = response.setupData.stopLoss || slPrice.toFixed(4);
+        response.setupData.takeProfit = response.setupData.takeProfit || tpPrice.toFixed(4);
+
+        const sl = parseFloat(response.setupData.stopLoss);
+        const tp = parseFloat(response.setupData.takeProfit);
+        if (sl > 0 && !response.setupData.rMultiple) {
+          response.setupData.rMultiple = Math.round(Math.abs(currentPrice - tp) / Math.abs(sl - currentPrice) * 10) / 10;
+        }
+      }
     }
 
     // Log what's being returned for debugging
@@ -481,10 +624,11 @@ export async function analyzeWithAgent(
 export async function refreshMarketOverview(
   strapi: any,
   userId: number,
-  optionalPairs?: string[]
+  optionalPairs?: string[],
+  environment: 'demo' | 'real' = 'demo'
 ): Promise<any[]> {
   try {
-    const snapshots = await getMarketSnapshots(strapi, userId, optionalPairs);
+    const snapshots = await getMarketSnapshots(strapi, userId, optionalPairs, environment);
     // Map instrument names back to our standard pair identifiers
     const instrumentToPair: Record<string, string> = {
       'EUR/USD': 'EUR/USD',
