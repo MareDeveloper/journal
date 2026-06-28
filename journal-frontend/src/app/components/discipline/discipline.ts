@@ -251,7 +251,7 @@ export class Discipline implements OnInit {
             };
           }
         } else {
-          // Create new
+          // Create new — active by default so AI follows it immediately
           this.plan.strategies.push({
             id: crypto.randomUUID(),
             title,
@@ -259,6 +259,7 @@ export class Discipline implements OnInit {
             tagIds: this.strategyFormTagIds,
             imageUrl: imageUrl || undefined,
             imageId: imageId || undefined,
+            active: true,
           });
         }
 
@@ -294,6 +295,12 @@ export class Discipline implements OnInit {
     } else {
       saveWithImage();
     }
+  }
+
+  toggleStrategyActive(index: number, event: any) {
+    const checked = event.target.checked;
+    this.plan.strategies[index].active = checked;
+    this.autoSave();
   }
 
   deleteStrategy(index: number) {

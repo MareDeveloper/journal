@@ -717,3 +717,49 @@
   font-size: 0.8rem;
   font-style: italic;
 }
+
+/* ======================== */
+/* User Management (Auto-Execute) */
+/* ======================== */
+
+.users-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.user-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.6rem 0.75rem;
+  border-radius: 8px;
+  transition: background 0.15s;
+
+  &:hover {
+    background: var(--hover-bg);
+  }
+
+  &:nth-child(odd) {
+    background: var(--bg-primary);
+  }
+}
+
+.user-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+
+  .user-username {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .user-email {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+  }
+}

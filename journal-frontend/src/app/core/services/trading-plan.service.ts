@@ -20,6 +20,7 @@ export interface Strategy {
   imageUrl?: string;
   imageId?: number;
   tagIds: string[];
+  active?: boolean; // Active = AI follows this strategy, inactive = AI skips it
 }
 
 export interface TradingPlan {

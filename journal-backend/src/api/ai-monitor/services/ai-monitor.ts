@@ -9,59 +9,606 @@ import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { getMonitorSettings } from '../controllers/ai-monitor';
 
 /**
+ * Convert a timeframe string to minutes
+ *   "5m" -> 5, "15m" -> 15, "1H" -> 60, "4H" -> 240, "1D" -> 1440
+ */
+function parseTimeframeToMinutes(timeframe: string): number {
+  const lower = timeframe.toLowerCase();
+  if (lower.endsWith('m')) return parseInt(lower, 10) || 5;
+  if (lower.endsWith('h')) return (parseInt(lower, 10) || 1) * 60;
+  if (lower.endsWith('d')) return (parseInt(lower, 10) || 1) * 1440;
+  return 15; // default fallback
+}
+
+/** Auto-execution timeout for the owner user — 60 seconds (1 minute) */
+const AUTO_EXECUTE_DELAY_MS = 60_000;
+
+/**
+ * Check if a given user ID is allowed to have auto-execution enabled
+ * by consulting the owner's ai_monitor_auto_execute_users list.
+ */
+async function isUserAllowedAutoExecute(strapi: any, userId: number): Promise<boolean> {
+  try {
+    const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+    if (!ownerEmail) return false;
+
+    // Find the owner user to get their allowed list
+    const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { email: ownerEmail },
+    });
+
+    if (!ownerUser) return false;
+
+    // The allowed list is stored on the owner's record
+    const allowedUsers: number[] = ownerUser.ai_monitor_auto_execute_users || [];
+    return allowedUsers.includes(userId);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * For users who are allowed (via the owner's ai_monitor_auto_execute_users list),
+ * schedule an auto-execution of a trade alert if the user does not respond within 1 minute.
+ */
+function scheduleAutoExecute(
+  strapi: any,
+  userId: number,
+  alertId: number,
+  pair: string,
+  direction: string,
+  entryZone: string,
+  stopLoss: string,
+  takeProfit: string,
+  confidence: number,
+  reasoning: string,
+) {
+  strapi.log.info(
+    `[AI Monitor] ⏰ Scheduling auto-execute for alert #${alertId} (${pair} ${direction}) in ${AUTO_EXECUTE_DELAY_MS / 1000}s`
+  );
+
+  setTimeout(async () => {
+    try {
+      // 1. Re-fetch the alert — if user responded (dismissed/expired/executed), skip
+      const alert = await strapi.db.query('api::ai-monitor.ai-monitor').findOne({
+        where: { id: alertId },
+      });
+
+      if (!alert) {
+        strapi.log.warn(`[AI Monitor] Auto-execute: alert #${alertId} no longer exists, skipping.`);
+        return;
+      }
+
+      if (alert.status !== 'pending_review') {
+        strapi.log.info(
+          `[AI Monitor] Auto-execute: alert #${alertId} status is "${alert.status}" (user responded), skipping.`
+        );
+        return;
+      }
+
+      strapi.log.info(`[AI Monitor] 🚀 Auto-executing trade for alert #${alertId}: ${direction} ${pair}`);
+
+      // 2. Mark the alert as executed
+      await strapi.db.query('api::ai-monitor.ai-monitor').update({
+        where: { id: alertId },
+        data: { status: 'executed' },
+      });
+
+      // 3. Fetch user's trading environment & risk settings
+      let traderEnvironment: 'demo' | 'real' = 'demo';
+      let riskPercent = 1.0;
+      let accountBalance = 10000;
+
+      try {
+        const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: userId },
+        });
+        if (dbUser) {
+          traderEnvironment = dbUser.ai_trader_environment || 'demo';
+          riskPercent = dbUser.ai_trader_risk_percent || 1.0;
+
+          try {
+            const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
+            const accountInfo = await getAccountInfo(strapi, userId, traderEnvironment);
+            accountBalance = accountInfo.balance;
+          } catch {
+            strapi.log.warn(`[AI Monitor] Auto-execute: Could not fetch account balance, using default`);
+          }
+        }
+      } catch {
+        // fallback
+      }
+
+      // 4. Parse entry zone to get an entry price (midpoint)
+      let entryPrice: number | undefined;
+      if (entryZone) {
+        const numbers = entryZone.match(/[\d.]+/g);
+        if (numbers && numbers.length > 0) {
+          const prices = numbers.map(Number).filter(n => !isNaN(n));
+          if (prices.length === 1) {
+            entryPrice = prices[0];
+          } else if (prices.length >= 2) {
+            entryPrice = (prices[0] + prices[1]) / 2;
+          }
+        }
+      }
+
+      // Fallback: derive from SL/TP if entry zone wasn't parseable
+      if (!entryPrice || entryPrice <= 0) {
+        const sl = parseFloat(stopLoss);
+        const tp = parseFloat(takeProfit);
+        if (sl > 0 && tp > 0) {
+          entryPrice = (sl + tp) / 2;
+        } else if (sl > 0) {
+          entryPrice = direction === 'BUY' ? sl * 1.005 : sl * 0.995;
+        } else if (tp > 0) {
+          entryPrice = direction === 'BUY' ? tp * 0.995 : tp * 1.005;
+        }
+      }
+
+      if (!entryPrice || entryPrice <= 0) {
+        strapi.log.warn(`[AI Monitor] Auto-execute: Could not determine entry price for ${pair}, aborting.`);
+        await strapi.db.query('api::ai-monitor.ai-monitor').update({
+          where: { id: alertId },
+          data: { status: 'pending_review' },
+        });
+        return;
+      }
+
+      const parsedSL = parseFloat(stopLoss);
+      const parsedTP = parseFloat(takeProfit);
+
+      // 5. Calculate position size based on risk percentage
+      const riskAmount = accountBalance * (riskPercent / 100);
+      const riskPerUnit = direction === 'BUY'
+        ? (entryPrice - (parsedSL > 0 ? parsedSL : entryPrice * 0.995))
+        : ((parsedSL > 0 ? parsedSL : entryPrice * 1.005) - entryPrice);
+
+      let size = 1.0;
+      if (riskPerUnit > 0) {
+        size = Math.round((riskAmount / riskPerUnit) * 100) / 100;
+        if (size > 100) size = 100;
+        if (size < 0.01) size = 0.01;
+      }
+
+      strapi.log.info(
+        `[AI Monitor] Auto-execute calculated: entryPrice=${entryPrice}, SL=${parsedSL}, TP=${parsedTP}, size=${size}, risk=${riskPercent}% of $${accountBalance}`
+      );
+
+      // 6. Execute the trade via AI Trader
+      const { executeTrade } = await import('../../ai-trader/services/ai-trader.js');
+      const result = await executeTrade(strapi, userId, traderEnvironment, {
+        pair,
+        direction: direction as 'BUY' | 'SELL',
+        size,
+        stopLoss: parsedSL > 0 ? parsedSL : undefined,
+        takeProfit: parsedTP > 0 ? parsedTP : undefined,
+      });
+
+      if (result.status === 'ACCEPTED') {
+        strapi.log.info(
+          `[AI Monitor] ✅ Auto-executed ${direction} ${pair} (size: ${size}, dealRef: ${result.dealReference})`
+        );
+
+        // Save to journal — include all available fields so the trade appears
+        // complete in the journal list from the start. Missing fields (exit_price,
+        // exit_time, close_reason, profit_loss) will be filled in later by the
+        // trade sync service when Capital.com closes the position (SL, TP, or manual).
+        try {
+          // executeTrade returns { dealReference, positionId, status, actualSize }
+          // positionId is the best identifier for matching on close — use it first
+          const extId = result.positionId || result.dealReference || `auto-exec-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+          await strapi.db.query('api::trade.trade').create({
+            data: {
+              instrument_name: pair,
+              direction,
+              entry_price: entryPrice,
+              lot_size: size,
+              entry_time: new Date(),
+              status_type: 'open',
+              account_type: traderEnvironment,
+              currency: 'USD',
+              external_id: extId,
+              owner: userId,
+              close_reason: 'Still open',  // Default close reason - will be updated on close
+              ai_review:
+                `AI Monitor auto-executed (no response in ${AUTO_EXECUTE_DELAY_MS / 1000}s). ` +
+                `Alert #${alertId}. Reasoning: ${reasoning || 'N/A'}. Deal ref: ${result.dealReference || 'N/A'}. Position ref: ${extId}.`,
+              publishedAt: new Date(),
+            },
+          });
+          strapi.log.info(`[AI Monitor] ✅ Saved auto-executed trade to journal for ${pair} (external_id=${extId})`);
+        } catch (dbErr: any) {
+          // If unique constraint on external_id fails, retry with timestamp-based ID.
+          // This can happen if the Trade Sync created a trade for this position
+          // before the auto-execute handler got to save it.
+          if (dbErr.message && (dbErr.message.includes('unique') || dbErr.message.includes('duplicate'))) {
+            strapi.log.warn(`[AI Monitor] Unique constraint on external_id (${result.positionId || result.dealReference}), retrying with fallback ID...`);
+            try {
+              const fallbackId = `auto-exec-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+              await strapi.db.query('api::trade.trade').create({
+                data: {
+                  instrument_name: pair,
+                  direction,
+                  entry_price: entryPrice,
+                  lot_size: size,
+                  entry_time: new Date(),
+                  status_type: 'open',
+                  account_type: traderEnvironment,
+                  currency: 'USD',
+                  external_id: fallbackId,
+                  owner: userId,
+                  close_reason: 'Still open',
+                  ai_review:
+                    `AI Monitor auto-executed (retry after unique conflict). ` +
+                    `Alert #${alertId}. Reasoning: ${reasoning || 'N/A'}. Deal ref: ${result.dealReference || 'N/A'}.`,
+                  publishedAt: new Date(),
+                },
+              });
+              strapi.log.info(`[AI Monitor] ✅ Saved auto-executed trade (retry) for ${pair} (external_id=${fallbackId})`);
+            } catch (retryErr: any) {
+              strapi.log.error(`[AI Monitor] ❌ Could not save auto-executed trade even after retry: ${retryErr.message}`);
+            }
+          } else {
+            strapi.log.warn(`[AI Monitor] Could not save auto-executed trade to journal: ${dbErr.message}`);
+          }
+        }
+      } else {
+        strapi.log.warn(
+          `[AI Monitor] ❌ Auto-execution rejected for ${pair}: ${result.reason || 'Unknown error'}`
+        );
+        // Revert alert status back to pending_review
+        await strapi.db.query('api::ai-monitor.ai-monitor').update({
+          where: { id: alertId },
+          data: { status: 'pending_review' },
+        });
+      }
+    } catch (err: any) {
+      strapi.log.error(`[AI Monitor] Auto-execute error for alert #${alertId}: ${err.message}`);
+    }
+  }, AUTO_EXECUTE_DELAY_MS);
+}
+
+/**
+ * Extract the setup from a parsed JSON object, handling both nested setupData
+ * and flat structures. Returns null if no valid setup pattern found.
+ */
+function extractSetupFromParsed(parsed: any, strapi?: any, pair?: string): any | null {
+  // Try setupData first (standard AgentResponse format)
+  const setupData = parsed.setupData;
+  if (setupData) {
+    if (strapi) strapi.log.info(`[AI Monitor] 📦 Found setupData for ${pair}: status=${setupData.status}, direction=${setupData.direction}, entry="${setupData.entryZone}", SL="${setupData.stopLoss}", TP="${setupData.takeProfit}", confidence=${setupData.confidence}, type=${setupData.type}`);
+    
+    const result = {
+      status: setupData.status,
+      direction: setupData.direction,
+      pair: setupData.pair,
+      entryZone: setupData.entryZone,
+      stopLoss: setupData.stopLoss,
+      takeProfit: setupData.takeProfit,
+      confidence: setupData.confidence,
+      reasoning: setupData.reasoning,
+      type: setupData.type,
+    };
+    
+    const validated = validateAndFixSetupResult(result, strapi, pair, JSON.stringify(parsed));
+    if (validated) {
+      if (strapi) strapi.log.info(`[AI Monitor] ✅ After validation: status=${validated.status}, direction=${validated.direction}, needsFallback=${validated._needsLevelFallback === true}`);
+    } else {
+      if (strapi) strapi.log.info(`[AI Monitor] ⚠️ Validation returned null for ${pair}`);
+    }
+    return validated;
+  }
+  if (strapi) strapi.log.info(`[AI Monitor] ⚠️ No setupData property found in parsed response for ${pair}. Available keys: ${Object.keys(parsed).join(', ')}`);
+  return null;
+}
+
+/**
+ * Validate an extracted setup result. For approved setups, ensure we have
+ * actual numeric levels (entryZone, stopLoss, takeProfit). 
+ * 
+ * NOTE: This function logs a warning for missing levels but does NOT downgrade
+ * the result — the calling code (checkPairForSetup) will attempt to fill in
+ * missing levels from market context before creating the alert.
+ * Only if all fallback attempts fail will the setup be discarded.
+ */
+function validateAndFixSetupResult(result: any, strapi?: any, pair?: string, rawText?: string): any {
+  if (!result) {
+    if (strapi) strapi.log.warn(`[AI Monitor] ⚠️ validateAndFixSetupResult: result is null for ${pair}`);
+    return null;
+  }
+
+  if (strapi) strapi.log.info(`[AI Monitor] 🔍 validateAndFixSetupResult for ${pair}: status=${result.status}, direction=${result.direction}`);
+
+  // For approved setups, check if levels are present and log a warning if not
+  // (the caller will try to fill them in)
+  if (result.status === 'approved' && result.direction !== 'NEUTRAL') {
+    const hasEntry = result.entryZone && typeof result.entryZone === 'string' && result.entryZone.trim().length > 0 && /\d/.test(result.entryZone);
+    const hasSL = result.stopLoss && typeof result.stopLoss === 'string' && result.stopLoss.trim().length > 0 && /\d/.test(result.stopLoss);
+    const hasTP = result.takeProfit && typeof result.takeProfit === 'string' && result.takeProfit.trim().length > 0 && /\d/.test(result.takeProfit);
+
+    if (strapi) strapi.log.info(`[AI Monitor] 🔍 Level check for ${pair}: hasEntry=${hasEntry} ("${result.entryZone}"), hasSL=${hasSL} ("${result.stopLoss}"), hasTP=${hasTP} ("${result.takeProfit}")`);
+
+    if (!hasEntry || !hasSL || !hasTP) {
+      // Mark as needing fallback — the caller will try to fill in from market context
+      result._needsLevelFallback = true;
+      if (strapi) {
+        strapi.log.info(
+          `[AI Monitor] ⚠️ LEVEL CHECK: ${result.direction} ${result.pair || pair} approved but missing levels ` +
+          `(entry="${result.entryZone}", SL="${result.stopLoss}", TP="${result.takeProfit}"). ` +
+          `Setting _needsLevelFallback=true`
+        );
+      }
+    } else {
+      if (strapi) strapi.log.info(`[AI Monitor] ✅ All levels present for ${pair} — no fallback needed`);
+    }
+  } else {
+    if (strapi) strapi.log.info(`[AI Monitor] 🔍 Not an approved setup (status=${result.status}, direction=${result.direction}) — no level validation needed`);
+  }
+
+  return result;
+}
+
+function parseMonitorResponse(rawText: string, strapi?: any, pair?: string) {
+  if (!rawText || rawText.trim().length === 0) {
+    if (strapi) strapi.log.warn(`[AI Monitor] ❌ EMPTY RESPONSE from LLM for ${pair || 'unknown'} — rawText is null or empty`);
+    return null;
+  }
+
+  let jsonStr = rawText.trim();
+  if (strapi) strapi.log.info(`[AI Monitor] 🔍 PARSE starting for ${pair}: rawText.length=${rawText.length}, first 100 chars="${rawText.substring(0, 100)}"`);
+
+  // Remove markdown code block if present
+  const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+  if (jsonMatch) {
+    jsonStr = jsonMatch[1].trim();
+    if (strapi) strapi.log.info(`[AI Monitor] 🔍 Removed markdown code block: length went from ${rawText.length} to ${jsonStr.length}`);
+  }
+
+  // Find first { and last }
+  const firstBrace = jsonStr.indexOf('{');
+  const lastBrace = jsonStr.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace !== -1) {
+    jsonStr = jsonStr.substring(firstBrace, lastBrace + 1);
+    if (strapi) strapi.log.info(`[AI Monitor] 🔍 Extracted JSON object: firstBrace=${firstBrace}, lastBrace=${lastBrace}, jsonStr.length=${jsonStr.length}`);
+  } else {
+    if (strapi) {
+      strapi.log.warn(`[AI Monitor] ❌ NO BRACES in LLM response for ${pair || 'unknown'}: first brace at ${firstBrace}, last at ${lastBrace}`);
+      strapi.log.warn(`[AI Monitor] ❌ Raw text (first 300 chars): ${rawText.substring(0, 300)}`);
+    }
+    // Try fuzzy matching as fallback
+    return fuzzyParseMonitorText(rawText, pair, strapi);
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(jsonStr);
+    if (strapi) strapi.log.info(`[AI Monitor] ✅ JSON parsed successfully for ${pair}: parsed keys=${Object.keys(parsed).join(', ')}`);
+  } catch (e: any) {
+    if (strapi) {
+      strapi.log.warn(`[AI Monitor] ❌ JSON PARSE FAILED for ${pair || 'unknown'}: ${e.message}`);
+      strapi.log.warn(`[AI Monitor] ❌ JSON string (first 500 chars): ${jsonStr.substring(0, 500)}`);
+      if (jsonStr.length > 500) {
+        strapi.log.warn(`[AI Monitor] ❌ JSON string (last 300 chars): ...${jsonStr.substring(jsonStr.length - 300)}`);
+      }
+    }
+    // Try fuzzy matching as fallback
+    return fuzzyParseMonitorText(rawText, pair, strapi);
+  }
+
+  // Try setupData first (standard format), then fall back to top-level fields
+  if (strapi) strapi.log.info(`[AI Monitor] 🔍 Checking for setupData in parsed response for ${pair}...`);
+  const result = extractSetupFromParsed(parsed, strapi, pair);
+  if (result) {
+    if (strapi) strapi.log.info(`[AI Monitor] ✅ extractedSetup from setupData: status=${result.status}, direction=${result.direction}, entry="${result.entryZone}", _needsFallback=${result._needsLevelFallback === true}`);
+    return result;
+  }
+  if (strapi) strapi.log.info(`[AI Monitor] ⚠️ No setupData found — trying fallback paths`);
+
+  // Check if this is a raw response without setupData wrapper (legacy format)
+  if (parsed.status || parsed.direction) {
+    if (strapi) strapi.log.info(`[AI Monitor] Using top-level fields as fallback for ${pair || 'unknown'}: status=${parsed.status}, direction=${parsed.direction}`);
+    const fallback = {
+      status: parsed.status,
+      direction: parsed.direction,
+      pair: parsed.pair,
+      entryZone: parsed.entryZone,
+      stopLoss: parsed.stopLoss,
+      takeProfit: parsed.takeProfit,
+      confidence: parsed.confidence,
+      reasoning: parsed.reasoning,
+      type: parsed.type,
+    };
+    // Validate the fallback too
+    return validateAndFixSetupResult(fallback, strapi, pair, rawText);
+  }
+
+  if (strapi) {
+    strapi.log.warn(`[AI Monitor] ❌ RESPONSE MISSING setupData AND top-level fields for ${pair || 'unknown'}`);
+    strapi.log.warn(`[AI Monitor] ❌ Full parsed object (first 500 chars): ${JSON.stringify(parsed).substring(0, 500)}`);
+  }
+  // One last try with fuzzy matching
+  return fuzzyParseMonitorText(rawText, pair, strapi);
+}
+
+/**
+ * Fuzzy-match a trading setup from raw text when JSON parsing fails.
+ * Scans the text for keywords like "approved", "BUY", "SELL", etc.
+ * Uses strict criteria to minimize false positives.
+ */
+function fuzzyParseMonitorText(rawText: string | undefined | null, pair: string | undefined, strapi?: any): any {
+  if (!rawText) return null;
+  
+  const text = rawText.toLowerCase();
+  
+  // Strong rejection indicators (text primarily says no)
+  const strongRejection = /\b(no clear|not a valid|rejected|invalid|no setup|no trade|do not|avoid|skip|no opportunity|not approved|wait for|no signal|no entry)\b/i.test(text);
+  
+  // Strong approval indicators
+  const strongApproval = /\b(approved|valid setup|good entry|buy signal|sell signal|opportunity to|recommend|suggest)\b/i.test(text);
+  
+  // Check if the text predominantly contains rejection language vs approval language
+  const wordCount = text.split(/\s+/).length;
+  
+  // Count positive vs negative indicators
+  const positiveWords = (text.match(/\b(approved|valid|setup|opportunity|entry|signal|buy|sell|bounce|rejection|support|resistance)\b/gi) || []).length;
+  const negativeWords = (text.match(/\b(no|not|rejected|invalid|avoid|skip|wait|neutral|unclear)\b/gi) || []).length;
+  
+  // If there's strong rejection, immediately return null (no alert)
+  if (strongRejection && !strongApproval) {
+    if (strapi) strapi.log.info(`[AI Monitor] Fuzzy match rejected for ${pair || 'unknown'}: strong rejection detected`);
+    return null;
+  }
+  
+  // If strong approval, proceed with extraction
+  if (strongApproval) {
+    // Extract direction
+    const hasBuy = /\bbuy\b/i.test(text) && !/\b(no buy|not buy|avoid buy|do not buy)\b/i.test(text);
+    const hasSell = /\bsell\b/i.test(text) && !/\b(no sell|not sell|avoid sell|do not sell)\b/i.test(text);
+    
+    if (hasBuy || hasSell) {
+      // Extract numeric values
+      const entryMatch = rawText.match(/entry[:\s]*([\d.\s\-–,]+?)(?:\s*(?:stop|sl|take|tp|profit|loss|target))?/i);
+      const slMatch = rawText.match(/(?:stop loss|sl|stop)[:\s]*([\d.]+)/i);
+      const tpMatch = rawText.match(/(?:take profit|tp|target)[:\s]*([\d.]+)/i);
+      const confidenceMatch = rawText.match(/confidence[:\s]*(\d+)/i) || rawText.match(/(\d+)\s*%\s*confidence/i);
+      
+      const entryZone = entryMatch ? entryMatch[1].trim() : '';
+      const stopLoss = slMatch ? slMatch[1].trim() : '';
+      const takeProfit = tpMatch ? tpMatch[1].trim() : '';
+      const confidence = confidenceMatch ? parseInt(confidenceMatch[1], 10) : 60;
+      
+      // Require at least one of: entry, stopLoss, or takeProfit to have a numeric value
+      const hasNumericLevel = !!(entryZone.match(/\d+/) || stopLoss.match(/\d+/) || takeProfit.match(/\d+/));
+      
+      if (hasNumericLevel) {
+        // Extract reasoning
+        const reasoningMatch = rawText.match(/reason(?:ing)?[:\s]*"?([^"]+)"?/i) || 
+                                rawText.match(/analysis[:\s]*"?([^"]+)"?/i);
+        const reasoning = reasoningMatch ? reasoningMatch[1].trim().substring(0, 200) : 'Setup detected by AI monitor.';
+        
+        const direction = hasBuy && !hasSell ? 'BUY' : hasSell && !hasBuy ? 'SELL' : 'NEUTRAL';
+        
+        if (direction !== 'NEUTRAL') {
+          if (strapi) strapi.log.info(`[AI Monitor] ✅ Fuzzy-matched setup for ${pair || 'unknown'}: ${direction}`);
+          return {
+            status: 'approved',
+            direction,
+            pair: pair || '',
+            entryZone,
+            stopLoss,
+            takeProfit,
+            confidence,
+            reasoning,
+            type: 'Market Analysis',
+          };
+        }
+      }
+    }
+  }
+  
+  // If mostly negative words or no strong indicators, reject
+  if (negativeWords > positiveWords || wordCount < 10) {
+    if (strapi) strapi.log.info(`[AI Monitor] Fuzzy match: ${pair || 'unknown'} -> rejected (negatives ${negativeWords} > positives ${positiveWords} or too short ${wordCount} words)`);
+    return null;
+  }
+  
+  if (strapi) strapi.log.info(`[AI Monitor] Fuzzy match: ${pair || 'unknown'} -> no clear signal (pos=${positiveWords}, neg=${negativeWords})`);
+  return null;
+}
+
+/**
  * Check a single pair for a potential trade setup
  */
 export async function checkPairForSetup(strapi: any, userId: number, pair: string, timeframe: string) {
   try {
+    // ========== MARKET STATUS CHECK ==========
+    // Skip immediately if markets are closed (weekend/holiday)
+    try {
+      const { getMarketStatus } = await import('../../agent/services/market-hours.js');
+      const marketStatus = getMarketStatus();
+      if (!marketStatus.open) {
+        strapi.log.info(`[AI Monitor] ⏭️ SKIPPING ${pair} for user ${userId}: Markets closed (${marketStatus.reason || 'unknown reason'})`);
+        return null;
+      }
+    } catch {
+      // market-hours module not available — assume open and proceed
+    }
+    // ========== END MARKET STATUS CHECK ==========
+
     const isDayTrading = timeframe === '5m' || timeframe === '15m';
     const tradingStyle = isDayTrading ? 'day_trading' as const : 'swing' as const;
 
-    strapi.log.info(`[AI Monitor] Checking ${pair} on ${timeframe}...`);
+    strapi.log.info(`[AI Monitor] 🟡 STEP 1/5: Starting check for ${pair} on ${timeframe} (style=${tradingStyle}, userId=${userId})`);
 
-    const marketContext = await getMarketContext(strapi, userId, pair, timeframe as any);
-    const marketContextStr = formatMarketContext(marketContext, tradingStyle);
-
-    // Fetch the user's trading plan for additional context
+    // Fetch user settings for environment and trading plan
+    let traderEnvironment: 'demo' | 'real' = 'demo';
     let tradingPlanText: string | undefined;
     let hasTradingPlan = false;
     let accountBalance = 10000; // fallback
+    let userEmail: string | undefined; // Store user email for notifications
     try {
       const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
         where: { id: userId },
       });
-      if (dbUser?.trading_plan) {
-        tradingPlanText = formatTradingPlanForPrompt(dbUser.trading_plan);
-        hasTradingPlan = !!(dbUser.trading_plan.checklistItems?.length || dbUser.trading_plan.strategies?.length);
-      }
+      if (dbUser) {
+        traderEnvironment = dbUser.ai_trader_environment || 'demo';
+        userEmail = dbUser.email; // Get user email
+        if (dbUser.trading_plan) {
+          tradingPlanText = formatTradingPlanForPrompt(dbUser.trading_plan);
+          hasTradingPlan = !!(dbUser.trading_plan.checklistItems?.length || dbUser.trading_plan.strategies?.length);
+        }
 
-      // Fetch user's account balance from Capital.com
-      try {
-        const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
-        const env = dbUser?.ai_trader_environment || 'demo';
-        const accountInfo = await getAccountInfo(strapi, userId, env);
-        accountBalance = accountInfo.balance;
-      } catch {
-        // fallback
+        // Fetch user's account balance from Capital.com
+        try {
+          const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
+          const accountInfo = await getAccountInfo(strapi, userId, traderEnvironment);
+          accountBalance = accountInfo.balance;
+        } catch {
+          // fallback
+        }
       }
-    } catch {
-      // Ignore errors
+    } catch (err: any) {
+      strapi.log.warn(`[AI Monitor] ⚠️ Error fetching user settings for ${pair}: ${err.message}`);
     }
+
+    strapi.log.info(`[AI Monitor] 🟡 STEP 2/5: User settings for ${pair}: environment=${traderEnvironment}, email=${userEmail || 'none'}, hasTradingPlan=${hasTradingPlan}, accountBalance=${accountBalance}`);
+
+    const marketContext = await getMarketContext(strapi, userId, pair, timeframe as any, traderEnvironment);
+    const marketContextStr = formatMarketContext(marketContext, tradingStyle);
+
+    strapi.log.info(`[AI Monitor] 🟡 STEP 3/5: Market context for ${pair}: price=${marketContext?.price?.mid || 'N/A'}, bid=${marketContext?.price?.bid || 'N/A'}, ask=${marketContext?.price?.ask || 'N/A'}, trend=${marketContext?.trend || 'N/A'}, candles=${marketContext?.candles?.length || 0}, supportLevels=${marketContext?.supportLevels?.length || 0}, resistanceLevels=${marketContext?.resistanceLevels?.length || 0}, ema20=${marketContext?.ema20 || 'N/A'}, ema50=${marketContext?.ema50 || 'N/A'}, rsi=${marketContext?.rsi14 || 'N/A'}`);
 
     const systemPrompt = buildSystemPrompt(tradingStyle, tradingPlanText);
 
-    // Improved monitor message: no contradiction with system prompt's "must return JSON" rule
+    // Monitor message: aligned with system prompt rules
     const monitorMessage = `You are performing an AUTOMATED MARKET MONITOR check for ${pair} on ${timeframe}.
 Your task: Analyze the market data below and determine if there is a valid trade setup.
 
-REQUIREMENTS for approval:
-- Clear entry opportunity with proper risk management (stop loss and take profit)
-- Good technical confluence (support/resistance, trend alignment, etc.)
-- Risk-to-reward ratio of at least 1:1.5
+## VALID SETUP CRITERIA
+A setup is VALID if price is showing a clear rejection/bounce at a technically significant level:
+- A clean EMA20/EMA50 touch with a rejection candle (pin bar, engulfing, or strong close against the level)
+- Price bouncing from a support level or rejecting from a resistance level
+- A clean VWAP touch with a reaction candle
 
-If you find a valid setup, respond with setupData.status = "approved" and set direction to "BUY" or "SELL".
-If there is NO valid setup, respond with setupData.status = "rejected" and direction = "NEUTRAL".
+## IMPORTANT — SINGLE SIGNAL IS ENOUGH
+- A SINGLE strong signal (e.g., a clean EMA50 touch with a bullish rejection candle at support) IS a valid setup
+- You do NOT need VWAP alignment, multiple EMAs aligned, or 3+ confirming factors
+- You do NOT need RSI to be in a specific range
+- Do NOT require the checklist items to all be "confirmed" — just look for a clean bounce/rejection at a key level
 
-You MUST ALWAYS return valid JSON with the setupData object as specified in the system prompt.`;
+## RISK MANAGEMENT
+- If you see a valid bounce/rejection, provide realistic SL beyond the level and TP at the next key level
+- R:R should be at least 1:1 (prefer 1:1.5+)
+
+If you find a valid setup: setupData.status = "approved", direction = "BUY" or "SELL".
+If no valid setup: setupData.status = "rejected", direction = "NEUTRAL".
+
+Return valid JSON with the setupData object as specified in the system prompt.`;
+
+    strapi.log.info(`[AI Monitor] 📝 Building user prompt for ${pair}...`);
+    strapi.log.info(`[AI Monitor] 📝 System prompt length: ${systemPrompt.length} chars`);
+    strapi.log.info(`[AI Monitor] 📝 Market context string length: ${marketContextStr.length} chars`);
 
     const userPrompt = buildUserPrompt({
       message: monitorMessage,
@@ -77,28 +624,121 @@ You MUST ALWAYS return valid JSON with the setupData object as specified in the 
     });
 
     const aiConfig = await getUserAiConfig(strapi, userId);
-    const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
+    strapi.log.info(`[AI Monitor] 🟡 STEP 4/5: Calling LLM for ${pair}: provider=${aiConfig.provider}, apiKeyPresent=${!!aiConfig.apiKey}`);
+    strapi.log.info(`[AI Monitor] 📤 PROMPT for ${pair} (first 500 chars): ${userPrompt.substring(0, 500)}`);
+    
+    let rawResponse: string;
+    try {
+      rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
+    } catch (llmErr: any) {
+      strapi.log.error(`[AI Monitor] ❌ LLM CALL FAILED for ${pair}: ${llmErr.message}`);
+      strapi.log.error(`[AI Monitor] ❌ LLM provider=${aiConfig.provider}, apiKeyPresent=${!!aiConfig.apiKey}`);
+      return null;
+    }
+    
+    // Log raw LLM response in full for debugging
+    strapi.log.info(`[AI Monitor] 🔵 RAW LLM RESPONSE (${aiConfig.provider}) for ${pair}:`);
+    strapi.log.info(`[AI Monitor] 🔵 RESPONSE LENGTH: ${rawResponse.length} chars`);
+    strapi.log.info(`[AI Monitor] 🔵 FULL RESPONSE START: ${rawResponse.substring(0, 3000)}`);
+    if (rawResponse.length > 3000) {
+      strapi.log.info(`[AI Monitor] 🔵 FULL RESPONSE END (last 500 chars): ...${rawResponse.substring(rawResponse.length - 500)}`);
+    }
 
+    strapi.log.info(`[AI Monitor] 🟡 STEP 5/5: Parsing LLM response for ${pair}...`);
     const response = parseMonitorResponse(rawResponse, strapi, pair);
+    
+    if (!response) {
+      strapi.log.warn(`[AI Monitor] ❌ PARSE FAILED: parseMonitorResponse returned null for ${pair}. Raw response was ${rawResponse.length} chars. Check logs above for the full response.`);
+    } else {
+      strapi.log.info(`[AI Monitor] 📊 PARSED RESULT for ${pair}: status=${response.status}, direction=${response.direction}, confidence=${response.confidence}, type=${response.type}, entryZone="${response.entryZone}", stopLoss="${response.stopLoss}", takeProfit="${response.takeProfit}", reasoning="${(response.reasoning || '').substring(0, 200)}", needsFallback=${response._needsLevelFallback === true}`);
+    }
 
     if (response && response.status === 'approved' && response.direction !== 'NEUTRAL') {
-      strapi.log.info(`[AI Monitor] ✅ Approved setup for ${pair}: ${response.direction} (confidence: ${response.confidence})`);
-      return {
+      strapi.log.info(`[AI Monitor] ✅ APPROVED SETUP for ${pair}: ${response.direction} (confidence: ${response.confidence})`);
+      strapi.log.info(`[AI Monitor] ➡️ Levels before fallback: entry="${response.entryZone}", SL="${response.stopLoss}", TP="${response.takeProfit}"`);
+
+      let entryZone = response.entryZone || '';
+      let stopLoss = response.stopLoss || '';
+      let takeProfit = response.takeProfit || '';
+
+      // === FALLBACK: If LLM approved but didn't provide levels, derive them from market context ===
+      const needsFallback = response._needsLevelFallback === true ||
+        !entryZone || !stopLoss || !takeProfit ||
+        !/\d/.test(entryZone) || !/\d/.test(stopLoss) || !/\d/.test(takeProfit);
+
+      if (needsFallback) {
+        strapi.log.info(`[AI Monitor] ⚠️ LEVEL FALLBACK NEEDED for ${pair}: _needsLevelFallback=${response._needsLevelFallback}, hasEntry=${!!/\d/.test(entryZone)}, hasSL=${!!/\d/.test(stopLoss)}, hasTP=${!!/\d/.test(takeProfit)}, hasMarketContext=${!!(marketContext && marketContext.price)}`);
+      }
+
+      if (needsFallback && marketContext && marketContext.price) {
+        strapi.log.info(`[AI Monitor] ⚠️ Filling in missing levels from market data for ${pair}: price=${marketContext.price?.mid}, bid=${marketContext.price?.bid}, ask=${marketContext.price?.ask}`);
+
+        const currentBid = marketContext.price?.bid || marketContext.price?.mid || 0;
+        const currentAsk = marketContext.price?.ask || marketContext.price?.mid || 0;
+        const currentPrice = marketContext.price?.mid || 0;
+        const supportLevels = marketContext.supportLevels || [];
+        const resistanceLevels = marketContext.resistanceLevels || [];
+        const ema20 = marketContext.ema20;
+        const ema50 = marketContext.ema50;
+
+        if (response.direction === 'BUY') {
+          if (!entryZone || !/\d/.test(entryZone)) {
+            entryZone = `${(currentBid * 0.9998).toFixed(4)} - ${currentBid.toFixed(4)}`;
+          }
+          if (!stopLoss || !/\d/.test(stopLoss)) {
+            const slPrice = supportLevels.length > 0
+              ? supportLevels[0] * 0.999
+              : ema20 ? ema20 * 0.998
+              : currentPrice * 0.995;
+            stopLoss = slPrice.toFixed(4);
+          }
+          if (!takeProfit || !/\d/.test(takeProfit)) {
+            const tpPrice = resistanceLevels.length > 0
+              ? resistanceLevels[resistanceLevels.length - 1]
+              : currentPrice * 1.008;
+            takeProfit = tpPrice.toFixed(4);
+          }
+        } else if (response.direction === 'SELL') {
+          if (!entryZone || !/\d/.test(entryZone)) {
+            entryZone = `${currentAsk.toFixed(4)} - ${(currentAsk * 1.0002).toFixed(4)}`;
+          }
+          if (!stopLoss || !/\d/.test(stopLoss)) {
+            const slPrice = resistanceLevels.length > 0
+              ? resistanceLevels[0] * 1.001
+              : ema20 ? ema20 * 1.002
+              : currentPrice * 1.005;
+            stopLoss = slPrice.toFixed(4);
+          }
+          if (!takeProfit || !/\d/.test(takeProfit)) {
+            const tpPrice = supportLevels.length > 0
+              ? supportLevels[supportLevels.length - 1]
+              : currentPrice * 0.992;
+            takeProfit = tpPrice.toFixed(4);
+          }
+        }
+      }
+
+      const finalResult = {
         pair: response.pair || pair,
         direction: response.direction,
-        entryZone: response.entryZone || '',
-        stopLoss: response.stopLoss || '',
-        takeProfit: response.takeProfit || '',
+        entryZone,
+        stopLoss,
+        takeProfit,
         confidence: response.confidence || 50,
         reasoning: response.reasoning || 'Setup detected by AI monitor.',
         type: response.type || 'Market Analysis',
+        userEmail, // Pass user email along with the result
       };
+
+      strapi.log.info(`[AI Monitor] ✅ FINAL RESULT for ${pair}: direction=${finalResult.direction}, entry="${finalResult.entryZone}", SL="${finalResult.stopLoss}", TP="${finalResult.takeProfit}", confidence=${finalResult.confidence}, type=${finalResult.type}`);
+
+      return finalResult;
     }
 
     if (response) {
-      strapi.log.info(`[AI Monitor] ⏭️ Skipped ${pair}: status=${response.status}, direction=${response.direction}`);
+      strapi.log.info(`[AI Monitor] ⏭️ SKIPPED ${pair}: status=${response.status}, direction=${response.direction}, reason="${(response.reasoning || '').substring(0, 200)}"`);
     } else {
-      strapi.log.warn(`[AI Monitor] ⚠️ No parseable response for ${pair}`);
+      strapi.log.warn(`[AI Monitor] ❌ NO PARSEABLE RESPONSE for ${pair} — parseMonitorResponse returned null`);
     }
 
     return null;
@@ -111,6 +751,7 @@ You MUST ALWAYS return valid JSON with the setupData object as specified in the 
 /**
  * Run a full monitoring check for a user
  * Automatically expires old pending alerts before creating new ones
+ * Sends email notification when a new trade alert is created
  */
 export async function runMonitoringCheck(strapi: any, userId: number): Promise<number> {
   const settings = await getMonitorSettings(strapi, userId);
@@ -151,12 +792,83 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
   }
 
   let alertsCreated = 0;
+  let lastUserEmail: string | undefined;
+
+  // Recover any pending auto-execute alerts that were missed due to server restart.
+  // If the server went down while a setTimeout was pending, those auto-executions
+  // are lost. We check if any pending alerts are older than the auto-execute delay,
+  // and if the user is on the allowed list, re-schedule them.
+  try {
+    const now = Date.now();
+    const autoExecDelayMs = 60_000; // Same as AUTO_EXECUTE_DELAY_MS
+    const pendingOwnerAlerts = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
+      where: {
+        user: userId,
+        status: 'pending_review',
+        publishedAt: { $lt: new Date(now - autoExecDelayMs).toISOString() },
+      },
+    });
+
+    // Check if this user is allowed auto-execute
+    const allowed = await isUserAllowedAutoExecute(strapi, userId);
+
+    for (const pendingAlert of pendingOwnerAlerts) {
+      if (allowed) {
+        strapi.log.info(`[AI Monitor] 🔄 Recovering missed auto-execute for alert #${pendingAlert.id} (${pendingAlert.pair} ${pendingAlert.direction})`);
+        scheduleAutoExecute(
+          strapi,
+          userId,
+          pendingAlert.id,
+          pendingAlert.pair,
+          pendingAlert.direction,
+          pendingAlert.entryZone || '',
+          pendingAlert.stopLoss || '',
+          pendingAlert.takeProfit || '',
+          pendingAlert.confidence || 50,
+          pendingAlert.reasoning || '',
+        );
+      }
+    }
+  } catch (err: any) {
+    strapi.log.warn(`[AI Monitor] Could not recover missed auto-executes: ${err.message}`);
+  }
+
+  strapi.log.info(`[AI Monitor] 🔄 Starting pair loop for user ${userId}: ${settings.pairs.join(', ')}`);
 
   for (const pair of settings.pairs) {
+    strapi.log.info(`[AI Monitor] 🔄 Checking pair ${pair} for user ${userId}...`);
     try {
       const result = await checkPairForSetup(strapi, userId, pair, settings.timeframe);
+      
+      if (!result) {
+        strapi.log.info(`[AI Monitor] ➡️ No result from checkPairForSetup for ${pair} — moving to next pair`);
+      }
       if (result) {
-        await strapi.db.query('api::ai-monitor.ai-monitor').create({
+        strapi.log.info(`[AI Monitor] 🔵 RESULT PRESENT for ${result.pair} — checking for duplicates...`);
+        
+        // ---- DEDUPLICATION CHECK ----
+        // Before creating a new alert, check if there's already a pending alert
+        // for the same pair with the same direction within the current timeframe window.
+        // This prevents alert flooding when the cron runs frequently.
+        const existingPending = await strapi.db.query('api::ai-monitor.ai-monitor').findOne({
+          where: {
+            user: userId,
+            pair: result.pair,
+            direction: result.direction,
+            status: 'pending_review',
+            createdAt: { $gte: new Date(Date.now() - maxAlertAgeMs).toISOString() },
+          },
+        });
+
+        if (existingPending) {
+          strapi.log.info(`[AI Monitor] ⏭️ DUPLICATE SKIPPED: ${result.pair} ${result.direction} — already pending since ${existingPending.createdAt}`);
+          continue;
+        }
+        
+        strapi.log.info(`[AI Monitor] ✅ NO DUPLICATE — creating alert for ${result.pair} ${result.direction}`);
+        // ---- END DEDUPLICATION ----
+
+        const alert = await strapi.db.query('api::ai-monitor.ai-monitor').create({
           data: {
             user: userId,
             pair: result.pair,
@@ -173,92 +885,66 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
           },
         });
         alertsCreated++;
+        strapi.log.info(`[AI Monitor] 🎉 ALERT CREATED: id=${alert.id}, pair=${result.pair}, direction=${result.direction}`);
+
+        // Save user email from the result for notification
+        if (result.userEmail) {
+          lastUserEmail = result.userEmail;
+        }
+
+        // ---- AUTO-EXECUTE ----
+        // If this user is in the owner's allowed list (ai_monitor_auto_execute_users),
+        // schedule an auto-execution of the trade if the user doesn't respond within 1 minute.
+        const allowed = await isUserAllowedAutoExecute(strapi, userId);
+        if (allowed) {
+          scheduleAutoExecute(
+            strapi,
+            userId,
+            alert.id,
+            result.pair,
+            result.direction,
+            result.entryZone,
+            result.stopLoss,
+            result.takeProfit,
+            result.confidence,
+            result.reasoning,
+          );
+        }
+        // ---- END AUTO-EXECUTE ----
+
+        // Send email notification for this trade alert
+        if (result.userEmail) {
+          try {
+            const { sendTradeAlertEmail } = await import('../../../services/email.js');
+            const emailResult = await sendTradeAlertEmail(result.userEmail, {
+              pair: result.pair,
+              direction: result.direction,
+              entryZone: result.entryZone,
+              stopLoss: result.stopLoss,
+              takeProfit: result.takeProfit,
+              confidence: result.confidence,
+              reasoning: result.reasoning,
+              type: result.type,
+              timeframe: settings.timeframe,
+              createdAt: alert.createdAt,
+            });
+
+            if (emailResult.success) {
+              strapi.log.info(`[AI Monitor] 📧 Email sent to ${result.userEmail} for ${result.pair}`);
+            } else {
+              strapi.log.warn(`[AI Monitor] 📧 Email not sent to ${result.userEmail}: ${emailResult.message}`);
+            }
+          } catch (emailErr: any) {
+            strapi.log.warn(`[AI Monitor] 📧 Failed to send email: ${emailErr.message}`);
+          }
+        }
       }
     } catch (err: any) {
-      strapi.log.warn(`[AI Monitor] Check failed for ${pair}: ${err.message}`);
+      strapi.log.error(`[AI Monitor] ❌ EXCEPTION for ${pair}: ${err.message}`);
+      strapi.log.error(`[AI Monitor] ❌ Stack: ${err.stack}`);
     }
   }
 
-  strapi.log.info(`[AI Monitor] Created ${alertsCreated} alert(s) for user ${userId}`);
+  strapi.log.info(`[AI Monitor] ✅ DONE for user ${userId}: created ${alertsCreated} alert(s) out of ${settings.pairs.length} pair(s)`);
   return alertsCreated;
-}
-
-function parseMonitorResponse(rawText: string, strapi?: any, pair?: string) {
-  if (!rawText || rawText.trim().length === 0) {
-    if (strapi) strapi.log.warn(`[AI Monitor] Empty response from LLM for ${pair || 'unknown'}`);
-    return null;
-  }
-
-  let jsonStr = rawText.trim();
-
-  // Remove markdown code block if present
-  const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-  if (jsonMatch) {
-    jsonStr = jsonMatch[1].trim();
-  }
-
-  // Find first { and last }
-  const firstBrace = jsonStr.indexOf('{');
-  const lastBrace = jsonStr.lastIndexOf('}');
-  if (firstBrace !== -1 && lastBrace !== -1) {
-    jsonStr = jsonStr.substring(firstBrace, lastBrace + 1);
-  } else {
-    if (strapi) strapi.log.warn(`[AI Monitor] No JSON object found in LLM response for ${pair || 'unknown'}: ${rawText.substring(0, 200)}`);
-    return null;
-  }
-
-  let parsed: any;
-  try {
-    parsed = JSON.parse(jsonStr);
-  } catch (e) {
-    if (strapi) strapi.log.warn(`[AI Monitor] Failed to parse JSON from LLM for ${pair || 'unknown'}: ${jsonStr.substring(0, 300)}`);
-    return null;
-  }
-
-  // Try setupData first (standard format), then fall back to top-level fields
-  const setupData = parsed.setupData;
-  if (setupData) {
-    return {
-      status: setupData.status,
-      direction: setupData.direction,
-      pair: setupData.pair,
-      entryZone: setupData.entryZone,
-      stopLoss: setupData.stopLoss,
-      takeProfit: setupData.takeProfit,
-      confidence: setupData.confidence,
-      reasoning: setupData.reasoning,
-      type: setupData.type,
-    };
-  }
-
-  // Fallback: try top-level fields (in case LLM didn't nest under setupData)
-  if (parsed.status || parsed.direction) {
-    if (strapi) strapi.log.info(`[AI Monitor] Using top-level fields as fallback for ${pair || 'unknown'}`);
-    return {
-      status: parsed.status,
-      direction: parsed.direction,
-      pair: parsed.pair,
-      entryZone: parsed.entryZone,
-      stopLoss: parsed.stopLoss,
-      takeProfit: parsed.takeProfit,
-      confidence: parsed.confidence,
-      reasoning: parsed.reasoning,
-      type: parsed.type,
-    };
-  }
-
-  if (strapi) strapi.log.warn(`[AI Monitor] LLM response missing setupData and top-level fields for ${pair || 'unknown'}: ${JSON.stringify(parsed).substring(0, 300)}`);
-  return null;
-}
-
-/**
- * Convert a timeframe string to minutes
- *   "5m" -> 5, "15m" -> 15, "1H" -> 60, "4H" -> 240, "1D" -> 1440
- */
-function parseTimeframeToMinutes(timeframe: string): number {
-  const lower = timeframe.toLowerCase();
-  if (lower.endsWith('m')) return parseInt(lower, 10) || 5;
-  if (lower.endsWith('h')) return (parseInt(lower, 10) || 1) * 60;
-  if (lower.endsWith('d')) return (parseInt(lower, 10) || 1) * 1440;
-  return 15; // default fallback
 }

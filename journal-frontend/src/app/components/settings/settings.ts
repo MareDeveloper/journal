@@ -82,6 +82,16 @@ export class Settings implements OnInit {
 
   saveTradingStatus: string = '';
 
+  // Auto-execute user management (owner only)
+  /** All registered users fetched from backend */
+  allUsers: any[] = [];
+  /** IDs of users who are allowed auto-execute */
+  autoExecuteUserIds: number[] = [];
+  /** Whether users are being loaded */
+  loadingUsers: boolean = false;
+  /** Error message */
+  usersError: string = '';
+
   constructor(
     private authService: AuthService,
     private themeService: ThemeService,
@@ -401,6 +411,48 @@ export class Settings implements OnInit {
           this.cdr.detectChanges();
         }, 3000);
       },
+    });
+  }
+
+  // ===== Auto-Execute User Management (Owner only) =====
+
+  loadUsers() {
+    if (!this.isOwner) return;
+    this.loadingUsers = true;
+    this.usersError = '';
+
+    this.authService.getAllUsers().subscribe({
+      next: (response) => {
+        this.allUsers = response.data || [];
+        this.loadingUsers = false;
+        // autoExecuteUserIds is tracked via toggle responses
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.loadingUsers = false;
+        this.usersError = 'Failed to load users: ' + (err.message || 'Unknown error');
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  isAutoExecuteEnabled(user: any): boolean {
+    return this.autoExecuteUserIds.includes(user.id);
+  }
+
+  toggleUserAutoExecute(user: any, event: any) {
+    const allow = event.target.checked;
+    this.authService.toggleAutoExecute(user.id, allow).subscribe({
+      next: (response) => {
+        this.autoExecuteUserIds = response.allowedUsers || [];
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        // Revert the checkbox
+        event.target.checked = !allow;
+        this.usersError = 'Failed to update: ' + (err.message || 'Unknown error');
+        this.cdr.detectChanges();
+      }
     });
   }
 }

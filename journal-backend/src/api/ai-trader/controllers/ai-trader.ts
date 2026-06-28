@@ -98,23 +98,33 @@ export default ({ strapi }) => ({
         };
         const epic = INSTRUMENT_EPICS[pair] || pair;
 
+        // Store positionId in external_id for matching on close.
+        // Capital.com's close API returns a different dealReference than
+        // the open dealReference, so we use positionId as the primary key.
+        // The open dealReference is also stored in ai_review for reference.
+        const journalExternalId = result.positionId || result.dealReference || `ai-trader-${Date.now()}`;
+
+        // Use the actualSize from Capital if returned, otherwise the requested size
+        const actualSize = result.actualSize ?? size;
+
         await strapi.db.query('api::trade.trade').create({
           data: {
             instrument_name: pair,
             direction,
             entry_price: entryPrice || 0,
-            lot_size: size,
+            lot_size: actualSize,
             entry_time: new Date(),
             status_type: 'open',
+            close_reason: 'Still open',  // Will be updated when position is closed
             account_type: env,
             currency: 'USD',
-            external_id: result.dealReference || `ai-trader-${Date.now()}`,
+            external_id: journalExternalId,
             owner: userId,
-            ai_review: `AI Trader auto-executed. Deal ref: ${result.dealReference || 'N/A'}. Position ref: ${result.positionId || 'N/A'}.`,
+            ai_review: `AI Trader auto-executed. Deal ref: ${result.dealReference || 'N/A'}. Position ref: ${result.positionId || 'N/A'}. Size: ${actualSize} (requested: ${size}).`,
             publishedAt: new Date(),
           },
         });
-        strapi.log.info(`[AITrader] Saved trade to journal: ${pair} ${direction} ${size} lots @ ${entryPrice || 'N/A'}`);
+        strapi.log.info(`[AITrader] Saved trade to journal: ${pair} ${direction} ${actualSize} lots @ ${entryPrice || 'N/A'} (external_id=${journalExternalId})`);
       } catch (dbErr: any) {
         // Non-critical — trade was already executed on Capital.com
         // Just log the error so we know the journal entry wasn't saved
@@ -155,11 +165,14 @@ export default ({ strapi }) => ({
 
   /**
    * POST /api/ai-trader/close/:positionId
-   * Close an open position
-   * Body:
-   * {
-   *   environment: "demo" | "real"
-   * }
+   * Close an open position and update the local journal entry with
+   * the actual exit price, P&L, close reason, and exit time.
+   *
+   * Matching strategy:
+   *   1. Try by external_id = positionId (positionId is stored when trade was executed)
+   *   2. Fallback: try by external_id containing the close dealReference
+   *   3. Fallback: try by instrument_name + most recent open trade
+   *   4. Last resort: close the most recent open trade (conservative)
    */
   async close(ctx) {
     const user = ctx.state.user;
@@ -185,40 +198,97 @@ export default ({ strapi }) => ({
         return ctx.badRequest(`Close rejected: ${result.reason || 'Unknown error'}`);
       }
 
-      // Update the local journal entry if we can find it by positionId or dealReference
+      // ---------- Update the local journal entry ----------
       try {
-        const q = await strapi.db.query('api::trade.trade');
-        // Try to find the open trade by external_id containing the positionId or dealReference
-        const openTrade = await q.findMany({
-          where: { owner: userId, status_type: 'open' },
-          limit: 50,
-          orderBy: { entry_time: 'desc' },
+        const q = strapi.db.query('api::trade.trade');
+        let matchedTrade = null;
+
+        // Strategy 1: Match by external_id === positionId (most reliable)
+        matchedTrade = await q.findOne({
+          where: {
+            owner: userId,
+            external_id: positionId,
+            status_type: 'open',
+          },
         });
 
-        for (const trade of openTrade) {
-          // Capital.com close returns dealReference; match it
-          if (trade.external_id && (
-            result.dealReference === trade.external_id ||
-            result.dealReference?.includes(trade.external_id)
-          )) {
-            await q.update({
-              where: { id: trade.id },
-              data: {
-                status_type: 'closed',
-                exit_time: new Date(),
-                close_reason: 'ai_trader_closed',
-                exit_price: 0,
-              },
-            });
-            strapi.log.info(`[AITrader] Updated journal trade #${trade.id} to closed`);
+        // Strategy 2: Fallback – try by external_id === close dealReference
+        if (!matchedTrade && result.dealReference) {
+          matchedTrade = await q.findOne({
+            where: {
+              owner: userId,
+              external_id: result.dealReference,
+              status_type: 'open',
+            },
+          });
+        }
+
+        // Strategy 3: Fallback – match by instrument_name + most recent open trade
+        if (!matchedTrade && result.instrumentName) {
+          const instrumentName = result.instrumentName;
+          // Map EPIC back to pair name if needed
+          const epicToPair: Record<string, string> = {
+            'EURUSD': 'EUR/USD',
+            'GBPUSD': 'GBP/USD',
+            'GOLD': 'XAU/USD',
+            'USDJPY': 'USD/JPY',
+          };
+          const pairName = epicToPair[instrumentName] || instrumentName;
+          const tradesOnInstrument = await q.findMany({
+            where: { owner: userId, status_type: 'open', instrument_name: pairName },
+            limit: 1,
+            orderBy: { entry_time: 'desc' },
+          });
+          if (tradesOnInstrument && tradesOnInstrument.length > 0) {
+            matchedTrade = tradesOnInstrument[0];
           }
         }
 
-        // Also update any open trades on the same pair if we can't match by ID
-        // This is a fallback — for the simple case of one open trade
-        if (!result.dealReference) {
-          // No deal ref — try to close the most recent open trade on any pair
-          // (conservative: don't auto-update without a dealReference)
+        // Strategy 4: Last resort – most recent open trade overall
+        if (!matchedTrade) {
+          const anyOpen = await q.findMany({
+            where: { owner: userId, status_type: 'open' },
+            limit: 1,
+            orderBy: { entry_time: 'desc' },
+          });
+          if (anyOpen && anyOpen.length > 0) {
+            matchedTrade = anyOpen[0];
+          }
+        }
+
+        if (matchedTrade) {
+          // Determine close reason from Capital.com response
+          let closeReason = 'Manual close';
+          if (result.source) {
+            const sourceMap: Record<string, string> = {
+              'USER': 'Manual close',
+              'SL': 'Stop Loss',
+              'TP': 'Take Profit',
+              'CLOSE_OUT': 'Close out',
+              'SYSTEM': 'System',
+            };
+            closeReason = sourceMap[result.source] || result.source;
+          }
+
+          const updateData: any = {
+            status_type: 'closed',
+            exit_time: new Date(),
+            close_reason: closeReason,
+            exit_price: result.exitPrice !== undefined ? result.exitPrice : 0,
+          };
+
+          // Only set profit_loss if we got a value from Capital.com
+          if (result.profitLoss !== undefined) {
+            updateData.profit_loss = result.profitLoss;
+          }
+
+          await q.update({
+            where: { id: matchedTrade.id },
+            data: updateData,
+          });
+          strapi.log.info(`[AITrader] Updated journal trade #${matchedTrade.id} to closed: exit_price=${updateData.exit_price}, profit_loss=${updateData.profit_loss}`);
+        } else {
+          strapi.log.warn(`[AITrader] No open journal entry found to update for positionId=${positionId}, userId=${userId}`);
         }
       } catch (dbErr: any) {
         strapi.log.warn(`[AITrader] Could not update journal on close: ${dbErr.message}`);

@@ -56,6 +56,13 @@ export default ({ strapi }: { strapi: any }) => ({
 
     const userId = await resolveNumericId(strapi, user.id);
 
+    const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userId },
+    });
+    const onlyApproved = dbUser?.ai_monitor_only_approved !== false;
+
+    strapi.log.info(`[AI Monitor] 📋 getAlerts called for user ${userId}, onlyApproved=${onlyApproved}`);
+
     const pending = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
       where: { user: userId, status: 'pending_review' },
       orderBy: { createdAt: 'desc' },
@@ -67,11 +74,48 @@ export default ({ strapi }: { strapi: any }) => ({
       limit: 50,
     });
 
+    strapi.log.info(`[AI Monitor] 📋 Raw DB results for user ${userId}: ${(pending || []).length} pending, ${(history || []).length} history`);
+
+    if (pending && pending.length > 0) {
+      pending.forEach(a => strapi.log.info(`[AI Monitor] 📋 Pending alert: id=${a.id}, pair=${a.pair}, direction=${a.direction}, entry="${a.entryZone}", SL="${a.stopLoss}", TP="${a.takeProfit}", confidence=${a.confidence}, type=${a.type}, status=${a.status}`));
+    }
+
+    if (history && history.length > 0) {
+      history.forEach(a => strapi.log.info(`[AI Monitor] 📋 History alert: id=${a.id}, pair=${a.pair}, direction=${a.direction}, status=${a.status}`));
+    }
+
+    let pendingAlerts = (pending || []).map(formatAlert);
+
+    // If onlyApproved is true, check the alert's type/reasoning for approval language
+    // and only show alerts that the LLM actually approved
+    if (onlyApproved) {
+      const beforeCount = pendingAlerts.length;
+      pendingAlerts = pendingAlerts.filter(a => {
+        // An alert is considered "approved by LLM" if:
+        // 1. It has a clear direction (BUY/SELL, not NEUTRAL)
+        // 2. It has complete entry/stop/take levels
+        // 3. Its type suggests an actual setup (not just "Market Analysis")
+        const hasDirection = a.direction === 'BUY' || a.direction === 'SELL';
+        const hasLevels = a.entryZone && a.stopLoss && a.takeProfit;
+        const isRealSetup = a.type !== 'Market Analysis' || 
+                           (a.confidence && a.confidence >= 50) ||
+                           (a.reasoning && /approved|valid|setup|entry|bounce|rejection/i.test(a.reasoning));
+        const keep = hasDirection && hasLevels && isRealSetup;
+        if (!keep) {
+          strapi.log.info(`[AI Monitor] 📋 FILTERING OUT alert id=${a.id}: hasDirection=${hasDirection}, hasLevels=${hasLevels}, isRealSetup=${isRealSetup}`);
+        }
+        return keep;
+      });
+      strapi.log.info(`[AI Monitor] 📋 onlyApproved filter: ${beforeCount} -> ${pendingAlerts.length} alerts`);
+    }
+
+    strapi.log.info(`[AI Monitor] 📋 Returning ${pendingAlerts.length} pending, ${(history || []).length} history alerts for user ${userId}`);
+
     return {
       data: {
-        pending: (pending || []).map(formatAlert),
+        pending: pendingAlerts,
         history: (history || []).map(formatAlert),
-        unreadCount: (pending || []).length,
+        unreadCount: pendingAlerts.length,
       },
     };
   },
@@ -119,8 +163,10 @@ export default ({ strapi }: { strapi: any }) => ({
 
     for (const pair of settings.pairs) {
       try {
+        strapi.log.info(`[AI Monitor] 🖱️ triggerCheck: calling checkPairForSetup for ${pair}...`);
         const result = await checkPairForSetup(strapi, userId, pair, settings.timeframe);
         if (result) {
+          strapi.log.info(`[AI Monitor] 🖱️ triggerCheck: creating alert for ${pair}: direction=${result.direction}, entry="${result.entryZone}", SL="${result.stopLoss}", TP="${result.takeProfit}"`);
           const alert = await strapi.db.query('api::ai-monitor.ai-monitor').create({
             data: {
               user: userId,
@@ -138,12 +184,13 @@ export default ({ strapi }: { strapi: any }) => ({
             },
           });
           alerts.push(formatAlert(alert));
-          strapi.log.info(`[AI Monitor] ✅ Alert created for ${pair}: ${result.direction}`);
+          strapi.log.info(`[AI Monitor] ✅ Alert #${alert.id} created for ${pair}: ${result.direction}`);
         } else {
-          strapi.log.info(`[AI Monitor] ⏭️ No alert for ${pair} (no valid setup found)`);
+          strapi.log.info(`[AI Monitor] ⏭️ triggerCheck: No alert for ${pair} (checkPairForSetup returned null — no valid setup found)`);
         }
       } catch (err: any) {
-        strapi.log.warn(`[AI Monitor] Check failed for ${pair}: ${err.message}`);
+        strapi.log.error(`[AI Monitor] ❌ triggerCheck: Check failed for ${pair}: ${err.message}`);
+        strapi.log.error(`[AI Monitor] ❌ Stack: ${err.stack}`);
         errors.push(`${pair}: ${err.message}`);
       }
     }

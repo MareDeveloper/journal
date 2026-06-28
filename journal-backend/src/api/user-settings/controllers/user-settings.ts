@@ -1,5 +1,27 @@
 import { encrypt } from '../../../utils/encryption';
 
+/**
+ * Helper: fetch all users and return safe data
+ */
+async function fetchAndReturnAllUsers(ctx) {
+  const allUsers = await strapi.db.query('plugin::users-permissions.user').findMany({
+    orderBy: { createdAt: 'asc' },
+  });
+
+  const safeUsers = allUsers.map(u => ({
+    id: u.id,
+    documentId: u.documentId,
+    username: u.username,
+    email: u.email,
+    confirmed: u.confirmed,
+    blocked: u.blocked,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  }));
+
+  return { data: safeUsers };
+}
+
 export default {
   async getMe(ctx) {
     const user = ctx.state.user;
@@ -158,6 +180,141 @@ export default {
       };
     } catch (error) {
       strapi.log.error('Failed to update user profile:', error);
+      return ctx.badRequest(error.message);
+    }
+  },
+
+  /**
+   * GET /user-settings/users
+   * Returns all registered users (only for the app owner).
+   * Used by the AI Settings page to let the owner manage auto-execute permissions.
+   */
+  async getAllUsers(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in');
+    }
+
+    const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+    if (!ownerEmail) {
+      return ctx.internalServerError('Owner email not configured');
+    }
+
+    // Use ctx.state.user.email directly if available (Strapi v5 includes it)
+    if (user.email && user.email === ownerEmail) {
+      return await fetchAndReturnAllUsers(ctx);
+    }
+
+    try {
+      let numericId: number;
+      if (typeof user.id === 'number') {
+        numericId = user.id;
+      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
+        numericId = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id }
+        });
+        if (!userByDocId) return ctx.notFound('User not found');
+        if (userByDocId.email === ownerEmail) {
+          return await fetchAndReturnAllUsers(ctx);
+        }
+        return ctx.forbidden('Only the app owner can access this resource');
+      }
+
+      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: numericId },
+      });
+
+      if (!dbUser) {
+        return ctx.notFound('User not found');
+      }
+
+      if (dbUser.email !== ownerEmail) {
+        return ctx.forbidden('Only the app owner can access this resource');
+      }
+
+      return await fetchAndReturnAllUsers(ctx);
+    } catch (error) {
+      strapi.log.error('Failed to get all users:', error);
+      return ctx.badRequest(error.message);
+    }
+  },
+
+  /**
+   * POST /user-settings/toggle-auto-execute
+   * Toggle a user's auto-execute permission.
+   * Body: { userId: number, allow: boolean }
+   * The owner's user record stores an array of user IDs that are allowed
+   * to have their AI Monitor alerts auto-executed.
+   */
+  async toggleAutoExecute(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in');
+    }
+
+    const { userId: targetUserId, allow } = ctx.request.body;
+
+    if (!targetUserId || allow === undefined) {
+      return ctx.badRequest('Missing required fields: userId, allow');
+    }
+
+    try {
+      // Resolve requester's numeric ID
+      let numericId: number;
+      if (typeof user.id === 'number') {
+        numericId = user.id;
+      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
+        numericId = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id }
+        });
+        if (!userByDocId) return ctx.notFound('User not found');
+        numericId = userByDocId.id;
+      }
+
+      // Only the app owner can toggle auto-execute
+      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: numericId },
+      });
+
+      const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+      if (!ownerEmail || dbUser?.email !== ownerEmail) {
+        return ctx.forbidden('Only the app owner can manage auto-execute permissions');
+      }
+
+      // Read current auto-execute users list (stored on the owner's record)
+      const allowedUsers: number[] = dbUser.ai_monitor_auto_execute_users || [];
+
+      let updatedList: number[];
+      if (allow) {
+        // Add user ID to the list
+        if (!allowedUsers.includes(targetUserId)) {
+          updatedList = [...allowedUsers, targetUserId];
+        } else {
+          updatedList = allowedUsers;
+        }
+      } else {
+        // Remove user ID from the list
+        updatedList = allowedUsers.filter(id => id !== targetUserId);
+      }
+
+      // Update the owner's record
+      await strapi.db.query('plugin::users-permissions.user').update({
+        where: { id: numericId },
+        data: { ai_monitor_auto_execute_users: updatedList },
+      });
+
+      strapi.log.info(`[UserSettings] Auto-execute ${allow ? 'enabled' : 'disabled'} for user ${targetUserId} by owner (${ownerEmail})`);
+
+      return {
+        ok: true,
+        allowedUsers: updatedList,
+      };
+    } catch (error) {
+      strapi.log.error('Failed to toggle auto-execute:', error);
       return ctx.badRequest(error.message);
     }
   },

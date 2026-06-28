@@ -28,7 +28,9 @@
           <div class="market-pair-row">
             <span class="market-pair">{{ market.pair }}</span>
             <div class="market-pair-right">
-              <span class="market-closed-badge" *ngIf="market.status === 'closed'" title="Market Closed">Closed</span>
+              <span class="market-closed-badge" *ngIf="market.status === 'closed'" title="Market Closed">
+                <span class="closed-moon-icon">🌙</span> Sleeping
+              </span>
               <i class="market-trend-icon" [class]="getTrendIcon(market.trend)" [style.color]="getTrendColor(market.trend)"></i>
             </div>
           </div>

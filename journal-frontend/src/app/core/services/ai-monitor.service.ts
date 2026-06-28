@@ -58,7 +58,9 @@ export class AiMonitorService {
       next: (res) => {
         this.soundEnabled = res.data.soundEnabled;
         if (res.data.enabled) {
-          this.startPolling(res.data.interval);
+          this.startPolling(); // Always poll at a fixed interval, independent of the cron interval
+        } else {
+          this.stopPolling();
         }
       },
     });
@@ -68,11 +70,15 @@ export class AiMonitorService {
 
   private prepareSoundEnabled = false;
 
-  startPolling(minutes: number) {
+  /**
+   * Start polling for new alerts every 30 seconds.
+   * This is independent of the backend cron interval — we poll frequently
+   * so the user sees new alerts as soon as the cron creates them.
+   */
+  startPolling() {
     this.stopPolling();
     this.prepareSoundEnabled = false; // Don't play sound on first load
-    const ms = minutes * 60 * 1000;
-    this.pollingSubscription = interval(ms)
+    this.pollingSubscription = interval(30_000) // Every 30 seconds
       .pipe(startWith(0), switchMap(() => this.getAlerts()))
       .subscribe((res) => {
         const data = res.data;
@@ -143,9 +149,12 @@ export class AiMonitorService {
   }
 
   updateSettings(settings: Partial<MonitorSettings>): Observable<{ ok: boolean; message: string }> {
-    if (settings.interval) this.startPolling(settings.interval);
     if (settings.soundEnabled !== undefined) this.soundEnabled = settings.soundEnabled;
-    if (settings.enabled === false) this.stopPolling();
+    if (settings.enabled) {
+      this.startPolling();
+    } else {
+      this.stopPolling();
+    }
     return this.http.put<{ ok: boolean; message: string }>(`${this.apiUrl}/ai-monitor/settings`, settings);
   }
 

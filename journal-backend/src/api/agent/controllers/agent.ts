@@ -120,7 +120,12 @@ export default ({ strapi }) => ({
         ((Array.isArray(dbUser.trading_plan.checklistItems) && dbUser.trading_plan.checklistItems.length > 0) ||
          (Array.isArray(dbUser.trading_plan.strategies) && dbUser.trading_plan.strategies.length > 0)));
 
-      // -------- 5. Build Context with Real User Settings --------
+      // -------- 5. Get User's Monitored Pairs --------
+      const monitorPairs = dbUser.ai_monitor_pairs && Array.isArray(dbUser.ai_monitor_pairs) && dbUser.ai_monitor_pairs.length > 0
+        ? dbUser.ai_monitor_pairs
+        : undefined;
+
+      // -------- 6. Build Context with Real User Settings --------
       const agentContext = {
         accountBalance: realAccountBalance,
         recentTradesSummary: context?.recentTradesSummary || '',
@@ -130,6 +135,7 @@ export default ({ strapi }) => ({
         riskPercent: riskPercent || 1.0,
         traderEnvironment: traderEnvironment,
         hasTradingPlan: hasTradingPlan,
+        monitorPairs: monitorPairs,
       };
 
       // ================================================================
@@ -233,21 +239,25 @@ export default ({ strapi }) => ({
     try {
       const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
 
-      // Fetch the user's monitor pairs directly from the user record
+      // Fetch user settings for monitor pairs and environment
       let monitorPairs: string[] | undefined;
+      let traderEnvironment: 'demo' | 'real' = 'demo';
       try {
         const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
           where: { id: userId },
         });
-        if (dbUser?.ai_monitor_pairs && Array.isArray(dbUser.ai_monitor_pairs) && dbUser.ai_monitor_pairs.length > 0) {
-          monitorPairs = dbUser.ai_monitor_pairs;
-          strapi.log.info(`[Agent] Market overview using ${monitorPairs.length} monitor pairs`);
+        if (dbUser) {
+          if (dbUser.ai_monitor_pairs && Array.isArray(dbUser.ai_monitor_pairs) && dbUser.ai_monitor_pairs.length > 0) {
+            monitorPairs = dbUser.ai_monitor_pairs;
+            strapi.log.info(`[Agent] Market overview using ${monitorPairs.length} monitor pairs`);
+          }
+          traderEnvironment = dbUser.ai_trader_environment || 'demo';
         }
       } catch {
         // Ignore — use defaults
       }
 
-      const snapshots = await refreshMarketOverview(strapi, userId, monitorPairs);
+      const snapshots = await refreshMarketOverview(strapi, userId, monitorPairs, traderEnvironment);
       return { data: snapshots };
     } catch (error: any) {
       strapi.log.error('[Agent] Market overview failed:', error.message);

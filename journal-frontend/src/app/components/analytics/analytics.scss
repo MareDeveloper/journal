@@ -232,7 +232,9 @@ $border-radius-badge: 0.5rem;
 }
 
 .market-closed-badge {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   padding: 0.15rem 0.45rem;
   border-radius: 0.35rem;
   background-color: #fef3c7;
@@ -243,6 +245,11 @@ $border-radius-badge: 0.5rem;
   letter-spacing: 0.04em;
   border: 1px solid #fcd34d;
   line-height: 1.2;
+
+  .closed-moon-icon {
+    font-size: 0.7rem;
+    line-height: 1;
+  }
 }
 
 .market-trend-icon {
