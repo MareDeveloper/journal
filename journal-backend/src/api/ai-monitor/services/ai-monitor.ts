@@ -518,6 +518,79 @@ function fuzzyParseMonitorText(rawText: string | undefined | null, pair: string 
 }
 
 /**
+ * Validate that stopLoss and takeProfit levels are logically placed for the given direction.
+ * For BUY:  SL < entry < TP  (stopLoss BELOW entry, takeProfit ABOVE entry)
+ * For SELL: TP < entry < SL  (takeProfit BELOW entry, stopLoss ABOVE entry)
+ * 
+ * Also calculates the risk-to-reward ratio (R:R).
+ * Returns { valid, rr, risk, reward, avgEntry, error } where valid=true if levels make sense.
+ */
+function validateLevelsForDirection(
+  direction: string,
+  entryZone: string,
+  stopLoss: string,
+  takeProfit: string
+): { valid: boolean; rr: number; risk: number; reward: number; avgEntry: number; error?: string } {
+  const defaultResult = { valid: false, rr: 0, risk: 0, reward: 0, avgEntry: 0 };
+
+  // Parse all numbers from entry zone
+  const entryNumbers = entryZone.match(/[\d.]+/g)?.map(Number).filter(n => !isNaN(n)) || [];
+  if (entryNumbers.length === 0) {
+    return { ...defaultResult, error: 'No numeric values in entryZone' };
+  }
+  const avgEntry = entryNumbers.reduce((a, b) => a + b, 0) / entryNumbers.length;
+
+  const slNum = parseFloat(stopLoss);
+  const tpNum = parseFloat(takeProfit);
+
+  if (isNaN(slNum) || isNaN(tpNum)) {
+    return { ...defaultResult, error: 'SL or TP is not a valid number' };
+  }
+
+  if (slNum <= 0 || tpNum <= 0) {
+    return { ...defaultResult, error: 'SL or TP must be positive' };
+  }
+
+  if (direction === 'BUY') {
+    // BUY: SL < entry < TP
+    if (slNum >= avgEntry) {
+      return { ...defaultResult, error: `BUY but SL (${slNum}) is NOT below entry (${avgEntry})` };
+    }
+    if (tpNum <= avgEntry) {
+      return { ...defaultResult, error: `BUY but TP (${tpNum}) is NOT above entry (${avgEntry})` };
+    }
+    if (tpNum <= slNum) {
+      return { ...defaultResult, error: `BUY but TP (${tpNum}) <= SL (${slNum})` };
+    }
+
+    const risk = avgEntry - slNum;
+    const reward = tpNum - avgEntry;
+    const rr = risk > 0 ? reward / risk : 0;
+
+    return { valid: true, rr, risk, reward, avgEntry };
+  } else if (direction === 'SELL') {
+    // SELL: TP < entry < SL
+    if (slNum <= avgEntry) {
+      return { ...defaultResult, error: `SELL but SL (${slNum}) is NOT above entry (${avgEntry})` };
+    }
+    if (tpNum >= avgEntry) {
+      return { ...defaultResult, error: `SELL but TP (${tpNum}) is NOT below entry (${avgEntry})` };
+    }
+    if (tpNum >= slNum) {
+      return { ...defaultResult, error: `SELL but TP (${tpNum}) >= SL (${slNum})` };
+    }
+
+    const risk = slNum - avgEntry;
+    const reward = avgEntry - tpNum;
+    const rr = risk > 0 ? reward / risk : 0;
+
+    return { valid: true, rr, risk, reward, avgEntry };
+  }
+
+  return { ...defaultResult, error: `Unknown direction: ${direction}` };
+}
+
+/**
  * Check a single pair for a potential trade setup
  */
 export async function checkPairForSetup(strapi: any, userId: number, pair: string, timeframe: string) {
@@ -600,6 +673,12 @@ A setup is VALID if price is showing a clear rejection/bounce at a technically s
 ## RISK MANAGEMENT
 - If you see a valid bounce/rejection, provide realistic SL beyond the level and TP at the next key level
 - R:R should be at least 1:1 (prefer 1:1.5+)
+
+## CRITICAL — SL/TP PLACEMENT RULES
+For a BUY setup: takeProfit MUST be ABOVE entryZone, and stopLoss MUST be BELOW entryZone.
+For a SELL setup: stopLoss MUST be ABOVE entryZone, and takeProfit MUST be BELOW entryZone.
+If you cannot determine realistic levels where the price flows logically (entry between SL and TP in the correct order), set status to "rejected".
+Do NOT provide levels that result in a negative or inverted risk-to-reward ratio.
 
 If you find a valid setup: setupData.status = "approved", direction = "BUY" or "SELL".
 If no valid setup: setupData.status = "rejected", direction = "NEUTRAL".
@@ -686,16 +765,19 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
             entryZone = `${(currentBid * 0.9998).toFixed(4)} - ${currentBid.toFixed(4)}`;
           }
           if (!stopLoss || !/\d/.test(stopLoss)) {
+            // SL: use the nearest support level below price, or EMA20/50, or 0.5% below
             const slPrice = supportLevels.length > 0
-              ? supportLevels[0] * 0.999
+              ? supportLevels[0] * 0.999  // nearest support, with a small buffer
               : ema20 ? ema20 * 0.998
               : currentPrice * 0.995;
             stopLoss = slPrice.toFixed(4);
           }
           if (!takeProfit || !/\d/.test(takeProfit)) {
+            // TP: use the NEAREST resistance level above price (index 0), not the furthest
+            // The support/resistance arrays are sorted nearest-to-farthest from current price
             const tpPrice = resistanceLevels.length > 0
-              ? resistanceLevels[resistanceLevels.length - 1]
-              : currentPrice * 1.008;
+              ? resistanceLevels[0]      // nearest resistance — closest target
+              : currentPrice * 1.008;     // fallback: 0.8% above
             takeProfit = tpPrice.toFixed(4);
           }
         } else if (response.direction === 'SELL') {
@@ -703,19 +785,55 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
             entryZone = `${currentAsk.toFixed(4)} - ${(currentAsk * 1.0002).toFixed(4)}`;
           }
           if (!stopLoss || !/\d/.test(stopLoss)) {
+            // SL: use the nearest resistance level above price
             const slPrice = resistanceLevels.length > 0
-              ? resistanceLevels[0] * 1.001
+              ? resistanceLevels[0] * 1.001  // nearest resistance, with a small buffer
               : ema20 ? ema20 * 1.002
               : currentPrice * 1.005;
             stopLoss = slPrice.toFixed(4);
           }
           if (!takeProfit || !/\d/.test(takeProfit)) {
+            // TP: use the NEAREST support level below price (index 0)
             const tpPrice = supportLevels.length > 0
-              ? supportLevels[supportLevels.length - 1]
-              : currentPrice * 0.992;
+              ? supportLevels[0]      // nearest support — closest target
+              : currentPrice * 0.992;  // fallback: 0.8% below
             takeProfit = tpPrice.toFixed(4);
           }
         }
+      }
+
+      // === RR VALIDATION ===
+      // Before creating the alert, validate that SL and TP are logically placed
+      // for the given direction, and calculate the risk-to-reward ratio.
+      const levelValidation = validateLevelsForDirection(response.direction, entryZone, stopLoss, takeProfit);
+
+      if (!levelValidation.valid) {
+        strapi.log.warn(
+          `[AI Monitor] ❌ LEVEL VALIDATION FAILED for ${pair} ${response.direction}: ${levelValidation.error}. ` +
+          `entry="${entryZone}", SL="${stopLoss}", TP="${takeProfit}". Discarding setup.`
+        );
+        return null;
+      }
+
+      // Log RR for debugging — even if RR is low (< 1.0), we still create the alert
+      // to let the user decide. But we log a warning so we can track this.
+      if (levelValidation.rr < 0.3) {
+        strapi.log.warn(
+          `[AI Monitor] ⚠️ VERY LOW RR for ${pair} ${response.direction}: RR=${levelValidation.rr.toFixed(2)} ` +
+          `(risk=${levelValidation.risk.toFixed(4)}, reward=${levelValidation.reward.toFixed(4)}). ` +
+          `Alert WILL be created — user can decide.`
+        );
+      } else if (levelValidation.rr < 1.0) {
+        strapi.log.info(
+          `[AI Monitor] 📉 LOW RR for ${pair} ${response.direction}: RR=${levelValidation.rr.toFixed(2)} ` +
+          `(risk=${levelValidation.risk.toFixed(4)}, reward=${levelValidation.reward.toFixed(4)}). ` +
+          `Alert WILL be created — may be a high-probability setup.`
+        );
+      } else {
+        strapi.log.info(
+          `[AI Monitor] ✅ ACCEPTABLE RR for ${pair} ${response.direction}: RR=${levelValidation.rr.toFixed(2)} ` +
+          `(risk=${levelValidation.risk.toFixed(4)}, reward=${levelValidation.reward.toFixed(4)})`
+        );
       }
 
       const finalResult = {
@@ -728,9 +846,14 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
         reasoning: response.reasoning || 'Setup detected by AI monitor.',
         type: response.type || 'Market Analysis',
         userEmail, // Pass user email along with the result
+        calculatedRR: parseFloat(levelValidation.rr.toFixed(2)), // Add RR to result for logging/display
       };
 
-      strapi.log.info(`[AI Monitor] ✅ FINAL RESULT for ${pair}: direction=${finalResult.direction}, entry="${finalResult.entryZone}", SL="${finalResult.stopLoss}", TP="${finalResult.takeProfit}", confidence=${finalResult.confidence}, type=${finalResult.type}`);
+      strapi.log.info(
+        `[AI Monitor] ✅ FINAL RESULT for ${pair}: direction=${finalResult.direction}, ` +
+        `entry="${finalResult.entryZone}", SL="${finalResult.stopLoss}", TP="${finalResult.takeProfit}", ` +
+        `RR=${finalResult.calculatedRR}, confidence=${finalResult.confidence}, type=${finalResult.type}`
+      );
 
       return finalResult;
     }
@@ -885,7 +1008,11 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
           },
         });
         alertsCreated++;
-        strapi.log.info(`[AI Monitor] 🎉 ALERT CREATED: id=${alert.id}, pair=${result.pair}, direction=${result.direction}`);
+        strapi.log.info(
+          `[AI Monitor] 🎉 ALERT CREATED: id=${alert.id}, pair=${result.pair}, direction=${result.direction}, ` +
+          `entry="${result.entryZone}", SL="${result.stopLoss}", TP="${result.takeProfit}", ` +
+          `RR=${result.calculatedRR !== undefined ? result.calculatedRR : 'N/A'}`
+        );
 
         // Save user email from the result for notification
         if (result.userEmail) {
