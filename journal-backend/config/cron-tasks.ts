@@ -1,53 +1,71 @@
 /**
- * In-memory tracker for per-user last check timestamps.
- * This lets us track actual check times regardless of whether alerts were created.
- * Key: user ID, Value: timestamp (ms) of last LLM check
+ * CRON TASKS
+ *
+ * AI Monitor:
+ *   - Primarni monitoring radi preko Price Engine + WebSocket (real-time).
+ *   - Ovo je FALLBACK: ako Price Engine nije aktivan (WS pao, restart, itd.),
+ *     cron preuzima proveru svakih 5 minuta koristeći stari REST polling.
+ *   - Kada Price Engine radi, cron se ne pokreće (ušteda resursa).
+ *
+ * Trade Sync:
+ *   - Ostaje isti — sinhronizuje trejdove sa Capital.com u journal.
  */
-const lastCheckTimestamps = new Map<number, number>();
 
 export default {
-  // AI Monitor — checks ALL users every 2 minutes
-  // This is a lightweight "tick" that dispatches checks based on each user's interval setting.
-  // The actual heavy LLM work only happens when enough time has passed since the last check.
-  '*/2 * * * *': async ({ strapi }) => {
+  // ================================================
+  // AI Monitor — Fallback (samo ako Price Engine ne radi)
+  // ================================================
+  '*/5 * * * *': async ({ strapi }) => {
+    // Proveri da li Price Engine već radi (preko WebSocket-a ili polling-a)
+    const priceEngine = (strapi as any).priceEngine;
+    if (priceEngine && priceEngine.isActive) {
+      // Price Engine aktivan — cron ne treba da duplira posao
+      return;
+    }
+
+    // ============================================
+    // FALLBACK: Price Engine nije aktivan
+    // ============================================
+    console.warn('[AI Monitor Cron] ⚠️ Price Engine inactive — falling back to REST polling...');
+
     try {
       const { runMonitoringCheck } = await import(
-                `${__dirname}/../src/api/ai-monitor/services/ai-monitor.js`
-            );
+        `${__dirname}/../src/api/ai-monitor/services/ai-monitor.js`
+      );
       const users = await strapi.db.query('plugin::users-permissions.user').findMany({
         where: {
           ai_monitor_enabled: true,
         },
       });
 
-      const now = Date.now();
-
       for (const user of users) {
         const pairs = user.ai_monitor_pairs || [];
         if (pairs.length === 0) continue;
 
-        // Use the user's configured interval (in minutes) from settings.
-        // Default to 15 minutes if not set.
-        const intervalMinutes = user.ai_monitor_interval || 15;
-        const checkIntervalMs = intervalMinutes * 60 * 1000;
-
-        // Track actual last check time in memory (not based on alert creation).
-        // This prevents running heavy LLM calls more often than the user's configured interval.
-        const lastCheckTime = lastCheckTimestamps.get(user.id) || 0;
-        const timeSinceLastCheck = now - lastCheckTime;
-
-        if (timeSinceLastCheck < checkIntervalMs) {
-          // Not enough time has passed — skip this check cycle
-          continue;
+        try {
+          await runMonitoringCheck(strapi, user.id);
+        } catch (err: any) {
+          console.error(`[AI Monitor Fallback] ❌ Error for user ${user.id}: ${err.message}`);
         }
-        
-        // Mark as checked BEFORE the async call to prevent overlapping checks
-        lastCheckTimestamps.set(user.id, now);
-        
-        await runMonitoringCheck(strapi, user.id);
+      }
+    } catch (err: any) {
+      console.error('[AI Monitor Fallback] ❌ Fatal error:', err.message);
+    }
+  },
+
+  // ================================================
+  // Trade Sync — svakih 5 sati
+  // ================================================
+  '0 */5 * * *': async ({ strapi }) => {
+    try {
+      const tradeService = strapi.service('api::trade.trade');
+      if (tradeService && typeof tradeService.syncTrades === 'function') {
+        await tradeService.syncTrades();
+      } else {
+        console.warn('[Trade Sync Cron] Trade service or syncTrades method not available');
       }
     } catch (err) {
-      console.error('[AI Monitor Cron] Error:', err.message);
+      console.error('[Trade Sync Cron] Error:', err.message);
     }
   },
 };

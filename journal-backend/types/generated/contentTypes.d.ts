@@ -506,6 +506,7 @@ export interface ApiAiMonitorAiMonitor extends Struct.CollectionTypeSchema {
     draftAndPublish: true;
   };
   attributes: {
+    accountBalance: Schema.Attribute.Float & Schema.Attribute.DefaultTo<0>;
     confidence: Schema.Attribute.Integer & Schema.Attribute.DefaultTo<50>;
     createdAt: Schema.Attribute.DateTime;
     createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
@@ -522,11 +523,14 @@ export interface ApiAiMonitorAiMonitor extends Struct.CollectionTypeSchema {
     pair: Schema.Attribute.String & Schema.Attribute.Required;
     publishedAt: Schema.Attribute.DateTime;
     reasoning: Schema.Attribute.Text & Schema.Attribute.DefaultTo<''>;
+    riskAmount: Schema.Attribute.Float & Schema.Attribute.DefaultTo<0>;
+    riskPercent: Schema.Attribute.Float & Schema.Attribute.DefaultTo<1>;
     status: Schema.Attribute.Enumeration<
       ['pending_review', 'executed', 'dismissed', 'expired']
     > &
       Schema.Attribute.DefaultTo<'pending_review'>;
     stopLoss: Schema.Attribute.String & Schema.Attribute.DefaultTo<''>;
+    suggestedSize: Schema.Attribute.Float & Schema.Attribute.DefaultTo<1>;
     takeProfit: Schema.Attribute.String & Schema.Attribute.DefaultTo<''>;
     timeframe: Schema.Attribute.String & Schema.Attribute.DefaultTo<'15m'>;
     type: Schema.Attribute.String &
@@ -670,6 +674,7 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
       true
     >;
     status_type: Schema.Attribute.String;
+    strategy_name: Schema.Attribute.String;
     tags: Schema.Attribute.Relation<'manyToMany', 'api::tag.tag'>;
     updatedAt: Schema.Attribute.DateTime;
     updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
@@ -1187,6 +1192,8 @@ export interface PluginUsersPermissionsUser
       Schema.Attribute.DefaultTo<'15m'>;
     ai_provider: Schema.Attribute.Enumeration<['gemini', 'deepseek']> &
       Schema.Attribute.DefaultTo<'gemini'>;
+    ai_trader_access_users: Schema.Attribute.JSON &
+      Schema.Attribute.DefaultTo<[]>;
     ai_trader_environment: Schema.Attribute.Enumeration<['demo', 'real']> &
       Schema.Attribute.DefaultTo<'demo'>;
     ai_trader_max_daily_trades: Schema.Attribute.Integer &

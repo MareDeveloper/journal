@@ -347,6 +347,10 @@ export async function sendTradeAlertEmail(
     type: string;
     timeframe: string;
     createdAt: string;
+    suggestedSize?: number;
+    riskAmount?: number;
+    accountBalance?: number;
+    riskPercent?: number;
   }
 ): Promise<{ success: boolean; message: string }> {
   try {

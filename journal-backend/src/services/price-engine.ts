@@ -1,0 +1,1049 @@
+/**
+ * PRICE ENGINE — Event-Driven Monitoring Engine
+ *
+ * Ovo je SRCE celog sistema. On:
+ *   1. Upravlja aktivnim zonama (iz trading plan-ova svih korisnika)
+ *   2. Periodično proverava cene (polling dok ne potvrdimo WebSocket)
+ *   3. Prolazi kroz 4 faze filtriranja:
+ *      - Faza 1: cena u zoni? (brza provera, bez LLM-a)
+ *      - Faza 2: sveća se zatvorila u zoni? (candle builder)
+ *      - Faza 3: LLM potvrda price action retesta
+ *      - Faza 4: backend računa SL/TP/Size i izvršava trade
+ *   4. Emituje događaje frontendu preko Socket.io
+ *
+ * Trenutno koristi REST polling (svakih 10s) za cene dok ne potvrdimo
+ * Capital.com WebSocket API. Kada WS bude potvrđen, samo zamenimo
+ * polling sa WS stream-om.
+ */
+
+import 'dotenv/config';
+import axios from 'axios';
+import { CandleBuilderManager, CandleCloseEvent, CandleBuilder } from './candle-builder';
+import {
+  parseTradingPlan,
+  ActiveZone,
+  isPriceInZone,
+  isCandleCloseInZone,
+  formatZonesForLog,
+} from './zone-parser';
+import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth } from '../api/agent/services/capital-auth';
+
+// ================================================
+// TIPOVI
+// ================================================
+
+export interface PriceEngineConfig {
+  /** Interval provere cena (u sekundama) — default 10 */
+  pollIntervalSeconds: number;
+  /** Da li je engine aktivan */
+  enabled: boolean;
+}
+
+export interface PriceTick {
+  epic: string;
+  bid: number;
+  ask: number;
+  mid: number;
+  timestamp: number;
+}
+
+export interface TradeExecutionRequest {
+  userId: number;
+  zone: ActiveZone;
+  direction: 'BUY' | 'SELL';
+  currentBid: number;
+  currentAsk: number;
+  entryPrice: number;
+  candleData: {
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    timestamp: number;
+  };
+}
+
+/**
+ * Rezultat LLM poziva (Faza 3).
+ */
+export interface LLMConfirmation {
+  setupValid: boolean;
+  direction: 'BUY' | 'SELL' | null;
+  reasoning: string;
+  confidence: number; // 0-100
+}
+
+// ================================================
+// PRICE ENGINE KLASA
+// ================================================
+
+export class PriceEngine {
+  private strapi: any;
+  private config: PriceEngineConfig;
+  private candleManager: CandleBuilderManager;
+
+  /** Sve aktivne zone (iz trading plan-ova svih korisnika) */
+  private activeZones: Map<string, ActiveZone[]> = new Map();
+  /** Key: epic (npr. "EURUSD"), Value: niz zona za taj epic */
+
+  /** Zadnje poznate cene po epic-u */
+  private lastPrices: Map<string, PriceTick> = new Map();
+
+  /**
+   * Memorija za "poslednji LLM poziv" po (userId+strategyId) da izbegnemo
+   * duple LLM pozive za istu zonu u roku od 15 minuta.
+   * Key: `${userId}:${strategyId}`, Value: timestamp (ms)
+   */
+  private lastLLMCheck: Map<string, number> = new Map();
+  private readonly LLM_COOLDOWN_MS = 15 * 60 * 1000; // 15 minuta
+
+  /** Timer ID za polling */
+  private pollTimer: NodeJS.Timeout | null = null;
+
+  /** Keširan owner user (da izbegnemo SQLite "Unable to acquire a connection") */
+  private ownerUserCache: any = null;
+  private ownerUserLoaded: boolean = false;
+
+  /** Keširan AI config za svakog user-a (da izbegnemo SQLite na LLM pozivima) */
+  private aiConfigCache: Map<number, { provider: string; apiKey: string }> = new Map();
+  private aiConfigLoaded: boolean = false;
+
+  /** Da li je engine pokrenut */
+  public isActive: boolean = false;
+
+  /** Statistika */
+  private stats = {
+    totalTicks: 0,
+    phase1Passed: 0,  // Cena u zoni
+    phase2Passed: 0,  // Sveća zatvorena u zoni
+    phase3Passed: 0,  // LLM potvrdio
+    phase4Executed: 0, // Trade izvršen
+    llmCalls: 0,
+    llmErrors: 0,
+  };
+
+  constructor(strapi: any, config?: Partial<PriceEngineConfig>) {
+    this.strapi = strapi;
+    this.config = {
+      pollIntervalSeconds: 10,
+      enabled: true,
+      ...config,
+    };
+    this.candleManager = new CandleBuilderManager();
+  }
+
+  // ================================================
+  // INIT & START
+  // ================================================
+
+  /**
+   * Inicijalizuj engine: učitaj zone svih korisnika i startuj polling.
+   */
+  async initialize(): Promise<void> {
+    this.strapi.log.info('[PriceEngine] 🚀 Initializing Price Engine...');
+
+    try {
+      await this.loadAllUserZones();
+      this.startPolling();
+      this.isActive = true;
+
+      this.strapi.log.info(`[PriceEngine] ✅ Initialized: ${this.countTotalZones()} active zones for ${this.countUsers()} users`);
+      this.strapi.log.info(`[PriceEngine] 📊 Tracked EPICs: ${Array.from(this.activeZones.keys()).join(', ')}`);
+    } catch (err: any) {
+      this.strapi.log.error(`[PriceEngine] ❌ Initialization failed: ${err.message}`);
+      throw err;
+    }
+  }
+
+  /**
+   * Zaustavi engine.
+   */
+  stop(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.isActive = false;
+    this.strapi.log.info('[PriceEngine] 🛑 Stopped');
+  }
+
+  // ================================================
+  // ZONE MANAGEMENT
+  // ================================================
+
+  /**
+   * Učitaj zone svih korisnika koji imaju ai_monitor_enabled == true.
+   */
+  async loadAllUserZones(): Promise<void> {
+    this.activeZones.clear();
+
+    const users = await this.strapi.db.query('plugin::users-permissions.user').findMany({
+      where: {
+        ai_monitor_enabled: true,
+      },
+    });
+
+    this.strapi.log.info(`[PriceEngine] Loading zones for ${users.length} users...`);
+
+    for (const user of users) {
+      try {
+        const accountType = (user as any).account_type || 'demo';
+        const result = parseTradingPlan(
+          user,  // Prosleđujemo ceo user objekat da bi se povukla globalna podešavanja
+          (user as any).trading_plan,
+          accountType as 'demo' | 'real'
+        );
+
+        for (const zone of result.zones) {
+          this.addZone(zone);
+        }
+
+        if (result.errors.length > 0) {
+          this.strapi.log.warn(`[PriceEngine] User ${(user as any).id} zone errors: ${result.errors.join('; ')}`);
+        }
+      } catch (err: any) {
+        this.strapi.log.warn(`[PriceEngine] Failed to load zones for user ${(user as any).id}: ${err.message}`);
+      }
+    }
+
+    this.strapi.log.info(`[PriceEngine] Loaded ${this.countTotalZones()} zones from ${users.length} users`);
+  }
+
+  /**
+   * Osveži zone za jednog korisnika (poziva se nakon save trading plan-a).
+   */
+  async refreshUserZones(strapi: any, userId: number): Promise<void> {
+    // Ukloni sve zone ovog korisnika
+    this.removeUserZones(userId);
+
+    // Učitaj korisnika i njegove zone
+    const user = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userId },
+    });
+
+    if (!user) return;
+
+    // Samo ako je monitoring omogućen
+    if (!user.ai_monitor_enabled) {
+      this.strapi.log.info(`[PriceEngine] User ${userId} has monitoring disabled, skipping zone load`);
+      return;
+    }
+
+    const accountType = user.account_type || 'demo';
+    const result = parseTradingPlan(user, user.trading_plan, accountType as 'demo' | 'real');
+
+    for (const zone of result.zones) {
+      this.addZone(zone);
+    }
+
+    this.strapi.log.info(`[PriceEngine] Refreshed zones for user ${userId}: ${result.zones.length} zones loaded`);
+  }
+
+  /**
+   * Dodaj jednu zonu u mapu.
+   */
+  private addZone(zone: ActiveZone): void {
+    const epic = zone.epic;
+    if (!this.activeZones.has(epic)) {
+      this.activeZones.set(epic, []);
+    }
+    this.activeZones.get(epic)!.push(zone);
+
+    // Kreiraj CandleBuilder za ovaj epic+timeframe ako već ne postoji
+    try {
+      this.candleManager.getOrCreateBuilder(epic, zone.timeframe);
+    } catch {
+      this.strapi.log.warn(`[PriceEngine] Could not create candle builder for ${epic}@${zone.timeframe}`);
+    }
+  }
+
+  /**
+   * Ukloni sve zone jednog korisnika.
+   */
+  private   removeUserZones(userId: number): void {
+    Array.from(this.activeZones.entries()).forEach(([epic, zones]) => {
+      const filtered = zones.filter(z => z.userId !== userId);
+      if (filtered.length === 0) {
+        this.activeZones.delete(epic);
+      } else {
+        this.activeZones.set(epic, filtered);
+    }
+    });
+  }
+
+  /**
+   * Dobavi zone za dati epic.
+   */
+  getZonesForEpic(epic: string): ActiveZone[] {
+    return this.activeZones.get(epic) || [];
+  }
+
+  /**
+   * Ukupan broj aktivnih zona.
+   */
+  countTotalZones(): number {
+    let count = 0;
+    Array.from(this.activeZones.values()).forEach(zones => {
+      count += zones.length;
+    });
+    return count;
+  }
+
+  /**
+   * Broj jedinstvenih korisnika sa zonama.
+   */
+  countUsers(): number {
+    const userIds = new Set<number>();
+    Array.from(this.activeZones.values()).forEach(zones => {
+      zones.forEach(z => {
+        userIds.add(z.userId);
+      });
+    });
+    return userIds.size;
+  }
+
+  // ================================================
+  // POLLING LOGIKA (dok ne potvrdimo WS)
+  // ================================================
+
+  /**
+   * Startuj interval polling za cene.
+   */
+  private startPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+    }
+
+    this.strapi.log.info(`[PriceEngine] Starting price polling every ${this.config.pollIntervalSeconds}s`);
+
+    this.pollTimer = setInterval(async () => {
+      try {
+        await this.pollAllPrices();
+      } catch (err: any) {
+        this.strapi.log.warn(`[PriceEngine] Poll cycle error: ${err.message}`);
+      }
+    }, this.config.pollIntervalSeconds * 1000);
+
+    // Prvi poll odmah
+    setTimeout(() => {
+      this.pollAllPrices().catch((err: any) => {
+        this.strapi.log.warn(`[PriceEngine] First poll error: ${err.message}`);
+      });
+    }, 1000);
+  }
+
+  /**
+   * Proveri cene za sve EPIC-ove koji imaju aktivne zone.
+   * Koristi jednu autentikaciju po ciklusu, sa refresh-om na 401.
+   */
+  private async pollAllPrices(): Promise<void> {
+    const epics = Array.from(this.activeZones.keys());
+    if (epics.length === 0) return;
+
+    try {
+      const ownerUser = await this.getOwnerUser();
+      if (!ownerUser) {
+        this.strapi.log.warn('[PriceEngine] Owner user not found, skipping poll');
+        return;
+      }
+
+      const ownerId = (ownerUser as any).id;
+      this.strapi.log.info(`[PriceEngine] 🔄 Poll cycle starting for ${epics.length} EPICs...`);
+
+      // Jedan klijent po ciklusu — jedan DB upit za auth
+      let client = await getAuthenticatedClient(this.strapi, ownerId, 'demo');
+      let retried = false;
+
+      for (const epic of epics) {
+        try {
+          const response = await client.get(`/markets/${epic}`);
+          const snapshot = response.data.snapshot;
+
+          if (!snapshot) continue;
+
+          const tick: PriceTick = {
+            epic,
+            bid: snapshot.bid || 0,
+            ask: snapshot.offer || 0,
+            mid: ((snapshot.bid || 0) + (snapshot.offer || 0)) / 2,
+            timestamp: Date.now(),
+          };
+
+          this.lastPrices.set(epic, tick);
+          await this.processTick(tick);
+        } catch (err: any) {
+          if (err.response?.status === 401 && !retried) {
+            // Sesija istekla — refresuj token i ponovi sve epic-e
+            retried = true;
+            this.strapi.log.warn('[PriceEngine] 401 detected — refreshing Capital.com session...');
+            const auth = await refreshAuth(this.strapi, ownerId, 'demo');
+            client = createClient(auth, 'demo');
+            // Ponovi trenutni epic sa novim klijentom
+            try {
+              const response = await client.get(`/markets/${epic}`);
+              const snapshot = response.data.snapshot;
+              if (snapshot) {
+                const tick: PriceTick = {
+                  epic,
+                  bid: snapshot.bid || 0,
+                  ask: snapshot.offer || 0,
+                  mid: ((snapshot.bid || 0) + (snapshot.offer || 0)) / 2,
+                  timestamp: Date.now(),
+                };
+                this.lastPrices.set(epic, tick);
+                await this.processTick(tick);
+              }
+            } catch (retryErr: any) {
+              if (retryErr.response?.status !== 404) {
+                this.strapi.log.warn(`[PriceEngine] Failed to fetch price for ${epic} after refresh: ${retryErr.message}`);
+              }
+            }
+          } else if (err.response?.status !== 404) {
+            this.strapi.log.warn(`[PriceEngine] Failed to fetch price for ${epic}: ${err.message}`);
+          }
+        }
+      }
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Auth failed during poll: ${err.message}`);
+    }
+  }
+
+  /**
+   * Obradi novi tick kroz sve 4 faze.
+   *
+   * FAZA 1: Cena u zoni? — brza provera, BEZ LLM-a.
+   * FAZA 2: Sveća zatvorena u zoni? — CandleBuilder detekcija.
+   * FAZA 3: LLM potvrda price action retesta.
+   * FAZA 4: Backend računa SL/TP/Size i izvršava trade.
+   */
+  private async processTick(tick: PriceTick): Promise<void> {
+    this.stats.totalTicks++;
+
+    // Pronađi zone koje odgovaraju ovom epic-u
+    const zones = this.activeZones.get(tick.epic);
+    if (!zones || zones.length === 0) return;
+
+    // ============================================
+    // FAZA 1: Da li je cena u aktivnoj zoni?
+    // ============================================
+    for (const zone of zones) {
+      const { inZone, midPrice } = isPriceInZone(tick.bid, tick.ask, zone);
+
+      if (!inZone) {
+        continue; // Cena van zone — preskoči (BEZ LLM-a)
+      }
+
+      this.stats.phase1Passed++;
+
+      // ============================================
+      // FAZA 2: Da li se sveća zatvorila u zoni?
+      // ============================================
+      const candleEvent = this.candleManager.processTick(
+        tick.epic, tick.bid, tick.ask, tick.timestamp,
+        zone.timeframe, zone.entryZoneMin, zone.entryZoneMax
+      );
+
+      if (candleEvent) {
+        this.strapi.log.info(`[PriceEngine] 🔥 CANDLE CLOSED for ${zone.pair} @${zone.timeframe}: O=${candleEvent.candle.open} H=${candleEvent.candle.high} L=${candleEvent.candle.low} C=${candleEvent.candle.close} vol=${candleEvent.candle.volume} isInZone=${candleEvent.isInZone}`);
+      } else {
+        continue; // Sveća se nije zatvorila — čekamo sledeći tick
+      }
+
+      // Proveri da li je close cena u zoni (sa tolerancijom)
+      const closeInZone = isCandleCloseInZone(
+        candleEvent.candle.close, zone
+      );
+
+      if (!closeInZone) {
+        continue; // Sveća se zatvorila VAN zone — nije validan signal
+      }
+
+      this.stats.phase2Passed++;
+
+      // ============================================
+      // FAZA 3: LLM potvrda price action retesta
+      // ============================================
+      // Proveri cooldown — ne pozivaj LLM za istu zonu češće od 15 min
+      const cooldownKey = `${zone.userId}:${zone.strategyId}`;
+      const lastCheck = this.lastLLMCheck.get(cooldownKey) || 0;
+      if (Date.now() - lastCheck < this.LLM_COOLDOWN_MS) {
+        this.strapi.log.debug(`[PriceEngine] ⏳ Cooldown active for zone ${zone.strategyId} user ${zone.userId}`);
+        continue;
+      }
+      this.lastLLMCheck.set(cooldownKey, Date.now());
+
+      const llmResult = await this.callLLMForConfirmation(
+        zone, candleEvent
+      );
+
+      this.stats.llmCalls++;
+
+      if (!llmResult.setupValid) {
+        this.strapi.log.info(
+          `[PriceEngine] ❌ LLM rejected setup for ${zone.pair}: ${llmResult.reasoning?.substring(0, 100)}`
+        );
+        continue; // LLM nije potvrdio — preskoči
+      }
+
+      this.stats.phase3Passed++;
+
+      // ============================================
+      // FAZA 4: Backend računa SL/TP/Size i izvršava trade
+      // ============================================
+      this.strapi.log.info(
+        `[PriceEngine] ✅ LLM CONFIRMED setup for ${zone.pair} ${llmResult.direction} | ` +
+        `Confidence: ${llmResult.confidence}% | Reasoning: ${llmResult.reasoning?.substring(0, 200)}`
+      );
+
+      try {
+        await this.executeTrade(
+          zone,
+          llmResult.direction || 'BUY',
+          tick,
+          candleEvent,
+          llmResult
+        );
+        this.stats.phase4Executed++;
+      } catch (err: any) {
+        this.strapi.log.error(
+          `[PriceEngine] ❌ Trade execution failed for ${zone.pair}: ${err.message}`
+        );
+      }
+    }
+  }
+
+  /**
+   * FAZA 3: Pozovi LLM da potvrdi price action retest.
+   *
+   * Šaljemo LLM-u:
+   *   - Informacije o zoni (cenovni opseg, par, timeframe)
+   *   - Podatke o zatvorenoj sveći (open, high, low, close)
+   *   - Kratak opis price action-a na zatvaranju
+   *
+   * LLM vraća: { setupValid, direction, reasoning, confidence }
+   */
+  private async callLLMForConfirmation(
+    zone: ActiveZone,
+    candleEvent: CandleCloseEvent
+  ): Promise<LLMConfirmation> {
+    try {
+      const { getUserAiConfig, callLLM } = await import('../api/agent/services/agent.js');
+
+      // Keširan AI config — dohvati iz baze samo jednom po user-u
+      let aiConfig = this.aiConfigCache.get(zone.userId);
+      if (!aiConfig) {
+        aiConfig = await getUserAiConfig(this.strapi, zone.userId);
+        this.aiConfigCache.set(zone.userId, aiConfig);
+      }
+
+      if (!aiConfig.apiKey) {
+        this.strapi.log.warn(`[PriceEngine] No AI API key for user ${zone.userId}`);
+        return { setupValid: false, direction: null, reasoning: 'No AI API key configured', confidence: 0 };
+      }
+
+      const candle = candleEvent.candle;
+      const pair = zone.pair;
+
+      // Odredi smer signala na osnovu price action-a
+      const isBullishCandle = candle.close > candle.open;
+      const candleBody = Math.abs(candle.close - candle.open);
+      const candleWick = candle.high - Math.max(candle.open, candle.close);
+      const candleTail = Math.min(candle.open, candle.close) - candle.low;
+
+      const systemPrompt = `You are a professional price action analyst.
+You analyze candle close data to confirm trade setups.
+You ONLY respond with JSON. No markdown, no explanation.
+
+Your job: Given a candle that closed inside an entry zone, determine if:
+1. The candle shows a valid retest of the zone (e.g., rejection wick, strong close)
+2. The direction is BUY or SELL based on the candle structure
+3. The confidence level (0-100) of the setup
+
+Respond with this EXACT JSON structure:
+{
+  "setupValid": true/false,
+  "direction": "BUY" or "SELL" or null,
+  "reasoning": "brief explanation of price action",
+  "confidence": 0-100
+}`;
+
+      const userPrompt = `## ENTRY ZONE
+Pair: ${pair}
+Entry Zone: ${zone.entryZoneMin} - ${zone.entryZoneMax}
+Timeframe: ${zone.timeframe}
+
+## CLOSED CANDLE DATA
+Open: ${candle.open}
+High: ${candle.high}
+Low: ${candle.low}
+Close: ${candle.close}
+Body: ${candleBody}
+Upper Wick: ${candleWick}
+Lower Tail: ${candleTail}
+Volume: ${candle.volume} ticks
+Candle Type: ${isBullishCandle ? 'BULLISH (close > open)' : 'BEARISH (close < open)'}
+
+## PRICE ACTION ANALYSIS
+- Close is ${candle.close >= zone.entryZoneMin && candle.close <= zone.entryZoneMax ? 'INSIDE' : 'OUTSIDE'} the entry zone
+- The candle ${candle.high >= zone.entryZoneMax ? 'TOUCHED' : 'did NOT touch'} the upper zone boundary
+- The candle ${candle.low <= zone.entryZoneMin ? 'TOUCHED' : 'did NOT touch'} the lower zone boundary
+- Upper wick ratio: ${candleWick > 0 ? ((candleWick / (candle.high - candle.low)) * 100).toFixed(1) : '0'}%
+- Lower tail ratio: ${candleTail > 0 ? ((candleTail / (candle.high - candle.low)) * 100).toFixed(1) : '0'}%
+
+## QUESTION
+Does this candle close inside the entry zone represent a valid price action retest?
+If YES, what is the direction (BUY for bullish, SELL for bearish)?
+If NO, why not?`;
+
+      const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
+      return this.parseLLMConfirmation(rawResponse);
+
+    } catch (err: any) {
+      this.stats.llmErrors++;
+      this.strapi.log.error(`[PriceEngine] LLM call failed for zone ${zone.pair}: ${err.message}`);
+      return {
+        setupValid: false,
+        direction: null,
+        reasoning: `LLM error: ${err.message}`,
+        confidence: 0,
+      };
+    }
+  }
+
+  /**
+   * Parsiraj LLM odgovor za Faziu 3.
+   */
+  private parseLLMConfirmation(rawText: string): LLMConfirmation {
+    try {
+      let jsonStr = rawText.trim();
+
+      // Ukloni markdown code block ako postoji
+      const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+      if (jsonMatch) jsonStr = jsonMatch[1].trim();
+
+      const firstBrace = jsonStr.indexOf('{');
+      const lastBrace = jsonStr.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace !== -1) {
+        jsonStr = jsonStr.substring(firstBrace, lastBrace + 1);
+      }
+
+      const parsed = JSON.parse(jsonStr);
+
+      return {
+        setupValid: parsed.setupValid === true,
+        direction: parsed.direction === 'BUY' ? 'BUY' : parsed.direction === 'SELL' ? 'SELL' : null,
+        reasoning: parsed.reasoning || 'No reasoning provided',
+        confidence: typeof parsed.confidence === 'number' ? Math.min(100, Math.max(0, parsed.confidence)) : 50,
+      };
+    } catch {
+      return {
+        setupValid: false,
+        direction: null,
+        reasoning: 'Failed to parse LLM response',
+        confidence: 0,
+      };
+    }
+  }
+
+  /**
+   * FAZA 4: Izvrši trade nakon LLM potvrde.
+   *
+   * 1. Izračunaj SL/TP/Size (back-end matematika)
+   * 2. Kreiraj "pending review" alert (kao AI Monitor)
+   * 3. Ako je autoExecute=true, sačekaj 60s pa izvrši preko Capital.com API-ja
+   * 4. Emituj Socket.io događaj frontendu
+   */
+  private async executeTrade(
+    zone: ActiveZone,
+    direction: 'BUY' | 'SELL',
+    tick: PriceTick,
+    candleEvent: CandleCloseEvent,
+    llmResult: LLMConfirmation
+  ): Promise<void> {
+    // ============================================
+    // 1. Izračunaj SL/TP/Size
+    // ============================================
+    const entryPrice = direction === 'BUY' ? tick.ask : tick.bid;
+    const atr = this.calculateSimpleATR(zone.epic);
+    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr);
+    const takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss);
+    const priceRisk = Math.abs(entryPrice - stopLoss);
+
+    // Dobavi account balance za korisnika
+    let accountBalance = 10000; // Default
+    try {
+      const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: zone.userId },
+      });
+      accountBalance = user?.account_balance || 10000;
+    } catch {
+      // Ako ne možemo dohvatiti, koristimo default
+    }
+
+    const riskPercent = zone.riskPercent || 1.0;
+    const riskAmount = accountBalance * (riskPercent / 100);
+    const suggestedSize = priceRisk > 0
+      ? Math.round((riskAmount / priceRisk) * 100) / 100
+      : 0;
+    const finalSize = Math.min(suggestedSize, 10); // Cap na 10 lotova
+    const actualRiskAmount = finalSize * priceRisk;
+
+    // ============================================
+    // 2. Kreiraj "pending review" alert u bazi
+    // ============================================
+    const alertData: any = {
+      user: zone.userId,
+      pair: zone.pair,
+      direction: direction,
+      entryZone: `${(entryPrice * 0.999).toFixed(5)} - ${entryPrice.toFixed(5)}`,
+      stopLoss: stopLoss.toFixed(5),
+      takeProfit: takeProfit.toFixed(5),
+      confidence: llmResult.confidence,
+      reasoning: `${llmResult.reasoning}\n\nStrategy: ${zone.strategyName}\nCandle: O=${candleEvent.candle.open} H=${candleEvent.candle.high} L=${candleEvent.candle.low} C=${candleEvent.candle.close}`,
+      type: 'price_engine',
+      timeframe: zone.timeframe,
+      status: 'pending_review',
+      suggestedSize: finalSize,
+      riskAmount: Math.round(actualRiskAmount * 100) / 100,
+      accountBalance: accountBalance,
+      riskPercent: riskPercent,
+      publishedAt: new Date(),
+    };
+
+    let alertId: number | null = null;
+    try {
+      const created = await this.strapi.db.query('api::ai-monitor.ai-monitor').create({
+        data: alertData,
+      });
+      alertId = created.id;
+      this.strapi.log.info(`[PriceEngine] ✅ Alert #${alertId} created for ${zone.pair} ${direction}`);
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Could not create alert in DB: ${err.message}`);
+    }
+
+    // ============================================
+    // 3. Ako je autoExecute=true, sačekaj 60s pa izvrši
+    // ============================================
+    if (zone.autoExecute && alertId) {
+      this.strapi.log.info(
+        `[PriceEngine] ⏳ Auto-execute enabled for ${zone.pair}. Waiting 60s before execution...`
+      );
+
+      // Emituj Socket.io događaj da frontend dobije "pending" notifikaciju
+      this.emitSocketEvent('trade:alert', {
+        type: 'pending',
+        alertId,
+        userId: zone.userId,
+        pair: zone.pair,
+        direction,
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        suggestedSize: finalSize,
+        riskAmount: actualRiskAmount,
+        confidence: llmResult.confidence,
+        status: 'pending_review',
+        message: `${direction} signal detected on ${zone.pair} (${zone.timeframe}). Auto-executing in 60s unless cancelled.`,
+        reasoning: llmResult.reasoning,
+        strategyName: zone.strategyName,
+        candle: {
+          open: candleEvent.candle.open,
+          high: candleEvent.candle.high,
+          low: candleEvent.candle.low,
+          close: candleEvent.candle.close,
+        },
+        timestamp: Date.now(),
+      });
+
+      // Sačekaj 60 sekundi da korisnik može da otkaže
+      await this.delay(60000);
+
+      // Proveri da li je alert još uvek "pending_review" (nije dismiss-ovan)
+      try {
+        const currentAlert = await this.strapi.db.query('api::ai-monitor.ai-monitor').findOne({
+          where: { id: alertId },
+        });
+
+        if (!currentAlert || currentAlert.status !== 'pending_review') {
+          this.strapi.log.info(
+            `[PriceEngine] ⏭️ Alert #${alertId} was ${currentAlert?.status || 'deleted'}. Skipping auto-execute.`
+          );
+          return;
+        }
+
+        // Izvrši trade preko Capital.com API-ja — koristimo korisnikove kredencijale
+        await this.executeMarketOrder(
+          zone.userId,
+          zone.environment,
+          zone.epic,
+          direction,
+          finalSize,
+          stopLoss,
+          takeProfit,
+          zone.strategyName
+        );
+
+        // Ažuriraj alert status na "executed"
+        await this.strapi.db.query('api::ai-monitor.ai-monitor').update({
+          where: { id: alertId },
+          data: {
+            status: 'executed',
+            executedAt: new Date(),
+          },
+        });
+
+        this.strapi.log.info(
+          `[PriceEngine] ✅ Trade EXECUTED: ${direction} ${finalSize} ${zone.pair} @ ${entryPrice} | SL: ${stopLoss} TP: ${takeProfit}`
+        );
+
+        // Emituj Socket.io događaj da je trade izvršen
+        this.emitSocketEvent('trade:executed', {
+          type: 'executed',
+          alertId,
+          userId: zone.userId,
+          pair: zone.pair,
+          direction,
+          entryPrice,
+          stopLoss,
+          takeProfit,
+          size: finalSize,
+          strategyName: zone.strategyName,
+          timestamp: Date.now(),
+        });
+
+      } catch (err: any) {
+        this.strapi.log.error(`[PriceEngine] ❌ Auto-execute failed: ${err.message}`);
+      }
+    } else if (alertId) {
+      // Samo emit event — korisnik će ručno odlučiti
+      this.emitSocketEvent('trade:alert', {
+        type: 'pending_review',
+        alertId,
+        userId: zone.userId,
+        pair: zone.pair,
+        direction,
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        suggestedSize: finalSize,
+        riskAmount: actualRiskAmount,
+        confidence: llmResult.confidence,
+        status: 'pending_review',
+        message: `${direction} signal detected on ${zone.pair} (${zone.timeframe}). Manual review required.`,
+        reasoning: llmResult.reasoning,
+        strategyName: zone.strategyName,
+        candle: {
+          open: candleEvent.candle.open,
+          high: candleEvent.candle.high,
+          low: candleEvent.candle.low,
+          close: candleEvent.candle.close,
+        },
+        timestamp: Date.now(),
+      });
+    }
+  }
+
+  /**
+   * Izračunaj jednostavni ATR za SL/TP kalibraciju.
+   */
+  private calculateSimpleATR(epic: string): number {
+    // Vraća konzervativnu vrednost (0.1% cene) ako nemamo podatke
+    const lastPrice = this.lastPrices.get(epic);
+    if (!lastPrice) return 0.001; // ~10 pips za EUR/USD
+
+    return lastPrice.mid * 0.001; // 0.1% ATR default
+  }
+
+  /**
+   * Izračunaj Stop Loss na osnovu smera, cene i ATR-a.
+   */
+  private calculateStopLoss(direction: 'BUY' | 'SELL', entryPrice: number, atr: number): number {
+    const slDistance = Math.max(atr, entryPrice * 0.001); // Minimum 0.1%
+
+    if (direction === 'BUY') {
+      return Math.round((entryPrice - slDistance * 1.5) * 10000) / 10000;
+    } else {
+      return Math.round((entryPrice + slDistance * 1.5) * 10000) / 10000;
+    }
+  }
+
+  /**
+   * Izračunaj Take Profit na osnovu 1:2 RRR.
+   */
+  private calculateTakeProfit(direction: 'BUY' | 'SELL', entryPrice: number, stopLoss: number): number {
+    const priceRisk = Math.abs(entryPrice - stopLoss);
+
+    if (direction === 'BUY') {
+      return Math.round((entryPrice + priceRisk * 2) * 10000) / 10000;
+    } else {
+      return Math.round((entryPrice - priceRisk * 2) * 10000) / 10000;
+    }
+  }
+
+  /**
+   * Izvrši market order na Capital.com preko REST API-ja.
+   * Koristi korisnikove kredencijale.
+   */
+  private async executeMarketOrder(
+    userId: number,
+    environment: 'demo' | 'real',
+    epic: string,
+    direction: 'BUY' | 'SELL',
+    size: number,
+    stopLoss: number,
+    takeProfit: number,
+    strategyName: string
+  ): Promise<any> {
+    try {
+      const client = await getAuthenticatedClient(this.strapi, userId, environment);
+
+      const payload: any = {
+        epic,
+        direction: direction,
+        size: String(size),
+        orderType: 'MARKET',
+        guaranteedStop: false,
+        forceOpen: true,
+      };
+
+      // Dodaj SL i TP ako su validni
+      if (stopLoss > 0) {
+        payload.stopLoss = {
+          level: stopLoss,
+        };
+      }
+      if (takeProfit > 0) {
+        payload.profitLevel = takeProfit;
+      }
+
+      const response = await client.post('/positions', payload);
+
+      this.strapi.log.info(
+        `[PriceEngine] 📈 Market order executed: ${direction} ${size} ${epic} | ` +
+        `DealRef: ${response.data?.dealReference || 'N/A'}`
+      );
+
+      return response.data;
+    } catch (err: any) {
+      const errorMsg = err.response?.data?.errorCode || err.message;
+      throw new Error(`Capital.com order failed: ${errorMsg}`);
+    }
+  }
+
+  /**
+   * Emituj Socket.io događaj.
+   */
+  private emitSocketEvent(eventName: string, data: any): void {
+    try {
+      const io = (this.strapi as any).io;
+      if (!io) return;
+
+      // Emituj korisniku (u room user:{userId})
+      if (data.userId) {
+        io.to(`user:${data.userId}`).emit(eventName, data);
+      }
+
+      // Takođe emituj globalno za sve povezane klijente
+      io.emit(eventName, data);
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Socket.io emit failed: ${err.message}`);
+    }
+  }
+
+  /**
+   * Promise-based delay.
+   */
+  private delay(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  // ================================================
+  // POMOĆNE FUNKCIJE
+  // ================================================
+
+  /**
+   * Pronađi owner (app owner) korisnika — kešira se posle prvog dohvatanja
+   * da izbegnemo SQLite "Unable to acquire a connection" na svakom poll ciklusu.
+   */
+  private async getOwnerUser(): Promise<any> {
+    if (this.ownerUserLoaded) return this.ownerUserCache;
+
+    const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+    if (!ownerEmail) {
+      this.strapi.log.warn('[PriceEngine] JOURNAL_USER_EMAIL not set, cannot authenticate');
+      return null;
+    }
+
+    const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { email: ownerEmail },
+    });
+
+    if (user) {
+      this.ownerUserCache = user;
+      this.ownerUserLoaded = true;
+    }
+
+    return user;
+  }
+
+  /**
+   * Vrati statistiku za monitoring.
+   */
+  getStats() {
+    return {
+      ...this.stats,
+      activeZones: this.countTotalZones(),
+      activeUsers: this.countUsers(),
+      trackedEpics: Array.from(this.activeZones.keys()),
+      candleBuilders: this.candleManager.getStats(),
+      isActive: this.isActive,
+      config: this.config,
+    };
+  }
+
+  /**
+   * Debug: prikaži sve aktivne zone.
+   */
+  debugZones(): string {
+    let output = '';
+    Array.from(this.activeZones.entries()).forEach(([epic, zones]) => {
+      output += `\n${epic}:`;
+      zones.forEach(z => {
+        output += `\n  [${z.userId}] ${z.pair} ${z.entryZoneMin}-${z.entryZoneMax} @${z.timeframe} | auto=${z.autoExecute} "${z.strategyName}"`;
+      });
+    });
+    return output || '(no active zones)';
+  }
+}
+
+// ================================================
+// SINGLETON INSTANCA
+// ================================================
+
+/** Globalna instanca Price Engine-a (dostupna preko strapi.priceEngine) */
+let instance: PriceEngine | null = null;
+
+/**
+ * Inicijalizuj Price Engine (poziva se iz index.ts bootstrap).
+ */
+export async function initializePriceEngine(strapi: any): Promise<PriceEngine> {
+  if (instance) {
+    strapi.log.warn('[PriceEngine] Already initialized, stopping old instance...');
+    instance.stop();
+  }
+
+  instance = new PriceEngine(strapi);
+  await instance.initialize();
+
+  // Sačuvaj instancu u strapi za pristup iz drugih servisa
+  (strapi as any).priceEngine = instance;
+
+  return instance;
+}
+
+/**
+ * Dobavi instancu Price Engine-a.
+ */
+export function getPriceEngine(): PriceEngine | null {
+  return instance;
+}

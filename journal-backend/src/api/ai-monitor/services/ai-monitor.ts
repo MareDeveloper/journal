@@ -148,9 +148,10 @@ function scheduleAutoExecute(
 
       if (!entryPrice || entryPrice <= 0) {
         strapi.log.warn(`[AI Monitor] Auto-execute: Could not determine entry price for ${pair}, aborting.`);
+        // Update publishedAt to prevent the recovery loop from picking this up again
         await strapi.db.query('api::ai-monitor.ai-monitor').update({
           where: { id: alertId },
-          data: { status: 'pending_review' },
+          data: { status: 'pending_review', publishedAt: new Date() },
         });
         return;
       }
@@ -159,16 +160,21 @@ function scheduleAutoExecute(
       const parsedTP = parseFloat(takeProfit);
 
       // 5. Calculate position size based on risk percentage
-      const riskAmount = accountBalance * (riskPercent / 100);
-      const riskPerUnit = direction === 'BUY'
-        ? (entryPrice - (parsedSL > 0 ? parsedSL : entryPrice * 0.995))
-        : ((parsedSL > 0 ? parsedSL : entryPrice * 1.005) - entryPrice);
+      // Use the suggestedSize from the alert if available (it was calculated when alert was created)
+      let size = alert.suggestedSize || 1.0;
+      
+      // If suggestedSize wasn't stored (legacy alerts), calculate it now
+      if (!alert.suggestedSize || alert.suggestedSize <= 0) {
+        const riskAmount = accountBalance * (riskPercent / 100);
+        const riskPerUnit = direction === 'BUY'
+          ? (entryPrice - (parsedSL > 0 ? parsedSL : entryPrice * 0.995))
+          : ((parsedSL > 0 ? parsedSL : entryPrice * 1.005) - entryPrice);
 
-      let size = 1.0;
-      if (riskPerUnit > 0) {
-        size = Math.round((riskAmount / riskPerUnit) * 100) / 100;
-        if (size > 100) size = 100;
-        if (size < 0.01) size = 0.01;
+        if (riskPerUnit > 0) {
+          size = Math.round((riskAmount / riskPerUnit) * 100) / 100;
+          if (size > 100) size = 100;
+          if (size < 0.01) size = 0.01;
+        }
       }
 
       strapi.log.info(
@@ -257,10 +263,12 @@ function scheduleAutoExecute(
         strapi.log.warn(
           `[AI Monitor] ❌ Auto-execution rejected for ${pair}: ${result.reason || 'Unknown error'}`
         );
-        // Revert alert status back to pending_review
+        // Revert alert status back to pending_review.
+        // Update publishedAt to prevent the recovery loop from re-scheduling this alert
+        // on every subsequent cron cycle.
         await strapi.db.query('api::ai-monitor.ai-monitor').update({
           where: { id: alertId },
-          data: { status: 'pending_review' },
+          data: { status: 'pending_review', publishedAt: new Date() },
         });
       }
     } catch (err: any) {
@@ -619,6 +627,7 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
     let tradingPlanText: string | undefined;
     let hasTradingPlan = false;
     let accountBalance = 10000; // fallback
+    let riskPercent = 1.0; // fallback — user's configured risk per trade
     let userEmail: string | undefined; // Store user email for notifications
     try {
       const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
@@ -626,6 +635,7 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
       });
       if (dbUser) {
         traderEnvironment = dbUser.ai_trader_environment || 'demo';
+        riskPercent = dbUser.ai_trader_risk_percent || 1.0; // load user's risk % setting
         userEmail = dbUser.email; // Get user email
         if (dbUser.trading_plan) {
           tradingPlanText = formatTradingPlanForPrompt(dbUser.trading_plan);
@@ -645,7 +655,7 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
       strapi.log.warn(`[AI Monitor] ⚠️ Error fetching user settings for ${pair}: ${err.message}`);
     }
 
-    strapi.log.info(`[AI Monitor] 🟡 STEP 2/5: User settings for ${pair}: environment=${traderEnvironment}, email=${userEmail || 'none'}, hasTradingPlan=${hasTradingPlan}, accountBalance=${accountBalance}`);
+    strapi.log.info(`[AI Monitor] 🟡 STEP 2/5: User settings for ${pair}: environment=${traderEnvironment}, email=${userEmail || 'none'}, hasTradingPlan=${hasTradingPlan}, accountBalance=${accountBalance}, riskPercent=${riskPercent}%`);
 
     const marketContext = await getMarketContext(strapi, userId, pair, timeframe as any, traderEnvironment);
     const marketContextStr = formatMarketContext(marketContext, tradingStyle);
@@ -836,6 +846,27 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
         );
       }
 
+      // === POSITION SIZE CALCULATION ===
+      // Calculate the suggested trade size based on user's risk percentage and account balance.
+      // This ensures that if the user executes this trade with the suggested size,
+      // the dollar risk will match their configured risk % (e.g. 1% of $645 = $6.45).
+      const avgEntryPrice = levelValidation.avgEntry;
+      const riskPerUnit = levelValidation.risk; // price difference between entry and SL
+      const riskAmount = accountBalance * (riskPercent / 100); // dollar amount at risk
+      let suggestedSize = 1.0;
+      if (riskPerUnit > 0) {
+        suggestedSize = Math.round((riskAmount / riskPerUnit) * 100) / 100;
+        if (suggestedSize > 100) suggestedSize = 100;
+        if (suggestedSize < 0.01) suggestedSize = 0.01;
+      }
+      const riskAmountDisplay = riskAmount.toFixed(2);
+
+      strapi.log.info(
+        `[AI Monitor] 💰 Position size calc for ${pair}: riskPercent=${riskPercent}%, ` +
+        `accountBalance=$${accountBalance}, riskAmount=$${riskAmountDisplay}, ` +
+        `riskPerUnit=${riskPerUnit.toFixed(4)}, suggestedSize=${suggestedSize}`
+      );
+
       const finalResult = {
         pair: response.pair || pair,
         direction: response.direction,
@@ -847,6 +878,10 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
         type: response.type || 'Market Analysis',
         userEmail, // Pass user email along with the result
         calculatedRR: parseFloat(levelValidation.rr.toFixed(2)), // Add RR to result for logging/display
+        suggestedSize, // <-- ADDED: preporučena veličina pozicije na osnovu risk %
+        riskAmount: parseFloat(riskAmountDisplay), // <-- ADDED: dolar iznos rizika
+        accountBalance, // <-- ADDED: balans računa za prikaz
+        riskPercent, // <-- ADDED: % rizika koji korisnik koristi
       };
 
       strapi.log.info(
@@ -938,6 +973,15 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
     for (const pendingAlert of pendingOwnerAlerts) {
       if (allowed) {
         strapi.log.info(`[AI Monitor] 🔄 Recovering missed auto-execute for alert #${pendingAlert.id} (${pendingAlert.pair} ${pendingAlert.direction})`);
+
+        // IMPORTANT: Mark the alert's publishedAt to now BEFORE scheduling auto-execute.
+        // This prevents the recovery loop from re-scheduling this alert on the next cron
+        // cycle if auto-execute fails and reverts the status back to pending_review.
+        await strapi.db.query('api::ai-monitor.ai-monitor').update({
+          where: { id: pendingAlert.id },
+          data: { publishedAt: new Date() },
+        });
+
         scheduleAutoExecute(
           strapi,
           userId,
@@ -1004,6 +1048,10 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
             type: result.type,
             timeframe: settings.timeframe,
             status: 'pending_review',
+            suggestedSize: result.suggestedSize || 1.0,
+            riskAmount: result.riskAmount || 0,
+            accountBalance: result.accountBalance || 0,
+            riskPercent: result.riskPercent || 1.0,
             publishedAt: new Date(),
           },
         });
@@ -1011,7 +1059,8 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
         strapi.log.info(
           `[AI Monitor] 🎉 ALERT CREATED: id=${alert.id}, pair=${result.pair}, direction=${result.direction}, ` +
           `entry="${result.entryZone}", SL="${result.stopLoss}", TP="${result.takeProfit}", ` +
-          `RR=${result.calculatedRR !== undefined ? result.calculatedRR : 'N/A'}`
+          `RR=${result.calculatedRR !== undefined ? result.calculatedRR : 'N/A'}, ` +
+          `suggestedSize=${result.suggestedSize || 1.0}, riskAmount=$${result.riskAmount || 0}`
         );
 
         // Save user email from the result for notification
@@ -1054,6 +1103,10 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
               type: result.type,
               timeframe: settings.timeframe,
               createdAt: alert.createdAt,
+              suggestedSize: result.suggestedSize,
+              riskAmount: result.riskAmount,
+              accountBalance: result.accountBalance,
+              riskPercent: result.riskPercent,
             });
 
             if (emailResult.success) {

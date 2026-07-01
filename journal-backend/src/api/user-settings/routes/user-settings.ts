@@ -38,5 +38,16 @@ export default {
         middlewares: ['global::rate-limiter'],
       },
     },
+    // Owner-only: Toggle AI Trader access for a user
+    {
+      method: 'POST',
+      path: '/user-settings/toggle-ai-trader-access',
+      handler: 'user-settings.toggleAiTraderAccess',
+      config: {
+        policies: [],
+        middlewares: ['global::rate-limiter'],
+      },
+    },
   ],
 };
+

@@ -31,6 +31,10 @@
       "type": "enumeration",
       "enum": ["pending_review", "executed", "dismissed", "expired"],
       "default": "pending_review"
-    }
+    },
+    "suggestedSize": { "type": "float", "default": 1.0 },
+    "riskAmount": { "type": "float", "default": 0 },
+    "accountBalance": { "type": "float", "default": 0 },
+    "riskPercent": { "type": "float", "default": 1.0 }
   }
 }
