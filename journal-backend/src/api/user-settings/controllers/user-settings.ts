@@ -62,11 +62,28 @@ export default {
       const ownerEmail = process.env.JOURNAL_USER_EMAIL;
       const isOwner = ownerEmail ? dbUser.email === ownerEmail : false;
 
+      // Check if user has AI Trader access (owner always has access)
+      let hasAiTraderAccess = isOwner;
+      if (!hasAiTraderAccess && ownerEmail) {
+        try {
+          const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+            where: { email: ownerEmail },
+          });
+          if (ownerUser) {
+            const accessUsers = ownerUser.ai_trader_access_users || [];
+            hasAiTraderAccess = accessUsers.includes(numericId);
+          }
+        } catch (e) {
+          // Default to false on error
+        }
+      }
+
       return {
         ...safeUser,
         hasApiKey: !!dbUser.ai_api_key,
         hasAiApiKey: !!dbUser.ai_api_key,
         isOwner,
+        hasAiTraderAccess,
         role: dbUser.role ? {
           id: dbUser.role.id,
           name: dbUser.role.name,
@@ -315,6 +332,78 @@ export default {
       };
     } catch (error) {
       strapi.log.error('Failed to toggle auto-execute:', error);
+      return ctx.badRequest(error.message);
+    }
+  },
+
+  /**
+   * POST /user-settings/toggle-ai-trader-access
+   * Toggle AI Trader page access for a user.
+   * Body: { userId: number, allow: boolean }
+   * The owner's user record stores an array of user IDs that are allowed
+   * to access the AI Trader page.
+   */
+  async toggleAiTraderAccess(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in');
+    }
+
+    const { userId: targetUserId, allow } = ctx.request.body;
+
+    if (!targetUserId || allow === undefined) {
+      return ctx.badRequest('Missing required fields: userId, allow');
+    }
+
+    try {
+      let numericId;
+      if (typeof user.id === 'number') {
+        numericId = user.id;
+      } else if (typeof user.id === 'string' && /^[0-9]+$/.test(user.id)) {
+        numericId = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id }
+        });
+        if (!userByDocId) return ctx.notFound('User not found');
+        numericId = userByDocId.id;
+      }
+
+      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: numericId },
+      });
+
+      const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+      if (!ownerEmail || dbUser?.email !== ownerEmail) {
+        return ctx.forbidden('Only the app owner can manage AI Trader access');
+      }
+
+      const accessUsers = dbUser.ai_trader_access_users || [];
+
+      let updatedList;
+      if (allow) {
+        if (!accessUsers.includes(targetUserId)) {
+          updatedList = [...accessUsers, targetUserId];
+        } else {
+          updatedList = accessUsers;
+        }
+      } else {
+        updatedList = accessUsers.filter(id => id !== targetUserId);
+      }
+
+      await strapi.db.query('plugin::users-permissions.user').update({
+        where: { id: numericId },
+        data: { ai_trader_access_users: updatedList },
+      });
+
+      strapi.log.info('[UserSettings] AI Trader access ' + (allow ? 'granted' : 'revoked') + ' for user ' + targetUserId + ' by owner (' + ownerEmail + ')');
+
+      return {
+        ok: true,
+        accessUsers: updatedList,
+      };
+    } catch (error) {
+      strapi.log.error('Failed to toggle AI Trader access:', error);
       return ctx.badRequest(error.message);
     }
   },

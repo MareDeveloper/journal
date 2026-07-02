@@ -21,6 +21,14 @@ export interface Strategy {
   imageId?: number;
   tagIds: string[];
   active?: boolean; // Active = AI follows this strategy, inactive = AI skips it
+  /** Koje parove ova strategija prati (npr. ["EUR/USD", "GBP/USD"]). Ako je prazno, koriste se globalni sa Settings. */
+  pairs?: string[];
+  /** Timeframe za candle monitoring: "5m", "15m", "1H", "4H", "1D" */
+  timeframe?: string;
+  /** Donja granica entry zone (opciono — ako nije setovana, strategija je samo opisna) */
+  entryZoneMin?: number;
+  /** Gornja granica entry zone (opciono — ako nije setovana, strategija je samo opisna) */
+  entryZoneMax?: number;
 }
 
 export interface TradingPlan {

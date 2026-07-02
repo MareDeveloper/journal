@@ -122,6 +122,9 @@
     "ai_review": {
       "type": "richtext"
     },
+    "strategy_name": {
+      "type": "string"
+    },
     "owner": {
       "type": "relation",
       "relation": "manyToOne",

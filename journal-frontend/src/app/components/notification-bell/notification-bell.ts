@@ -3,6 +3,7 @@ import { CommonModule } from '@angular/common';
 import { Router } from '@angular/router';
 import { AiMonitorService, MonitorAlert } from '../../core/services/ai-monitor.service';
 import { AiTraderAlertService } from '../../core/services/ai-trader-alert.service';
+import { SocketService } from '../../core/services/socket.service';
 import { Subscription } from 'rxjs';
 
 @Component({
@@ -21,6 +22,7 @@ export class NotificationBell implements OnInit, OnDestroy {
   constructor(
     private monitorService: AiMonitorService,
     private alertService: AiTraderAlertService,
+    private socketService: SocketService,
     private router: Router,
     private cdr: ChangeDetectorRef
   ) {}
@@ -53,12 +55,20 @@ export class NotificationBell implements OnInit, OnDestroy {
 
   /**
    * Open an alert: navigate to AI Trader page with the alert data pre-filled
+   * and automatically dismiss the notification so it disappears from the list.
    */
   openAlert(alert: MonitorAlert) {
     this.panelOpen = false;
 
     // Pass the alert data via the shared service
     this.alertService.setPendingAlert(alert);
+
+    // Automatically dismiss this notification so it disappears from the list
+    this.monitorService.updateAlert(alert.id, 'dismiss').subscribe({
+      next: () => {
+    this.monitorService.refreshAlerts();
+      },
+    });
 
     // Navigate to AI Trader page
     this.router.navigate(['/ai-trader']);
@@ -90,3 +100,4 @@ export class NotificationBell implements OnInit, OnDestroy {
     }
   }
 }
+

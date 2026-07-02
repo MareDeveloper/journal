@@ -15,6 +15,50 @@ import 'dotenv/config';
 import { getMarketContext, getMarketSnapshots } from './market-data';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext } from './prompts';
 
+// ================================================
+// NOVO: Candle interface (shared with market-data.ts)
+// ================================================
+interface Candle {
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  timestamp: string;
+}
+
+interface MarketContext {
+  epic: string;
+  instrumentName: string;
+  price: {
+    bid: number;
+    ask: number;
+    mid: number;
+    change: number;
+    changePercent: number;
+    timestamp: string;
+  };
+  candles: Candle[];
+  ema20?: number;
+  ema50?: number;
+  vwap?: number;
+  rsi14?: number;
+  trend: 'bullish' | 'bearish' | 'neutral';
+  supportLevels: number[];
+  resistanceLevels: number[];
+}
+
+interface CalculatedLevels {
+  entryZone: string;
+  stopLoss: number;
+  takeProfit: number;
+  rMultiple: number;
+  riskLevel: 'low' | 'medium' | 'high';
+  suggestedSize: number;
+  riskAmount: number;
+  riskPercentOfAccount: number;
+}
+
 interface AnalysisIntent {
   type: 'market_analysis' | 'setup_evaluation' | 'risk_assessment' | 'discipline_review' | 'performance_report' | 'help' | 'day_trading';
   pair: string | null;
@@ -48,11 +92,14 @@ interface SetupEvaluation {
   status: 'approved' | 'rejected' | 'pending';
   confidence: number;
   reasoning: string;
-  riskLevel: 'low' | 'medium' | 'high';
+  riskLevel?: 'low' | 'medium' | 'high';
   entryZone?: string;
   stopLoss?: string;
   takeProfit?: string;
   rMultiple?: number;
+  suggestedSize?: number;
+  riskAmount?: number;
+  riskPercentOfAccount?: number;
 }
 
 interface AgentResponse {
@@ -63,6 +110,145 @@ interface AgentResponse {
   mentorFeedback?: string | null;
   actionItems: string[];
   setupData?: SetupEvaluation | null;
+}
+
+// ================================================
+// NOVO: Backend kalkulacija SL/TP/Size
+// LLM više ne računa brojeve — backend radi matematiku.
+// ================================================
+
+/**
+ * Calculate ATR (Average True Range) from candle data.
+ */
+function calculateATR(candles: Candle[], period: number = 14): number {
+  if (!candles || candles.length < 2) return 0;
+  const usableLength = Math.min(candles.length - 1, period);
+  if (usableLength < 1) return 0;
+  
+  const trueRanges: number[] = [];
+  for (let i = 1; i <= usableLength; i++) {
+    const high = candles[i].high;
+    const low = candles[i].low;
+    const prevClose = candles[i - 1].close;
+    const tr = Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose));
+    trueRanges.push(tr);
+  }
+  
+  if (trueRanges.length === 0) return 0;
+  return trueRanges.reduce((a, b) => a + b, 0) / trueRanges.length;
+}
+
+/**
+ * Calculate SL, TP, and position size in backend code.
+ * This is called AFTER the LLM approves a setup (setupData.status === 'approved').
+ *
+ * @param direction - BUY or SELL (from LLM)
+ * @param marketContext - Live market data with S/R levels, EMAs, ATR, etc.
+ * @param accountBalance - Real account balance from Capital.com
+ * @param riskPercent - User's configured risk per trade (e.g. 1.0 = 1%)
+ * @returns CalculatedLevels with all numeric values
+ */
+function calculateTradeLevels(
+  direction: 'BUY' | 'SELL',
+  marketContext: MarketContext,
+  accountBalance: number,
+  riskPercent: number
+): CalculatedLevels {
+  const currentPrice = marketContext.price?.mid || 0;
+  const currentBid = marketContext.price?.bid || 0;
+  const currentAsk = marketContext.price?.ask || 0;
+  const supportLevels = marketContext.supportLevels || [];
+  const resistanceLevels = marketContext.resistanceLevels || [];
+  const { candles } = marketContext;
+
+  // ---- 1. Calculate ATR for dynamic SL ----
+  const atr = calculateATR(candles);
+
+  // ---- 2. Calculate Stop Loss ----
+  let stopLoss: number;
+
+  if (direction === 'BUY') {
+    // For BUY: SL is below the nearest support level or 1.5× ATR below entry
+    const bestSupport = supportLevels.length > 0
+      ? Math.max(...supportLevels.filter(s => s < currentPrice))
+      : null;
+    
+    if (bestSupport && bestSupport > 0 && (currentPrice - bestSupport) / currentPrice < 0.02) {
+      // Use support level if it's within 2% of current price
+      stopLoss = bestSupport * 0.999; // Just below support to avoid wick hunting
+    } else if (atr > 0) {
+      // Fallback: 1.5× ATR below entry
+      stopLoss = currentBid - (atr * 1.5);
+    } else {
+      // Last resort: 0.5% below current price
+      stopLoss = currentBid * 0.995;
+    }
+  } else {
+    // For SELL: SL is above the nearest resistance level or 1.5× ATR above entry
+    const bestResistance = resistanceLevels.length > 0
+      ? Math.min(...resistanceLevels.filter(r => r > currentPrice))
+      : null;
+    
+    if (bestResistance && bestResistance > 0 && (bestResistance - currentPrice) / currentPrice < 0.02) {
+      stopLoss = bestResistance * 1.001; // Just above resistance
+    } else if (atr > 0) {
+      // Fallback: 1.5× ATR above entry
+      stopLoss = currentAsk + (atr * 1.5);
+    } else {
+      // Last resort: 0.5% above current price
+      stopLoss = currentAsk * 1.005;
+    }
+  }
+
+  // Round SL to appropriate decimals (4 decimal places for forex)
+  stopLoss = Math.round(stopLoss * 10000) / 10000;
+  // Ensure SL is positive and not absurd
+  if (stopLoss <= 0) stopLoss = direction === 'BUY' ? currentBid * 0.99 : currentAsk * 1.01;
+
+  // ---- 3. Calculate Take Profit (Fixed RRR 1:2) ----
+  const priceRisk = Math.abs(
+    direction === 'BUY' ? currentBid - stopLoss : stopLoss - currentAsk
+  );
+  const takeProfit = direction === 'BUY'
+    ? Math.round((currentBid + (priceRisk * 2)) * 10000) / 10000
+    : Math.round((currentAsk - (priceRisk * 2)) * 10000) / 10000;
+
+  const rMultiple = priceRisk > 0 ? 2.0 : 0; // Fixed 1:2 RRR
+
+  // ---- 4. Calculate Position Size (1% risk) ----
+  const riskAmount = accountBalance * (riskPercent / 100);
+  const calculatedSize = priceRisk > 0
+    ? Math.round((riskAmount / priceRisk) * 100) / 100
+    : 0;
+
+  // Cap to reasonable limits
+  const maxSize = 10; // demo-friendly limit
+  const finalSize = Math.min(calculatedSize, maxSize);
+  const actualRiskAmount = finalSize * priceRisk;
+  const actualRiskPercent = accountBalance > 0
+    ? (actualRiskAmount / accountBalance) * 100
+    : 0;
+
+  // ---- 5. Build entry zone ----
+  const entryZone = direction === 'BUY'
+    ? `${(currentBid * 0.999).toFixed(4)} - ${currentBid.toFixed(4)}`
+    : `${currentAsk.toFixed(4)} - ${(currentAsk * 1.001).toFixed(4)}`;
+
+  // ---- 6. Risk level assessment ----
+  const riskLevel: 'low' | 'medium' | 'high' = 
+    rMultiple >= 1.5 ? 'low' : 
+    rMultiple >= 1.0 ? 'medium' : 'high';
+
+  return {
+    entryZone,
+    stopLoss,
+    takeProfit,
+    rMultiple,
+    riskLevel,
+    suggestedSize: finalSize,
+    riskAmount: Math.round(actualRiskAmount * 100) / 100,
+    riskPercentOfAccount: Math.round(actualRiskPercent * 100) / 100,
+  };
 }
 
 /**
@@ -240,10 +426,12 @@ function parseLLMResponse(rawText: string): AgentResponse {
   }
 
   // Build the response with defaults for missing fields
+  // NOTE: calculatedRiskPercentage is no longer returned by the LLM.
+  // The backend now calculates all numeric values via calculateTradeLevels().
   return {
     analysis: parsed.analysis || 'Analysis complete.',
     setupValidity: parsed.setupValidity || null,
-    calculatedRiskPercentage: parsed.calculatedRiskPercentage ?? null,
+    calculatedRiskPercentage: null, // Backend handles this now
     technicalSummary: parsed.technicalSummary || null,
     mentorFeedback: parsed.mentorFeedback || null,
     actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
@@ -450,33 +638,25 @@ export async function analyzeWithAgent(
   // 8. Parse the response
   const response = parseLLMResponse(rawResponse);
 
-  // 9. If market analysis or setup evaluation, ensure setupData is present
-  // The frontend needs setupData to show evaluation info in chat or trade suggestion card
+  // 9. NOVA LOGIKA: Backend kalkulacija SL/TP/Size
+  // LLM je samo kvalitativni filter (DA/NE). Backend računa sve brojeve.
   if (intent.type === 'market_analysis' || intent.type === 'setup_evaluation') {
+    // Ako LLM nije vratio setupData, ali imamo market podatke, kreiramo ga
     if (!response.setupData && marketContext) {
-      // LLM didn't include setupData — build a smarter fallback using actual market data
+      const trend = marketContext.trend || 'neutral';
       const currentPrice = marketContext.price?.mid || 0;
-      const currentBid = marketContext.price?.bid || 0;
-      const currentAsk = marketContext.price?.ask || 0;
-
-      // Use actual support/resistance from market data if available
       const supportLevels = marketContext.supportLevels || [];
       const resistanceLevels = marketContext.resistanceLevels || [];
       const ema20 = marketContext.ema20;
       const ema50 = marketContext.ema50;
-      const vwap = marketContext.vwap;
       const rsi14 = marketContext.rsi14;
-      const trend = marketContext.trend || 'neutral';
 
-      // Detect if price is near a key level (within 0.15% of price)
+      // Detektuj da li je cena blizu ključnog nivoa
       const nearSupport = supportLevels.length > 0 && supportLevels.some((s: number) => Math.abs(currentPrice - s) / currentPrice < 0.0015);
       const nearResistance = resistanceLevels.length > 0 && resistanceLevels.some((r: number) => Math.abs(currentPrice - r) / currentPrice < 0.0015);
       const nearEma20 = ema20 ? Math.abs(currentPrice - ema20) / currentPrice < 0.0015 : false;
       const nearEma50 = ema50 ? Math.abs(currentPrice - ema50) / currentPrice < 0.0015 : false;
-      const nearVwap = vwap ? Math.abs(currentPrice - vwap) / currentPrice < 0.0015 : false;
-
-      // If price is near a key level, this is a potential setup
-      const hasKeyLevelTouch = nearSupport || nearResistance || nearEma20 || nearEma50 || nearVwap;
+      const hasKeyLevelTouch = nearSupport || nearResistance || nearEma20 || nearEma50;
       const rsiNeutral = rsi14 ? (rsi14 > 30 && rsi14 < 70) : true;
 
       let fallbackStatus: 'approved' | 'rejected' | 'pending';
@@ -489,51 +669,14 @@ export async function analyzeWithAgent(
         fallbackStatus = 'rejected';
         fallbackDirection = 'NEUTRAL';
       } else if (hasKeyLevelTouch && rsiNeutral && trend !== 'neutral') {
-        // Price is at a key level with reasonable RSI — THIS IS A VALID SETUP
-        // Changed from 'pending' to 'approved' so the frontend shows a trade card
         fallbackStatus = 'approved';
         fallbackDirection = trend === 'bullish' ? 'BUY' : 'SELL';
       } else if (hasKeyLevelTouch) {
-        // Price at a key level but RSI might be extreme — still mark as potential
         fallbackStatus = 'pending';
         fallbackDirection = trend === 'bullish' ? 'BUY' : trend === 'bearish' ? 'SELL' : 'NEUTRAL';
       } else {
         fallbackStatus = 'pending';
         fallbackDirection = 'NEUTRAL';
-      }
-
-      // Build realistic SL and TP based on actual market structure
-      let entryZone: string | undefined;
-      let stopLoss: string | undefined;
-      let takeProfit: string | undefined;
-      let rMultiple: number | undefined;
-
-      if (fallbackDirection === 'BUY') {
-        const slPrice = supportLevels.length > 0
-          ? supportLevels[0] * 0.999
-          : ema20 ? ema20 * 0.998
-          : currentPrice * 0.995;
-        const tpPrice = resistanceLevels.length > 0
-          ? resistanceLevels[resistanceLevels.length - 1]
-          : currentPrice * 1.008;
-
-        entryZone = `${(currentBid * 0.999).toFixed(4)} - ${currentBid.toFixed(4)}`;
-        stopLoss = slPrice.toFixed(4);
-        takeProfit = tpPrice.toFixed(4);
-        rMultiple = Math.abs(tpPrice - currentPrice) / Math.abs(currentPrice - slPrice);
-      } else if (fallbackDirection === 'SELL') {
-        const slPrice = resistanceLevels.length > 0
-          ? resistanceLevels[0] * 1.001
-          : ema20 ? ema20 * 1.002
-          : currentPrice * 1.005;
-        const tpPrice = supportLevels.length > 0
-          ? supportLevels[supportLevels.length - 1]
-          : currentPrice * 0.992;
-
-        entryZone = `${currentAsk.toFixed(4)} - ${(currentAsk * 1.001).toFixed(4)}`;
-        stopLoss = slPrice.toFixed(4);
-        takeProfit = tpPrice.toFixed(4);
-        rMultiple = Math.abs(currentPrice - tpPrice) / Math.abs(slPrice - currentPrice);
       }
 
       response.setupData = {
@@ -542,69 +685,36 @@ export async function analyzeWithAgent(
         timeframe: intent.timeframe || '4H',
         direction: fallbackDirection,
         status: fallbackStatus,
-        confidence: fallbackStatus === 'approved' ? 60 :
-                    (hasKeyLevelTouch && trend !== 'neutral' ? 40 : 0),
+        confidence: fallbackStatus === 'approved' ? 60 : (hasKeyLevelTouch ? 40 : 0),
         reasoning: response.technicalSummary || response.mentorFeedback || response.analysis?.substring(0, 200) || 'Analysis complete.',
-        riskLevel: rMultiple && rMultiple >= 1.5 ? 'low' : rMultiple && rMultiple >= 1 ? 'medium' : 'high',
-        entryZone,
-        stopLoss,
-        takeProfit,
-        rMultiple: rMultiple ? Math.round(rMultiple * 10) / 10 : undefined,
       };
     }
 
-    // If setupData exists but has no entryZone/stopLoss/takeProfit for an approved direction,
-    // fill in realistic values based on market data
+    // AKO JE SETUP ODOBREN I POSTOJE MARKET PODACI — BACKEND RAČUNA SL/TP/SIZE
     if (response.setupData &&
         response.setupData.status === 'approved' &&
         response.setupData.direction !== 'NEUTRAL' &&
-        (!response.setupData.entryZone || !response.setupData.stopLoss) &&
+        response.setupData.direction &&
         marketContext) {
 
-      const currentPrice = marketContext.price?.mid || 0;
-      const currentBid = marketContext.price?.bid || 0;
-      const currentAsk = marketContext.price?.ask || 0;
-      const supportLevels = marketContext.supportLevels || [];
-      const resistanceLevels = marketContext.resistanceLevels || [];
-      const ema20 = marketContext.ema20;
+      strapi.log.info(`[Agent] Setup approved by LLM. Backend calculating SL/TP/Size for ${response.setupData.direction} ${response.setupData.pair}`);
 
-      if (response.setupData.direction === 'BUY') {
-        const slPrice = supportLevels.length > 0
-          ? supportLevels[0] * 0.999
-          : ema20 ? ema20 * 0.998
-          : currentPrice * 0.995;
-        const tpPrice = resistanceLevels.length > 0
-          ? resistanceLevels[resistanceLevels.length - 1]
-          : currentPrice * 1.008;
+      // Backend izračunava SL, TP i veličinu pozicije
+      const levels = calculateTradeLevels(
+        response.setupData.direction,
+        marketContext as MarketContext,
+        context.accountBalance || 10000,
+        context.riskPercent || 1.0
+      );
 
-        response.setupData.entryZone = response.setupData.entryZone || `${(currentBid * 0.999).toFixed(4)} - ${currentBid.toFixed(4)}`;
-        response.setupData.stopLoss = response.setupData.stopLoss || slPrice.toFixed(4);
-        response.setupData.takeProfit = response.setupData.takeProfit || tpPrice.toFixed(4);
+      // Popuni setupData sa backend-izračunatim vrijednostima
+      response.setupData.entryZone = levels.entryZone;
+      response.setupData.stopLoss = String(levels.stopLoss);
+      response.setupData.takeProfit = String(levels.takeProfit);
+      response.setupData.rMultiple = levels.rMultiple;
+      response.setupData.riskLevel = levels.riskLevel;
 
-        const sl = parseFloat(response.setupData.stopLoss);
-        const tp = parseFloat(response.setupData.takeProfit);
-        if (sl > 0 && !response.setupData.rMultiple) {
-          response.setupData.rMultiple = Math.round(Math.abs(tp - currentPrice) / Math.abs(currentPrice - sl) * 10) / 10;
-        }
-      } else if (response.setupData.direction === 'SELL') {
-        const slPrice = resistanceLevels.length > 0
-          ? resistanceLevels[0] * 1.001
-          : ema20 ? ema20 * 1.002
-          : currentPrice * 1.005;
-        const tpPrice = supportLevels.length > 0
-          ? supportLevels[supportLevels.length - 1]
-          : currentPrice * 0.992;
-
-        response.setupData.entryZone = response.setupData.entryZone || `${currentAsk.toFixed(4)} - ${(currentAsk * 1.001).toFixed(4)}`;
-        response.setupData.stopLoss = response.setupData.stopLoss || slPrice.toFixed(4);
-        response.setupData.takeProfit = response.setupData.takeProfit || tpPrice.toFixed(4);
-
-        const sl = parseFloat(response.setupData.stopLoss);
-        const tp = parseFloat(response.setupData.takeProfit);
-        if (sl > 0 && !response.setupData.rMultiple) {
-          response.setupData.rMultiple = Math.round(Math.abs(currentPrice - tp) / Math.abs(sl - currentPrice) * 10) / 10;
-        }
-      }
+      strapi.log.info(`[Agent] Backend calculated levels: SL=${levels.stopLoss}, TP=${levels.takeProfit}, Size=${levels.suggestedSize}, RRR=1:${levels.rMultiple}`);
     }
 
     // Log what's being returned for debugging

@@ -18,6 +18,7 @@ export class Navbar implements OnInit, OnDestroy {
   @Input() title: string = '';
   mobileMenuOpen = false;
   isOwner: boolean = false;
+  showAiTraderLink: boolean = false;
   
   account_type: string = 'all';
   accountTypes: { value: string; label: string }[] = [
@@ -37,8 +38,17 @@ export class Navbar implements OnInit, OnDestroy {
 
   ngOnInit() {
     this.isOwner = this.authService.isOwner();
+    this.showAiTraderLink = this.authService.hasAiTraderAccess();
 
-    // Pretplatimo se na account_type Observable da automatski primamo promene
+    // Listen for AI Trader access changes
+    this.authService.aiTraderAccess$.subscribe(
+      (hasAccess) => {
+        this.showAiTraderLink = hasAccess;
+        this.cdr.detectChanges();
+      }
+    );
+
+    // Listen for account_type changes
     this.accountTypeSubscription = this.authService.accountType$.subscribe(
       (accountType) => {
         this.account_type = accountType;

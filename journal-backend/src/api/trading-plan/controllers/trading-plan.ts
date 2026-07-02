@@ -1,5 +1,75 @@
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 
+/**
+ * Helper: validira da li strategija ima validnu zonu.
+ */
+function validateStrategyZones(strategies: any[]): string[] {
+  const errors: string[] = [];
+  if (!Array.isArray(strategies)) return errors;
+
+  for (const s of strategies) {
+    if (!s || s.active === false) continue;
+
+    // Ako strategija ima strukturirana polja, validiraj ih
+    if (s.entryZoneMin !== undefined || s.entryZoneMax !== undefined) {
+      if (s.entryZoneMin === undefined || s.entryZoneMax === undefined) {
+        errors.push(`Strategija "${s.title || 'untitled'}": morate uneti i entryZoneMin i entryZoneMax`);
+        continue;
+      }
+      if (typeof s.entryZoneMin !== 'number' || typeof s.entryZoneMax !== 'number') {
+        errors.push(`Strategija "${s.title || 'untitled'}": entryZoneMin i entryZoneMax moraju biti brojevi`);
+        continue;
+      }
+      // Dozvoljen bilo koji redosled — backend sam odredjuje support/resistance
+      // i smer zone (BUY ako je min<max, SELL ako je min>max)
+    }
+
+    // Validiraj pairs
+    if (s.pairs && Array.isArray(s.pairs)) {
+      const validPairs = ['EUR/USD', 'GBP/USD', 'XAU/USD', 'USD/JPY'];
+      for (const pair of s.pairs) {
+        const normalized = pair.trim().toUpperCase().replace('/', '');
+        const valid = validPairs.some(vp => vp.replace('/', '') === normalized);
+        if (!valid) {
+          errors.push(`Strategija "${s.title || 'untitled'}": nepoznat pair "${pair}". Podržani: ${validPairs.join(', ')}`);
+        }
+      }
+    }
+
+    // Validiraj timeframe — samo proveri da li je poznat format
+    if (s.timeframe) {
+      const validTimeframes = ['5m', '15m', '1H', '4H', '1D'];
+      if (!validTimeframes.includes(s.timeframe)) {
+        errors.push(`Strategija "${s.title || 'untitled'}": nevalidan timeframe "${s.timeframe}". Podržani: ${validTimeframes.join(', ')}`);
+      }
+    }
+
+    // Validiraj riskPercent
+    if (s.riskPercent !== undefined) {
+      if (typeof s.riskPercent !== 'number' || s.riskPercent <= 0 || s.riskPercent > 100) {
+        errors.push(`Strategija "${s.title || 'untitled'}": riskPercent mora biti broj između 0.1 i 100`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * Helper: Osveži zone u Price Engine-u nakon promene trading plana.
+ */
+async function refreshZonesAfterSave(strapi: any, userId: number): Promise<void> {
+  try {
+    const priceEngine = (strapi as any).priceEngine;
+    if (priceEngine && typeof priceEngine.refreshUserZones === 'function') {
+      await priceEngine.refreshUserZones(strapi, userId);
+      strapi.log.info(`[TradingPlan] Refreshed active zones for user ${userId}`);
+    }
+  } catch (err: any) {
+    strapi.log.warn(`[TradingPlan] Could not refresh zones for user ${userId}: ${err.message}`);
+  }
+}
+
 export default {
   /**
    * GET /api/trading-plan/mine
@@ -78,6 +148,19 @@ export default {
         numericId = userByDocId.id;
       }
 
+      // ============================================
+      // VALIDACIJA ZONA PRE ČUVANJA
+      // ============================================
+      if (strategies) {
+        const validationErrors = validateStrategyZones(strategies);
+        if (validationErrors.length > 0) {
+          return ctx.badRequest({
+            message: 'Greške u validaciji strategija',
+            errors: validationErrors,
+          });
+        }
+      }
+
       // Get existing plan and merge
       const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
         where: { id: numericId }
@@ -98,6 +181,13 @@ export default {
       await strapi.db.query('plugin::users-permissions.user').update({
         where: { id: numericId },
         data: { trading_plan: updatedPlan },
+      });
+
+      // ============================================
+      // OSVEŽI ZONE U PRICE ENGINE-U (fire-and-forget)
+      // ============================================
+      refreshZonesAfterSave(strapi, numericId).catch((err: any) => {
+        strapi.log.warn(`[TradingPlan] Background zone refresh failed: ${err.message}`);
       });
 
       return {
@@ -167,6 +257,11 @@ export default {
         ? plan.strategies.map((s, i) => {
             let text = `  ${i + 1}. "${s.title || 'Untitled'}"`;
             if (s.description) text += `\n     Description: ${s.description}`;
+            if (s.pairs && s.pairs.length) text += `\n     Pairs: ${s.pairs.join(', ')}`;
+            if (s.entryZoneMin !== undefined) text += `\n     Entry Zone: ${s.entryZoneMin} - ${s.entryZoneMax}`;
+            if (s.timeframe) text += `\n     Timeframe: ${s.timeframe}`;
+            if (s.riskPercent) text += `\n     Risk: ${s.riskPercent}%`;
+            if (s.autoExecute !== undefined) text += `\n     Auto-execute: ${s.autoExecute ? 'YES' : 'NO'}`;
             if (s.tagIds?.length && plan.tags?.length) {
               const tagNames = s.tagIds
                 .map(id => plan.tags.find(t => (t.id === id || t.name === id)))

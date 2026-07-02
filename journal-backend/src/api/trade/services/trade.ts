@@ -11,6 +11,11 @@ const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
 
 /**
+ * Import the AI review service for post-trade analysis.
+ * This is imported lazily (within the function) to avoid circular dependencies.
+ */
+
+/**
  * Authenticate with Capital.com using environment-specific URL.
  */
 async function authenticate(strapi, credentials, baseUrl) {
@@ -136,9 +141,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         const auth = await authenticate(strapi, credentials, baseUrl);
         const apiClient = createApiClient(auth, credentials, baseUrl);
 
+        // Look back 7 days initially to catch older manually placed trades.
+        // Once the initial backfill is done, subsequent runs will keep syncing
+        // the last 7 days, so no trade closed within the past week should be missed.
         const toDate = new Date();
         const fromDate = new Date();
-        fromDate.setDate(fromDate.getDate() - 3);
+        fromDate.setDate(fromDate.getDate() - 7);
 
         const formatDate = (date) => date.toISOString().split('.')[0];
 
@@ -393,6 +401,23 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 });
                 strapi.log.info(`[Sync] ✅ Updated trade #${matchedLocalTrade.id} (${trans.instrumentName}): status=closed, exit_price=${tradeUpdateData.exit_price}, profit_loss=${tradeUpdateData.profit_loss}, close_reason=${tradeUpdateData.close_reason}, external_id=${transReference}`);
 
+                // ✅ AI REVIEW: Analiziraj zatvoreni trade
+                try {
+                    const { reviewClosedTrade } = require('../../../services/ai-review');
+                    // Fetch the full updated trade record to get all fields
+                    const updatedTrade = await strapi.db.query('api::trade.trade').findOne({
+                        where: { id: matchedLocalTrade.id },
+                    });
+                    if (updatedTrade) {
+                        // Do not await — fire and forget to avoid blocking the sync loop
+                        reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id).catch(
+                            (err: any) => strapi.log.warn(`[AI Review] Background review failed for trade #${updatedTrade.id}: ${err.message}`)
+                        );
+                    }
+                } catch (reviewErr: any) {
+                    strapi.log.warn(`[AI Review] Could not start review for trade #${matchedLocalTrade.id}: ${reviewErr.message}`);
+                }
+
                 // Remove from openSystemTrades so we don't try to match it again
                 const idx = openSystemTrades.findIndex(t => t.id === matchedLocalTrade.id);
                 if (idx >= 0) openSystemTrades.splice(idx, 1);
@@ -411,9 +436,19 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
             let closeReason = trans.note;
 
+            // Map Capital.com epic format (e.g., "EURUSD", "GOLD") to pair format (e.g., "EUR/USD", "XAU/USD")
+            // so that manually executed trades display consistently with AI Monitor/AI Trader trades.
+            const epicToPair: Record<string, string> = {
+                'EURUSD': 'EUR/USD',
+                'GBPUSD': 'GBP/USD',
+                'GOLD': 'XAU/USD',
+                'USDJPY': 'USD/JPY',
+            };
+            const pairName = epicToPair[trans.instrumentName] || trans.instrumentName;
+
             let tradeData: any = {
                 external_id: transReference,
-                instrument_name: trans.instrumentName,
+                instrument_name: pairName,
                 profit_loss: parseFloat(trans.size),
                 currency: trans.currency,
                 close_reason: closeReason,
@@ -504,8 +539,21 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 continue; 
             }
 
-            await strapi.entityService.create('api::trade.trade', { data: tradeData });
-            strapi.log.info(`Saved ${accountType} trade ${trans.reference} for ${user.username}`);
+            const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
+            strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);
+
+            // ✅ AI REVIEW: Analiziraj novi zatvoreni trade
+            try {
+                const { reviewClosedTrade } = require('../../../services/ai-review');
+                if (newTrade) {
+                    // Do not await — fire and forget
+                    reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id).catch(
+                        (err: any) => strapi.log.warn(`[AI Review] Background review failed for new trade #${newTrade.id}: ${err.message}`)
+                    );
+                }
+            } catch (reviewErr: any) {
+                strapi.log.warn(`[AI Review] Could not start review for new trade #${(newTrade as any)?.id || 'unknown'}: ${reviewErr.message}`);
+            }
         }
     }
 }));

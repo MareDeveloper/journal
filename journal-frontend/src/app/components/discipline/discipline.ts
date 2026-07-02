@@ -4,6 +4,7 @@ import { RouterModule } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Navbar } from '../navbar/navbar';
 import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnalysis } from '../../core/services/trading-plan.service';
+import { AiMonitorService } from '../../core/services/ai-monitor.service';
 
 @Component({
   selector: 'app-discipline',
@@ -36,6 +37,26 @@ export class Discipline implements OnInit {
   strategyFormImageUrl: string | null = null;
   strategyFormImageId: number | null = null;
 
+  // Entry zone fields (opciono — ako su prazni, strategija je samo opisna)
+  strategyFormEntryZoneMin: number | null = null;
+  strategyFormEntryZoneMax: number | null = null;
+
+  // Timeframe
+  strategyFormTimeframe: string = '15m';
+  readonly timeframeOptions: { value: string; label: string }[] = [
+    { value: '5m', label: '5 minutes (scalping)' },
+    { value: '15m', label: '15 minutes (intraday)' },
+    { value: '1H', label: '1 hour (swing)' },
+    { value: '4H', label: '4 hours (swing)' },
+    { value: '1D', label: '1 day (position)' },
+  ];
+
+  // Pair selection
+  strategyFormPairs: string[] = [];
+  /** Parovi koje je korisnik selektovao u Settings strani (učitava se na otvaranju forme) */
+  availablePairs: string[] = [];
+  strategyFormPairInput: string = '';
+
   // Upload state
   isUploading: boolean = false;
   uploadError: string | null = null;
@@ -53,6 +74,7 @@ export class Discipline implements OnInit {
 
   constructor(
     private planService: TradingPlanService,
+    private aiMonitorService: AiMonitorService,
     private cdr: ChangeDetectorRef
   ) {}
 
@@ -166,8 +188,14 @@ export class Discipline implements OnInit {
     this.strategyFormImagePreview = null;
     this.strategyFormImageUrl = null;
     this.strategyFormImageId = null;
+    this.strategyFormEntryZoneMin = null;
+    this.strategyFormEntryZoneMax = null;
+    this.strategyFormTimeframe = '15m';
+    this.strategyFormPairs = [];
+    this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
+    this.loadAvailablePairs();
   }
 
   openEditStrategyForm(strategy: Strategy) {
@@ -179,8 +207,14 @@ export class Discipline implements OnInit {
     this.strategyFormImagePreview = null;
     this.strategyFormImageUrl = strategy.imageUrl || null;
     this.strategyFormImageId = strategy.imageId || null;
+    this.strategyFormEntryZoneMin = strategy.entryZoneMin ?? null;
+    this.strategyFormEntryZoneMax = strategy.entryZoneMax ?? null;
+    this.strategyFormPairs = strategy.pairs ? [...strategy.pairs] : [];
+    this.strategyFormTimeframe = strategy.timeframe || '15m';
+    this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
+    this.loadAvailablePairs();
   }
 
   closeStrategyForm() {
@@ -188,6 +222,11 @@ export class Discipline implements OnInit {
     this.editingStrategy = null;
     this.strategyFormFile = null;
     this.strategyFormImagePreview = null;
+    this.strategyFormEntryZoneMin = null;
+    this.strategyFormEntryZoneMax = null;
+    this.strategyFormTimeframe = '15m';
+    this.strategyFormPairs = [];
+    this.strategyFormPairInput = '';
     this.uploadError = null;
   }
 
@@ -248,6 +287,10 @@ export class Discipline implements OnInit {
               tagIds: this.strategyFormTagIds,
               imageUrl: imageUrl || this.strategyFormImageUrl || undefined,
               imageId: imageId || this.strategyFormImageId || undefined,
+              pairs: this.strategyFormPairs.length > 0 ? this.strategyFormPairs : undefined,
+              timeframe: this.strategyFormTimeframe,
+              entryZoneMin: this.strategyFormEntryZoneMin ?? undefined,
+              entryZoneMax: this.strategyFormEntryZoneMax ?? undefined,
             };
           }
         } else {
@@ -260,6 +303,10 @@ export class Discipline implements OnInit {
             imageUrl: imageUrl || undefined,
             imageId: imageId || undefined,
             active: true,
+            pairs: this.strategyFormPairs.length > 0 ? this.strategyFormPairs : undefined,
+            timeframe: this.strategyFormTimeframe,
+            entryZoneMin: this.strategyFormEntryZoneMin ?? undefined,
+            entryZoneMax: this.strategyFormEntryZoneMax ?? undefined,
           });
         }
 
@@ -317,6 +364,42 @@ export class Discipline implements OnInit {
     } else {
       this.strategyFormTagIds.push(tagId);
     }
+  }
+
+  // ============================================================
+  // PAIR SELECTION ZA STRATEGIJU
+  // ============================================================
+  addPair() {
+    const pair = this.strategyFormPairInput.trim().toUpperCase();
+    const clean = pair.replace(/\//g, '');
+    if (!pair || !this.availablePairs.some(p => p.replace(/\//g, '') === clean)) return;
+
+    const normalized = this.availablePairs.find(p => p.replace(/\//g, '') === clean);
+    if (!normalized || this.strategyFormPairs.includes(normalized)) return;
+
+    this.strategyFormPairs.push(normalized);
+    this.strategyFormPairInput = '';
+  }
+
+  removePair(pair: string) {
+    const idx = this.strategyFormPairs.indexOf(pair);
+    if (idx >= 0) this.strategyFormPairs.splice(idx, 1);
+  }
+
+  get filteredAvailablePairs(): string[] {
+    return this.availablePairs.filter(p => !this.strategyFormPairs.includes(p));
+  }
+
+  /** Učitaj parove koje je korisnik selektovao u Settings strani */
+  private loadAvailablePairs() {
+    this.aiMonitorService.getSettings().subscribe({
+      next: (res) => {
+        this.availablePairs = res.data.pairs || [];
+      },
+      error: () => {
+        this.availablePairs = [];
+      },
+    });
   }
 
   // ============================================================

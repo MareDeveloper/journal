@@ -128,6 +128,12 @@ export class AiTrader implements OnInit, OnDestroy {
   ngOnInit() {
     this.isOwner = this.authService.isOwner();
 
+    // Check if user has AI Trader access (owner always has access)
+    if (!this.authService.hasAiTraderAccess()) {
+      this.errorMessage = 'You do not have access to the AI Trader. Contact the app owner to request access.';
+      return;
+    }
+
     // Load settings first — they contain the environment (demo/real)
     // Account info and positions are loaded after settings are received
     this.loadUserSettings();
@@ -379,9 +385,11 @@ export class AiTrader implements OnInit, OnDestroy {
 
   /**
    * Build a suggested trade from an AI Monitor alert (from notification bell)
+   * Uses the position size pre-calculated by the backend based on the user's risk %.
    */
   buildSuggestedTradeFromAlert(alert: MonitorAlert) {
-    const balance = this.accountInfo?.balance || 10000;
+    const balance = this.accountInfo?.balance || alert.accountBalance || 10000;
+    const riskPercentSetting = alert.riskPercent || this.settings.riskPercent;
 
     const entryParts = alert.entryZone.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
     const entryPrice = entryParts[0] || 0;
@@ -397,20 +405,42 @@ export class AiTrader implements OnInit, OnDestroy {
       return;
     }
 
-    // Calculate position size based on risk %
-    const riskPercent = this.settings.riskPercent / 100;
-    const riskAmount = balance * riskPercent;
-    const priceRisk = Math.abs(entryPrice - sl);
-    const calculatedSize = priceRisk > 0 
-      ? Math.round((riskAmount / priceRisk) * 100) / 100 
-      : 0;
-
+    // Maximum allowed position size based on account environment.
+    // Demo accounts allow larger sizes for testing; real accounts are more conservative.
+    // This prevents absurd sizes from the backend's theoretical calculation
+    // (which doesn't account for market entry price drift).
     const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
-    const finalSize = Math.min(calculatedSize, maxSize);
-    const actualRiskAmount = finalSize * priceRisk;
-    const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
 
-    // Estimate R:R
+    // Use the backend-calculated suggestedSize if available, otherwise calculate here
+    let calculatedSize = alert.suggestedSize || 0;
+    let actualRiskAmount = alert.riskAmount || 0;
+    let actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+
+    // Fallback calculation if backend didn't provide the values (legacy alerts)
+    if (calculatedSize <= 0) {
+      const riskDec = riskPercentSetting / 100;
+      const riskAmount = balance * riskDec;
+      const priceRisk = Math.abs(entryPrice - sl);
+      calculatedSize = priceRisk > 0 
+        ? Math.round((riskAmount / priceRisk) * 100) / 100 
+        : 0;
+      actualRiskAmount = calculatedSize * priceRisk;
+      actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+    }
+
+    // ALWAYS apply the maxSize cap, even when suggestedSize came from the backend.
+    // The backend calculates suggestedSize based on the theoretical entry price
+    // from the AI analysis (e.g. 1.1362), but the actual market entry can differ.
+    // Without this cap, absurd sizes like 100 lots can be sent to Capital.com.
+    if (calculatedSize > maxSize) {
+      const priceRisk = Math.abs(entryPrice - sl);
+      calculatedSize = maxSize;
+      actualRiskAmount = calculatedSize * priceRisk;
+      actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+    }
+
+    // Estimate R:R using the theoretical entry (from analysis)
+    const priceRisk = Math.abs(entryPrice - sl);
     const rMultiple = priceRisk > 0 ? Math.abs(tp - entryPrice) / priceRisk : 0;
 
     // Auto-select the pair and timeframe for the chart
@@ -427,7 +457,7 @@ export class AiTrader implements OnInit, OnDestroy {
       riskLevel: rMultiple >= 1.5 ? 'low' : rMultiple >= 1 ? 'medium' : 'high',
       rMultiple: Math.round(rMultiple * 10) / 10,
       reasoning: alert.reasoning || '',
-      calculatedSize: finalSize,
+      calculatedSize: calculatedSize,
       calculatedRiskAmount: Math.round(actualRiskAmount * 100) / 100,
       riskPercentOfAccount: Math.round(actualRiskPercent * 100) / 100,
     };
@@ -438,13 +468,16 @@ export class AiTrader implements OnInit, OnDestroy {
     // Add a chat message about the alert
     this.chatMessages.push({
       role: 'mentor',
-      text: `📡 **AI Monitor Alert** — ${alert.pair} (${alert.timeframe})\n\n${alert.reasoning}\n\nReview the trade card below and execute if it aligns with your strategy.`,
+      text: `📡 **AI Monitor Alert** — ${alert.pair} (${alert.timeframe})\n\n${alert.reasoning}\n\n💡 Preporučena veličina: **${calculatedSize}** (rizik: ~\$${Math.round(actualRiskAmount)} / ${actualRiskPercent.toFixed(1)}% balansa)\n\nReview the trade card below and execute if it aligns with your strategy.`,
     });
   }
 
   /**
    * Build a suggested trade from the AI's setup evaluation
    * Only called when setupData.status === 'approved'
+   * 
+   * NOVO: Backend računa SL, TP i veličinu pozicije.
+   * Frontend samo koristi te vrijednosti, ne računa ih ponovo.
    */
   buildSuggestedTrade(response: AgentResponse) {
     const setup = response.setupData!;
@@ -459,9 +492,7 @@ export class AiTrader implements OnInit, OnDestroy {
 
     if (!entryPrice || !sl || !tp) return;
 
-    // Use the direction from the AI's evaluation, or infer from SL/TP
-    // For SELL: SL > entry > TP (sell high, buy back lower)
-    // For BUY:  TP > entry > SL (buy low, sell higher)
+    // Use the direction from the AI's evaluation
     let direction: 'BUY' | 'SELL';
     if (setup.direction === 'BUY' || setup.direction === 'SELL') {
       direction = setup.direction;
@@ -470,21 +501,40 @@ export class AiTrader implements OnInit, OnDestroy {
       direction = tp > sl ? 'BUY' : 'SELL';
     }
 
-    // Calculate position size based on risk %
-    const riskPercent = this.settings.riskPercent / 100;
-    const riskAmount = balance * riskPercent;
-    const priceRisk = Math.abs(entryPrice - sl);
-    const calculatedSize = priceRisk > 0 
-      ? Math.round((riskAmount / priceRisk) * 100) / 100 
+    // NOVO: Koristi backend-izračunatu veličinu pozicije ako postoji
+    // Backend računa size na osnovu 1% risk-a, ATR-a i S/R nivoa
+    const calculatedSize = setup.suggestedSize && setup.suggestedSize > 0
+      ? setup.suggestedSize
       : 0;
 
-    // Cap size to reasonable limits
-    const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
-    const finalSize = Math.min(calculatedSize, maxSize);
+    // Ako backend nije vratio size (stari format), izračunaj ga na frontendu
+    let finalSize = calculatedSize;
+    let actualRiskAmount: number;
+    let actualRiskPercent: number;
 
-    // Actual risk with calculated size
-    const actualRiskAmount = finalSize * priceRisk;
-    const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+    if (calculatedSize > 0) {
+      // Backend je već izračunao — koristi njegove vrijednosti
+      const priceRisk = Math.abs(entryPrice - sl);
+      actualRiskAmount = setup.riskAmount && setup.riskAmount > 0
+        ? setup.riskAmount
+        : finalSize * priceRisk;
+      actualRiskPercent = setup.riskPercentOfAccount && setup.riskPercentOfAccount > 0
+        ? setup.riskPercentOfAccount
+        : balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+    } else {
+      // Fallback: frontend računa (samo za kompatibilnost sa starim formatom)
+      const riskPercent = this.settings.riskPercent / 100;
+      const riskAmount = balance * riskPercent;
+      const priceRisk = Math.abs(entryPrice - sl);
+      finalSize = priceRisk > 0 
+        ? Math.round((riskAmount / priceRisk) * 100) / 100 
+        : 0;
+
+      const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
+      finalSize = Math.min(finalSize, maxSize);
+      actualRiskAmount = finalSize * priceRisk;
+      actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+    }
 
     this.suggestedTrade = {
       pair: setup.pair,

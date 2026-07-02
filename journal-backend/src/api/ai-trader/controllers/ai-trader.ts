@@ -9,6 +9,36 @@ const DEFAULT_PAIRS = [
   { epic: 'GOLD', name: 'XAU/USD', category: 'commodities' },
 ];
 
+/**
+ * Check if a user has AI Trader access.
+ * The owner (JOURNAL_USER_EMAIL) always has access.
+ * Other users must be in the owner's ai_trader_access_users list.
+ */
+async function hasAiTraderAccess(strapi, userId) {
+  const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+    where: { id: userId },
+  });
+  if (!dbUser) return false;
+
+  const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+  if (!ownerEmail) return false;
+
+  // Owner always has access
+  if (dbUser.email === ownerEmail) return true;
+
+  // Check if user is in the owner's access list
+  try {
+    const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { email: ownerEmail },
+    });
+    if (!ownerUser) return false;
+    const accessUsers = ownerUser.ai_trader_access_users || [];
+    return accessUsers.includes(userId);
+  } catch (e) {
+    return false;
+  }
+}
+
 export default ({ strapi }) => ({
   /**
    * GET /api/ai-trader/account-info
@@ -24,6 +54,11 @@ export default ({ strapi }) => ({
 
     try {
       const userId = await resolveUserId(strapi, user);
+
+      // Check AI Trader access
+      if (!(await hasAiTraderAccess(strapi, userId))) {
+        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      }
 
       const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
 
@@ -56,6 +91,11 @@ export default ({ strapi }) => ({
 
     try {
       const userId = await resolveUserId(strapi, user);
+
+      // Check AI Trader access
+      if (!(await hasAiTraderAccess(strapi, userId))) {
+        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      }
 
       const { pair, direction, size, entryPrice, stopLoss, takeProfit, environment } = ctx.request.body;
 
@@ -153,6 +193,11 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
+      // Check AI Trader access
+      if (!(await hasAiTraderAccess(strapi, userId))) {
+        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      }
+
       const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
 
       const openPositions = await getOpenPositions(strapi, userId, environment);
@@ -182,6 +227,11 @@ export default ({ strapi }) => ({
 
     try {
       const userId = await resolveUserId(strapi, user);
+
+      // Check AI Trader access
+      if (!(await hasAiTraderAccess(strapi, userId))) {
+        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      }
 
       const { positionId } = ctx.params;
       const { environment } = ctx.request.body || {};
@@ -320,6 +370,11 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
+      // Check AI Trader access
+      if (!(await hasAiTraderAccess(strapi, userId))) {
+        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      }
+
       const { positionId } = ctx.params;
       const { stopLoss, takeProfit, environment } = ctx.request.body;
 
@@ -367,6 +422,11 @@ export default ({ strapi }) => ({
 
     try {
       const userId = await resolveUserId(strapi, user);
+
+      // Check AI Trader access
+      if (!(await hasAiTraderAccess(strapi, userId))) {
+        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      }
 
       const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
       const search = (ctx.query.search || '').toLowerCase();

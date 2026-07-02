@@ -127,8 +127,8 @@
 
                 <div class="setting-divider"></div>
 
-                <h2 class="section-title">Auto-Execute Permissions</h2>
-                <p class="section-desc">Manage which users can have their AI Monitor alerts automatically executed. When enabled, if a user doesn't respond to an alert within 1 minute, the trade will be executed automatically using their AI Trader settings.</p>
+                <h2 class="section-title">User Permissions</h2>
+                <p class="section-desc">Manage which users have AI Monitor auto-execute and AI Trader page access. Auto-execute will automatically execute a trade if the user doesn't respond to an alert within 1 minute. AI Trader access grants the user the ability to use the AI Trader page.</p>
 
                 <div class="setting-group">
                     <div class="input-row">
@@ -142,23 +142,57 @@
                         <span>{{ usersError }}</span>
                     </div>
 
-                    <div *ngIf="allUsers.length > 0" class="users-list">
-                        <div class="user-item" *ngFor="let user of allUsers">
-                            <div class="user-info">
-                                <span class="user-username">{{ user.username || 'N/A' }}</span>
-                                <span class="user-email">{{ user.email }}</span>
-                            </div>
-                            <label class="toggle-switch">
-                                <input type="checkbox" 
-                                       [checked]="isAutoExecuteEnabled(user)"
-                                       (change)="toggleUserAutoExecute(user, $event)">
-                                <span class="slider"></span>
-                            </label>
+                    <div *ngIf="allUsers.length > 0" class="users-table-wrapper">
+                        <table class="users-table">
+                            <thead>
+                                <tr>
+                                    <th>User</th>
+                                    <th>Email</th>
+                                    <th>Auto-Execute</th>
+                                    <th>AI Trader Access</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr *ngFor="let user of paginatedUsers">
+                                    <td class="user-cell-username">{{ user.username || 'N/A' }}</td>
+                                    <td class="user-cell-email">{{ user.email }}</td>
+                                    <td class="user-cell-toggle">
+                                        <label class="toggle-switch">
+                                            <input type="checkbox" 
+                                                   [checked]="isAutoExecuteEnabled(user)"
+                                                   (change)="toggleUserAutoExecute(user, $event)">
+                                            <span class="slider"></span>
+                                        </label>
+                                    </td>
+                                    <td class="user-cell-toggle">
+                                        <label class="toggle-switch">
+                                            <input type="checkbox" 
+                                                   [checked]="isAiTraderAccessEnabled(user)"
+                                                   (change)="toggleUserAiTraderAccess(user, $event)">
+                                            <span class="slider"></span>
+                                        </label>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+
+                        <!-- Pagination -->
+                        <div class="pagination-controls" *ngIf="usersTotalPages > 1">
+                            <button class="pagination-btn" (click)="prevUsersPage()" [disabled]="usersPage <= 1">
+                                &laquo; Prev
+                            </button>
+                            <span class="pagination-info">
+                                Page {{ usersPage }} of {{ usersTotalPages }}
+                                ({{ allUsers.length }} users)
+                            </span>
+                            <button class="pagination-btn" (click)="nextUsersPage()" [disabled]="usersPage >= usersTotalPages">
+                                Next &raquo;
+                            </button>
                         </div>
                     </div>
 
                     <div *ngIf="!loadingUsers && allUsers.length === 0" class="pairs-item-empty">
-                        <span>Click "Load Users" to manage auto-execute permissions.</span>
+                        <span>Click "Load Users" to manage user permissions.</span>
                     </div>
                 </div>
             </section>
@@ -208,20 +242,6 @@
                     </div>
 
                     <ng-container *ngIf="monitorSettings.enabled">
-                        <div class="input-row">
-                            <label>Check Interval (minutes)</label>
-                            <select [(ngModel)]="monitorSettings.interval" class="settings-input">
-                                <option [value]="5">Every 5 minutes</option>
-                                <option [value]="15">Every 15 minutes</option>
-                                <option [value]="30">Every 30 minutes</option>
-                                <option [value]="60">Every hour</option>
-                                <option [value]="240">Every 4 hours</option>
-                                <option [value]="480">Every 8 hours</option>
-                                <option [value]="1440">Once per day</option>
-                            </select>
-                            <p class="input-hint">How often the AI checks for new setups. Shorter intervals use more API credits.</p>
-                        </div>
-
                         <div class="input-row">
                             <label>Pairs to Monitor</label>
 
@@ -302,18 +322,6 @@
                             <p class="input-hint">Select which pairs the AI should monitor for trade setups. Click "Add Pair" to browse all available instruments from your broker.</p>
                         </div>
 
-                        <div class="input-row">
-                            <label>Timeframe</label>
-                            <select [(ngModel)]="monitorSettings.timeframe" class="settings-input">
-                                <option value="5m">5 minutes (scalping)</option>
-                                <option value="15m">15 minutes (intraday)</option>
-                                <option value="1H">1 hour (swing)</option>
-                                <option value="4H">4 hours (swing)</option>
-                                <option value="1D">1 day (position)</option>
-                            </select>
-                            <p class="input-hint">The timeframe the AI uses to analyze the markets.</p>
-                        </div>
-
                         <div class="setting-row">
                             <div class="setting-info">
                                 <p class="setting-label">Sound Alerts</p>
@@ -338,6 +346,19 @@
                         <span *ngIf="saveTradingStatus === 'success'">✓ Settings saved successfully!</span>
                         <span *ngIf="saveTradingStatus === 'error'">✗ Failed to save settings.</span>
                     </span>
+                </div>
+
+                <div class="setting-divider"></div>
+
+                <div class="documents-link-section">
+                    <h3 class="subsection-title">Application Documentation</h3>
+                    <p class="section-desc">View the complete documentation for all application pages and their features.</p>
+                    <a routerLink="/documents" class="documents-link-btn">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="currentColor" viewBox="0 0 256 256">
+                            <path d="M216,40H40A16,16,0,0,0,24,56V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V56A16,16,0,0,0,216,40Zm0,160H40V56H216V200ZM88,96a8,8,0,0,1,8-8h64a8,8,0,0,1,0,16H96A8,8,0,0,1,88,96Zm0,32a8,8,0,0,1,8-8h64a8,8,0,0,1,0,16H96A8,8,0,0,1,96,128Zm0,32a8,8,0,0,1,8-8h32a8,8,0,0,1,0,16H96A8,8,0,0,1,88,160Z"></path>
+                        </svg>
+                        View Documentation
+                    </a>
                 </div>
             </section>
 

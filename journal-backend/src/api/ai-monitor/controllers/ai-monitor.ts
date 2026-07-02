@@ -22,7 +22,6 @@ export default ({ strapi }: { strapi: any }) => ({
         pairs: dbUser.ai_monitor_pairs || [],
         timeframe: dbUser.ai_monitor_timeframe || '15m',
         soundEnabled: dbUser.ai_monitor_sound !== false,
-        onlyApproved: dbUser.ai_monitor_only_approved !== false,
       },
     };
   },
@@ -32,7 +31,7 @@ export default ({ strapi }: { strapi: any }) => ({
     if (!user) return ctx.unauthorized();
 
     const userId = await resolveNumericId(strapi, user.id);
-    const { enabled, interval, pairs, timeframe, soundEnabled, onlyApproved } = ctx.request.body;
+    const { enabled, interval, pairs, timeframe, soundEnabled } = ctx.request.body;
 
     const updateData: Record<string, any> = {};
     if (enabled !== undefined) updateData.ai_monitor_enabled = enabled;
@@ -40,7 +39,6 @@ export default ({ strapi }: { strapi: any }) => ({
     if (pairs !== undefined) updateData.ai_monitor_pairs = pairs;
     if (timeframe !== undefined) updateData.ai_monitor_timeframe = timeframe;
     if (soundEnabled !== undefined) updateData.ai_monitor_sound = soundEnabled;
-    if (onlyApproved !== undefined) updateData.ai_monitor_only_approved = onlyApproved;
 
     await strapi.db.query('plugin::users-permissions.user').update({
       where: { id: userId },
@@ -56,13 +54,6 @@ export default ({ strapi }: { strapi: any }) => ({
 
     const userId = await resolveNumericId(strapi, user.id);
 
-    const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
-      where: { id: userId },
-    });
-    const onlyApproved = dbUser?.ai_monitor_only_approved !== false;
-
-    strapi.log.info(`[AI Monitor] 📋 getAlerts called for user ${userId}, onlyApproved=${onlyApproved}`);
-
     const pending = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
       where: { user: userId, status: 'pending_review' },
       orderBy: { createdAt: 'desc' },
@@ -74,42 +65,7 @@ export default ({ strapi }: { strapi: any }) => ({
       limit: 50,
     });
 
-    strapi.log.info(`[AI Monitor] 📋 Raw DB results for user ${userId}: ${(pending || []).length} pending, ${(history || []).length} history`);
-
-    if (pending && pending.length > 0) {
-      pending.forEach(a => strapi.log.info(`[AI Monitor] 📋 Pending alert: id=${a.id}, pair=${a.pair}, direction=${a.direction}, entry="${a.entryZone}", SL="${a.stopLoss}", TP="${a.takeProfit}", confidence=${a.confidence}, type=${a.type}, status=${a.status}`));
-    }
-
-    if (history && history.length > 0) {
-      history.forEach(a => strapi.log.info(`[AI Monitor] 📋 History alert: id=${a.id}, pair=${a.pair}, direction=${a.direction}, status=${a.status}`));
-    }
-
-    let pendingAlerts = (pending || []).map(formatAlert);
-
-    // If onlyApproved is true, check the alert's type/reasoning for approval language
-    // and only show alerts that the LLM actually approved
-    if (onlyApproved) {
-      const beforeCount = pendingAlerts.length;
-      pendingAlerts = pendingAlerts.filter(a => {
-        // An alert is considered "approved by LLM" if:
-        // 1. It has a clear direction (BUY/SELL, not NEUTRAL)
-        // 2. It has complete entry/stop/take levels
-        // 3. Its type suggests an actual setup (not just "Market Analysis")
-        const hasDirection = a.direction === 'BUY' || a.direction === 'SELL';
-        const hasLevels = a.entryZone && a.stopLoss && a.takeProfit;
-        const isRealSetup = a.type !== 'Market Analysis' || 
-                           (a.confidence && a.confidence >= 50) ||
-                           (a.reasoning && /approved|valid|setup|entry|bounce|rejection/i.test(a.reasoning));
-        const keep = hasDirection && hasLevels && isRealSetup;
-        if (!keep) {
-          strapi.log.info(`[AI Monitor] 📋 FILTERING OUT alert id=${a.id}: hasDirection=${hasDirection}, hasLevels=${hasLevels}, isRealSetup=${isRealSetup}`);
-        }
-        return keep;
-      });
-      strapi.log.info(`[AI Monitor] 📋 onlyApproved filter: ${beforeCount} -> ${pendingAlerts.length} alerts`);
-    }
-
-    strapi.log.info(`[AI Monitor] 📋 Returning ${pendingAlerts.length} pending, ${(history || []).length} history alerts for user ${userId}`);
+    const pendingAlerts = (pending || []).map(formatAlert);
 
     return {
       data: {
@@ -163,10 +119,8 @@ export default ({ strapi }: { strapi: any }) => ({
 
     for (const pair of settings.pairs) {
       try {
-        strapi.log.info(`[AI Monitor] 🖱️ triggerCheck: calling checkPairForSetup for ${pair}...`);
         const result = await checkPairForSetup(strapi, userId, pair, settings.timeframe);
         if (result) {
-          strapi.log.info(`[AI Monitor] 🖱️ triggerCheck: creating alert for ${pair}: direction=${result.direction}, entry="${result.entryZone}", SL="${result.stopLoss}", TP="${result.takeProfit}"`);
           const alert = await strapi.db.query('api::ai-monitor.ai-monitor').create({
             data: {
               user: userId,
@@ -180,6 +134,10 @@ export default ({ strapi }: { strapi: any }) => ({
               type: result.type,
               timeframe: settings.timeframe,
               status: 'pending_review',
+              suggestedSize: result.suggestedSize || 1.0,
+              riskAmount: result.riskAmount || 0,
+              accountBalance: result.accountBalance || 0,
+              riskPercent: result.riskPercent || 1.0,
               publishedAt: new Date(),
             },
           });
@@ -232,7 +190,6 @@ export async function getMonitorSettings(strapi: any, userId: number) {
     pairs: dbUser?.ai_monitor_pairs || [],
     timeframe: dbUser?.ai_monitor_timeframe || '15m',
     soundEnabled: dbUser?.ai_monitor_sound !== false,
-    onlyApproved: dbUser?.ai_monitor_only_approved !== false,
   };
 }
 
@@ -252,5 +209,9 @@ function formatAlert(alert: any) {
     timeframe: alert.timeframe,
     status: alert.status,
     createdAt: alert.createdAt,
+    suggestedSize: alert.suggestedSize || 1.0,
+    riskAmount: alert.riskAmount || 0,
+    accountBalance: alert.accountBalance || 0,
+    riskPercent: alert.riskPercent || 1.0,
   };
 }

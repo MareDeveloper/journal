@@ -1,6 +1,102 @@
 import type { Core } from '@strapi/strapi';
 import { encrypt } from './utils/encryption';
 
+/**
+ * Lazy import za Socket.io — instalira se kao dependency, ali import-ujemo ga
+ * dinamički da ne bi blokirao start Strapi-ja ako nije instaliran.
+ */
+async function initSocketIO(strapi: any): Promise<void> {
+  try {
+    const { Server: SocketIOServer } = require('socket.io');
+    const { SessionTracker } = require('./services/session-tracker');
+
+    // Pokušaj da dobiješ pristup HTTP serveru
+    const httpServer = (strapi as any).server?.app?.server ||
+                       (strapi as any).server?.httpServer ||
+                       null;
+
+    if (!httpServer) {
+      strapi.log.warn('[Socket.io] HTTP server not available yet. Available keys: ' + Object.keys(strapi.server || {}).join(', '));
+      // Pokušaj ponovo posle 3 sekunde
+      setTimeout(() => initSocketIO(strapi), 3000);
+      return;
+    }
+
+    const allowedOrigins = [
+      process.env.ALLOWED_ORIGIN_localhost,
+      process.env.ALLOWED_ORIGIN_ANGULAR,
+      process.env.ALLOWED_ORIGIN_STABLE,
+      process.env.ALLOWED_ORIGIN_PROD,
+      'http://127.0.0.1:4200',
+      'http://localhost:1337',
+    ].filter(Boolean) as string[];
+
+    const io = new SocketIOServer(httpServer, {
+      cors: {
+        origin: allowedOrigins,
+        methods: ['GET', 'POST'],
+        credentials: true,
+      },
+    });
+
+    (strapi as any).io = io;
+    strapi.log.info('🚀 Socket.io server initialized on Strapi HTTP server');
+
+    // Mapa: socketId -> Set<userId> da znamo koji useri su na kom socket-u
+    const socketUserMap = new Map<string, Set<number>>();
+
+    io.on('connection', (socket: any) => {
+      const usersForSocket = new Set<number>();
+      socketUserMap.set(socket.id, usersForSocket);
+      strapi.log.info(`🔌 Client connected: ${socket.id}`);
+
+      // Obeleži aktivnost na svaki Socket.io događaj (polling heartbeat)
+      // Ovo omogućava SessionTracker-u da zna da je frontend aktivan
+      // čak i kad sesija izgleda neaktivna između heartbeat-ova
+      socket.on('activity', () => {
+        SessionTracker.onActivity();
+      });
+      // Socket.io polling automatski šalje ping; koristimo ga za aktivnost
+      socket.conn.on('packet', (packet: any) => {
+        if (packet.type === 'pong') {
+          SessionTracker.onActivity();
+        }
+      });
+
+      socket.on('join-user', (userId: number) => {
+        socket.join(`user:${userId}`);
+        usersForSocket.add(userId);
+        SessionTracker.onUserConnected(userId);
+        SessionTracker.onActivity();
+        strapi.log.info(`📋 Socket ${socket.id} joined room user:${userId} [total active: ${SessionTracker.getActiveCount()}]`);
+      });
+
+      socket.on('disconnect', () => {
+        for (const uid of usersForSocket) {
+          SessionTracker.onUserDisconnected(uid);
+        }
+        socketUserMap.delete(socket.id);
+        strapi.log.info(`🔌 Client disconnected: ${socket.id} [total active: ${SessionTracker.getActiveCount()}]`);
+      });
+    });
+  } catch (err: any) {
+    strapi.log.warn(`[Socket.io] Could not initialize: ${err.message}. Install with: npm install socket.io`);
+  }
+}
+
+/**
+ * Lazy import za Price Engine — inicijalizuje se nakon što je baza spremna.
+ */
+async function initPriceEngine(strapi: any): Promise<void> {
+  try {
+    const { initializePriceEngine } = require('./services/price-engine');
+    await initializePriceEngine(strapi);
+    strapi.log.info('📊 Price Engine initialized — monitoring active zones');
+  } catch (err: any) {
+    strapi.log.warn(`⚠️ Price Engine initialization deferred: ${err.message}`);
+    strapi.log.info('📊 Price Engine will start via cron fallback when ready');
+  }
+}
 
 export default {
   /**
@@ -136,6 +232,8 @@ export default {
         'api::user-settings.user-settings.get-all-users',
         'api::user-settings.user-settings.toggleAutoExecute',
         'api::user-settings.user-settings.toggle-auto-execute',
+        'api::user-settings.user-settings.toggleAiTraderAccess',
+        'api::user-settings.user-settings.toggle-ai-trader-access',
       ];
 
       for (const action of permissionsToGrant) {
@@ -220,5 +318,19 @@ export default {
       }
     }
 
+    // ===============================================================
+    // STEP 4: Socket.io real-time server
+    // ===============================================================
+    strapi.log.info('🔌 Initializing Socket.io...');
+    await initSocketIO(strapi);
+
+    // ===============================================================
+    // STEP 5: Price Engine (event-driven monitoring)
+    // ===============================================================
+    strapi.log.info('📊 Initializing Price Engine...');
+    // Odloženo pokretanje da bi se osiguralo da su svi servisi spremni
+    setTimeout(async () => {
+      await initPriceEngine(strapi);
+    }, 5000); // 5 sekundi odlaganja
   },
 };

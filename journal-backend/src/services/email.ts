@@ -283,7 +283,7 @@ function buildTradeAlertHtml(alert: {
     ` : ''}
 
     <div style="text-align: center;">
-      <a href="${process.env.APP_URL || 'http://localhost:4200'}" class="cta-button">
+      <a href="${process.env.APP_URL}" class="cta-button">
         🚀 Open Trading Journal
       </a>
     </div>
@@ -327,7 +327,7 @@ ${alert.reasoning ? `Reasoning:\n${alert.reasoning}\n` : ''}
 
 Detected at: ${new Date(alert.createdAt).toLocaleString('sr-RS', { timeZone: 'Europe/Belgrade' })}
 
-Open app: ${process.env.APP_URL || 'http://localhost:4200'}
+Open app: ${process.env.APP_URL}
   `.trim();
 }
 
@@ -347,6 +347,10 @@ export async function sendTradeAlertEmail(
     type: string;
     timeframe: string;
     createdAt: string;
+    suggestedSize?: number;
+    riskAmount?: number;
+    accountBalance?: number;
+    riskPercent?: number;
   }
 ): Promise<{ success: boolean; message: string }> {
   try {

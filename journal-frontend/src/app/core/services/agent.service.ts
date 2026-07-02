@@ -32,11 +32,15 @@ export interface SetupEvaluation {
   status: 'approved' | 'rejected' | 'pending';
   confidence: number;
   reasoning: string;
-  riskLevel: 'low' | 'medium' | 'high';
+  riskLevel?: 'low' | 'medium' | 'high';
   entryZone?: string;
   stopLoss?: string;
   takeProfit?: string;
   rMultiple?: number;
+  // Nova polja koja dolaze iz backend kalkulacije
+  suggestedSize?: number;
+  riskAmount?: number;
+  riskPercentOfAccount?: number;
 }
 
 export interface AgentResponse {

@@ -2,6 +2,7 @@ import { Routes } from '@angular/router';
 import { authGuard } from './core/guards/auth.guard';
 import { authRedirectGuard } from './core/guards/auth-redirect.guard';
 import { ownerGuard } from './core/guards/owner.guard';
+import { aiTraderGuard } from './core/guards/ai-trader.guard';
 
 export const routes: Routes = [
     {
@@ -51,10 +52,15 @@ export const routes: Routes = [
     {
         path: 'ai-trader',
         loadComponent: () => import('./components/ai-trader/ai-trader').then(m => m.AiTrader),
-        canActivate: [authGuard]
+        canActivate: [authGuard, aiTraderGuard]
     },
     {
         path: 'navbar',
         loadComponent: () => import('./components/navbar/navbar').then(m => m.Navbar)
+    },
+    {
+        path: 'documents',
+        loadComponent: () => import('./components/documents/documents').then(m => m.Documents),
+        canActivate: [authGuard]
     }
 ];

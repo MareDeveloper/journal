@@ -56,7 +56,6 @@ export class Settings implements OnInit {
     pairs: [],
     timeframe: '15m',
     soundEnabled: true,
-    onlyApproved: true,
   };
 
   // Pair management
@@ -87,10 +86,17 @@ export class Settings implements OnInit {
   allUsers: any[] = [];
   /** IDs of users who are allowed auto-execute */
   autoExecuteUserIds: number[] = [];
+  /** IDs of users who have AI Trader access */
+  aiTraderAccessUserIds: number[] = [];
   /** Whether users are being loaded */
   loadingUsers: boolean = false;
   /** Error message */
   usersError: string = '';
+  
+  // Pagination for users table
+  usersPage: number = 1;
+  usersPageSize: number = 10;
+  usersTotalPages: number = 1;
 
   constructor(
     private authService: AuthService,
@@ -425,8 +431,23 @@ export class Settings implements OnInit {
       next: (response) => {
         this.allUsers = response.data || [];
         this.loadingUsers = false;
-        // autoExecuteUserIds is tracked via toggle responses
-        this.cdr.detectChanges();
+        this.usersTotalPages = Math.max(1, Math.ceil(this.allUsers.length / this.usersPageSize));
+        this.usersPage = 1;
+        // Fetch current access lists
+        this.authService.getCurrentUser().subscribe({
+          next: (ownerUser) => {
+            if (ownerUser.ai_monitor_auto_execute_users) {
+              this.autoExecuteUserIds = ownerUser.ai_monitor_auto_execute_users;
+            }
+            if (ownerUser.ai_trader_access_users) {
+              this.aiTraderAccessUserIds = ownerUser.ai_trader_access_users;
+            }
+            this.cdr.detectChanges();
+          },
+          error: () => {
+            this.cdr.detectChanges();
+          }
+        });
       },
       error: (err) => {
         this.loadingUsers = false;
@@ -454,6 +475,59 @@ export class Settings implements OnInit {
         this.cdr.detectChanges();
       }
     });
+  }
+
+  // ===== AI Trader Access Management (Owner only) =====
+
+  isAiTraderAccessEnabled(user: any): boolean {
+    return this.aiTraderAccessUserIds.includes(user.id);
+  }
+
+  toggleUserAiTraderAccess(user: any, event: any) {
+    const allow = event.target.checked;
+    this.authService.toggleAiTraderAccess(user.id, allow).subscribe({
+      next: (response) => {
+        this.aiTraderAccessUserIds = response.accessUsers || [];
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        // Revert the checkbox
+        event.target.checked = !allow;
+        this.usersError = 'Failed to update: ' + (err.message || 'Unknown error');
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  // ===== Pagination =====
+
+  get paginatedUsers(): any[] {
+    if (this.allUsers.length === 0) return [];
+    const start = (this.usersPage - 1) * this.usersPageSize;
+    const end = start + this.usersPageSize;
+    return this.allUsers.slice(start, end);
+  }
+
+  get usersPaginationPages(): number[] {
+    const pages: number[] = [];
+    for (let i = 1; i <= this.usersTotalPages; i++) {
+      pages.push(i);
+    }
+    return pages;
+  }
+
+  goToUsersPage(page: number) {
+    if (page < 1 || page > this.usersTotalPages) return;
+    this.usersPage = page;
+    this.cdr.detectChanges();
+  }
+
+  prevUsersPage() {
+    this.goToUsersPage(this.usersPage - 1);
+  }
+
+  nextUsersPage() {
+    this.goToUsersPage(this.usersPage + 1);
   }
 }
 
