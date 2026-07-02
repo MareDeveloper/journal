@@ -1,7 +1,13 @@
 <div class="ai-trader-container">
   <navbar title="AI Trading Mentor"></navbar>
 
-  <div class="ai-trader-layout">
+  <!-- Access denied message -->
+  <div class="error-message" *ngIf="errorMessage">
+    <i class="fa-solid fa-circle-exclamation"></i>
+    {{ errorMessage }}
+  </div>
+
+  <div class="ai-trader-layout" *ngIf="!errorMessage">
     
     <!-- LEFT COLUMN: Market Info + Open Positions -->
     <div class="left-column">

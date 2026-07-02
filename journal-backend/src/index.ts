@@ -8,6 +8,7 @@ import { encrypt } from './utils/encryption';
 async function initSocketIO(strapi: any): Promise<void> {
   try {
     const { Server: SocketIOServer } = require('socket.io');
+    const { SessionTracker } = require('./services/session-tracker');
 
     // Pokušaj da dobiješ pristup HTTP serveru
     const httpServer = (strapi as any).server?.app?.server ||
@@ -15,13 +16,24 @@ async function initSocketIO(strapi: any): Promise<void> {
                        null;
 
     if (!httpServer) {
-      strapi.log.warn('[Socket.io] HTTP server not available yet, will retry later');
+      strapi.log.warn('[Socket.io] HTTP server not available yet. Available keys: ' + Object.keys(strapi.server || {}).join(', '));
+      // Pokušaj ponovo posle 3 sekunde
+      setTimeout(() => initSocketIO(strapi), 3000);
       return;
     }
 
+    const allowedOrigins = [
+      process.env.ALLOWED_ORIGIN_localhost,
+      process.env.ALLOWED_ORIGIN_ANGULAR,
+      process.env.ALLOWED_ORIGIN_STABLE,
+      process.env.ALLOWED_ORIGIN_PROD,
+      'http://127.0.0.1:4200',
+      'http://localhost:1337',
+    ].filter(Boolean) as string[];
+
     const io = new SocketIOServer(httpServer, {
       cors: {
-        origin: ['http://localhost:4200', 'http://127.0.0.1:4200', 'http://localhost:1337'],
+        origin: allowedOrigins,
         methods: ['GET', 'POST'],
         credentials: true,
       },
@@ -30,16 +42,41 @@ async function initSocketIO(strapi: any): Promise<void> {
     (strapi as any).io = io;
     strapi.log.info('🚀 Socket.io server initialized on Strapi HTTP server');
 
+    // Mapa: socketId -> Set<userId> da znamo koji useri su na kom socket-u
+    const socketUserMap = new Map<string, Set<number>>();
+
     io.on('connection', (socket: any) => {
-      strapi.log.debug(`🔌 Client connected: ${socket.id}`);
+      const usersForSocket = new Set<number>();
+      socketUserMap.set(socket.id, usersForSocket);
+      strapi.log.info(`🔌 Client connected: ${socket.id}`);
+
+      // Obeleži aktivnost na svaki Socket.io događaj (polling heartbeat)
+      // Ovo omogućava SessionTracker-u da zna da je frontend aktivan
+      // čak i kad sesija izgleda neaktivna između heartbeat-ova
+      socket.on('activity', () => {
+        SessionTracker.onActivity();
+      });
+      // Socket.io polling automatski šalje ping; koristimo ga za aktivnost
+      socket.conn.on('packet', (packet: any) => {
+        if (packet.type === 'pong') {
+          SessionTracker.onActivity();
+        }
+      });
 
       socket.on('join-user', (userId: number) => {
         socket.join(`user:${userId}`);
-        strapi.log.debug(`📋 Socket ${socket.id} joined room user:${userId}`);
+        usersForSocket.add(userId);
+        SessionTracker.onUserConnected(userId);
+        SessionTracker.onActivity();
+        strapi.log.info(`📋 Socket ${socket.id} joined room user:${userId} [total active: ${SessionTracker.getActiveCount()}]`);
       });
 
       socket.on('disconnect', () => {
-        strapi.log.debug(`🔌 Client disconnected: ${socket.id}`);
+        for (const uid of usersForSocket) {
+          SessionTracker.onUserDisconnected(uid);
+        }
+        socketUserMap.delete(socket.id);
+        strapi.log.info(`🔌 Client disconnected: ${socket.id} [total active: ${SessionTracker.getActiveCount()}]`);
       });
     });
   } catch (err: any) {

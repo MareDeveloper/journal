@@ -23,16 +23,17 @@
   "private": true,
   "packageManager": "npm@10.9.3",
   "dependencies": {
+    "@angular/animations": "^21.2.12",
     "@angular/common": "^21.2.12",
     "@angular/compiler": "^21.2.12",
     "@angular/core": "^21.2.12",
     "@angular/forms": "^21.2.12",
     "@angular/platform-browser": "^21.2.12",
-    "@angular/animations": "^21.2.12",
     "@angular/router": "^21.2.12",
     "@tailwindcss/postcss": "^4.1.18",
     "chart.js": "^4.5.1",
     "rxjs": "~7.8.0",
+    "socket.io-client": "^4.8.3",
     "tslib": "^2.3.0"
   },
   "devDependencies": {

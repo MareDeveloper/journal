@@ -455,10 +455,30 @@ export class PriceEngine {
       );
 
       if (!closeInZone) {
-        continue; // Sveća se zatvorila VAN zone — nije validan signal
+        this.strapi.log.info(
+          `[PriceEngine] ⏭️ Phase 2 FAILED: close=${candleEvent.candle.close} OUTSIDE zone [${zone.entryZoneMin}-${zone.entryZoneMax}] for ${zone.pair}`
+        );
+        continue;
       }
 
       this.stats.phase2Passed++;
+      this.strapi.log.info(
+        `[PriceEngine] ✅ Phase 2 PASSED: close=${candleEvent.candle.close} INSIDE zone [${zone.entryZoneMin}-${zone.entryZoneMax}] for ${zone.pair}`
+      );
+
+      // ============================================
+      // SESSION CHECK: Preskoči Fazu 3 i 4 ako korisnik nije aktivan
+      // ============================================
+      const isUserActive = this.isUserSessionActive(zone.userId);
+      if (!isUserActive) {
+        this.strapi.log.info(
+          `[PriceEngine] ⏭️ Skipping Phase 3/4 for user ${zone.userId} — no active session`
+        );
+        continue;
+      }
+      this.strapi.log.info(
+        `[PriceEngine] ✅ Session active for user ${zone.userId}, proceeding to Phase 3...`
+      );
 
       // ============================================
       // FAZA 3: LLM potvrda price action retesta
@@ -467,10 +487,17 @@ export class PriceEngine {
       const cooldownKey = `${zone.userId}:${zone.strategyId}`;
       const lastCheck = this.lastLLMCheck.get(cooldownKey) || 0;
       if (Date.now() - lastCheck < this.LLM_COOLDOWN_MS) {
-        this.strapi.log.debug(`[PriceEngine] ⏳ Cooldown active for zone ${zone.strategyId} user ${zone.userId}`);
+        const remainingSec = Math.round((this.LLM_COOLDOWN_MS - (Date.now() - lastCheck)) / 1000);
+        this.strapi.log.info(
+          `[PriceEngine] ⏳ Cooldown active for zone ${zone.strategyId} user ${zone.userId} — ${Math.round(remainingSec / 60)}min ${remainingSec % 60}s remaining`
+        );
         continue;
       }
       this.lastLLMCheck.set(cooldownKey, Date.now());
+
+      this.strapi.log.info(
+        `[PriceEngine] 🤖 Calling LLM for ${zone.pair} ${zone.zoneDirection} | Zone: ${zone.entryZoneMin}-${zone.entryZoneMax} | Candle: O=${candleEvent.candle.open} H=${candleEvent.candle.high} L=${candleEvent.candle.low} C=${candleEvent.candle.close}`
+      );
 
       const llmResult = await this.callLLMForConfirmation(
         zone, candleEvent
@@ -720,6 +747,24 @@ If NO, why not?`;
     } catch (err: any) {
       this.strapi.log.warn(`[PriceEngine] Could not create alert in DB: ${err.message}`);
     }
+
+    // Pošalji email notifikaciju svim auto-execute korisnicima
+    await this.sendAutoExecuteEmailNotification({
+      pair: zone.pair,
+      direction: direction,
+      entryZone: `${(entryPrice * 0.999).toFixed(5)} - ${entryPrice.toFixed(5)}`,
+      stopLoss: stopLoss.toFixed(5),
+      takeProfit: takeProfit.toFixed(5),
+      confidence: llmResult.confidence,
+      reasoning: `${llmResult.reasoning}\n\nStrategy: ${zone.strategyName}\nCandle: O=${candleEvent.candle.open} H=${candleEvent.candle.high} L=${candleEvent.candle.low} C=${candleEvent.candle.close}`,
+      type: 'price_engine',
+      timeframe: zone.timeframe,
+      createdAt: new Date().toISOString(),
+      suggestedSize: finalSize,
+      riskAmount: Math.round(actualRiskAmount * 100) / 100,
+      accountBalance: accountBalance,
+      riskPercent: riskPercent,
+    });
 
     // ============================================
     // 3. Ako je autoExecute=true, sačekaj 60s pa izvrši
@@ -984,6 +1029,88 @@ If NO, why not?`;
     }
 
     return user;
+  }
+
+  /**
+   * Dohvati listu email adresa svih korisnika koji su u
+   * ai_monitor_auto_execute_users listi (vlasnik im je dozvolio auto-execute).
+   * Ovo se koristi za slanje email notifikacija svim zainteresovanim korisnicima.
+   */
+  private async getAutoExecuteNotificationEmails(): Promise<string[]> {
+    try {
+      const ownerUser = await this.getOwnerUser();
+      if (!ownerUser) return [];
+
+      const allowedUserIds: number[] = ownerUser.ai_monitor_auto_execute_users || [];
+      if (allowedUserIds.length === 0) return [];
+
+      const users = await this.strapi.db.query('plugin::users-permissions.user').findMany({
+        where: { id: { $in: allowedUserIds } },
+      });
+
+      return users.map((u: any) => u.email).filter(Boolean);
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Failed to get auto-execute notification emails: ${err.message}`);
+      return [];
+    }
+  }
+
+  /**
+   * Pošalji email notifikaciju svim korisnicima koji imaju auto-execute dozvolu.
+   */
+  private async sendAutoExecuteEmailNotification(alertData: {
+    pair: string;
+    direction: string;
+    entryZone: string;
+    stopLoss: string;
+    takeProfit: string;
+    confidence: number;
+    reasoning: string;
+    type: string;
+    timeframe: string;
+    createdAt: string;
+    suggestedSize?: number;
+    riskAmount?: number;
+    accountBalance?: number;
+    riskPercent?: number;
+  }): Promise<void> {
+    try {
+      const { sendTradeAlertEmail } = await import('./email.js');
+      const emails = await this.getAutoExecuteNotificationEmails();
+
+      if (emails.length === 0) {
+        this.strapi.log.debug('[PriceEngine] No auto-execute notification emails to send');
+        return;
+      }
+
+      for (const email of emails) {
+        try {
+          const result = await sendTradeAlertEmail(email, alertData);
+          if (result.success) {
+            this.strapi.log.info(`[PriceEngine] 📧 Email sent to ${email} for ${alertData.pair}`);
+          } else {
+            this.strapi.log.warn(`[PriceEngine] 📧 Email not sent to ${email}: ${result.message}`);
+          }
+        } catch (err: any) {
+          this.strapi.log.warn(`[PriceEngine] 📧 Failed to send email to ${email}: ${err.message}`);
+        }
+      }
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] 📧 Email notification error: ${err.message}`);
+    }
+  }
+
+  /**
+   * Proveri da li korisnik ima aktivnu Socket.io sesiju.
+   * Ako nema, preskačemo Fazu 3 (LLM) i Fazu 4 (trade) za njega.
+   */
+  private isUserSessionActive(userId: number): boolean {
+    try {
+      const { SessionTracker } = require('./session-tracker');
+      return SessionTracker.hasActiveUsers(); // Bar jedan korisnik mora biti povezan
+    } catch {
+      return true; // Ako ne možemo učitati tracker, dozvoli nastavak (fallback)
+    }
   }
 
   /**

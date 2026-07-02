@@ -10,7 +10,6 @@ export interface MonitorSettings {
   pairs: string[];
   timeframe: string;
   soundEnabled: boolean;
-  onlyApproved: boolean;
 }
 
 export interface MonitorAlert {
@@ -26,6 +25,10 @@ export interface MonitorAlert {
   timeframe: string;
   status: 'pending_review' | 'executed' | 'dismissed' | 'expired';
   createdAt: string;
+  suggestedSize?: number;
+  riskAmount?: number;
+  accountBalance?: number;
+  riskPercent?: number;
 }
 
 export interface AlertsResponse {

@@ -192,7 +192,7 @@
             <!-- Risk level -->
             <div class="risk-level-row">
               <span class="risk-label">Risk Level</span>
-              <span class="risk-badge" [ngClass]="getRiskClass(setup.riskLevel)">{{ setup.riskLevel | titlecase }}</span>
+              <span class="risk-badge" [ngClass]="getRiskClass(setup.riskLevel)">{{ (setup.riskLevel || 'N/A') | titlecase }}</span>
             </div>
 
             <!-- Expanded details -->

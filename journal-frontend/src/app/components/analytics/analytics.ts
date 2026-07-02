@@ -719,11 +719,12 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     }
   }
 
-  getRiskClass(level: string): string {
+  getRiskClass(level: string | undefined | null): string {
     switch (level) {
       case 'low': return 'risk-low';
       case 'medium': return 'risk-medium';
-      default: return 'risk-high';
+      case 'high': return 'risk-high';
+      default: return '';
     }
   }
 }

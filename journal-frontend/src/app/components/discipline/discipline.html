@@ -91,6 +91,17 @@
                         <div class="card-tags" *ngIf="getTagNamesForStrategy(strategy).length > 0">
                             <span class="mini-tag" *ngFor="let tagName of getTagNamesForStrategy(strategy)">{{ tagName }}</span>
                         </div>
+                        <div class="card-zone" *ngIf="strategy.entryZoneMin && strategy.entryZoneMax">
+                            <span class="zone-badge" [class.zone-buy]="strategy.entryZoneMin < strategy.entryZoneMax" [class.zone-sell]="strategy.entryZoneMin > strategy.entryZoneMax">
+                                {{ strategy.entryZoneMin < strategy.entryZoneMax ? 'BUY' : 'SELL' }} Zone: {{ strategy.entryZoneMin }} — {{ strategy.entryZoneMax }}
+                            </span>
+                        </div>
+                        <div class="card-pairs" *ngIf="strategy.pairs && strategy.pairs.length > 0">
+                            <span class="pair-badge" *ngFor="let pair of strategy.pairs">{{ pair }}</span>
+                        </div>
+                        <div class="card-timeframe" *ngIf="strategy.timeframe">
+                            <span class="tf-badge">{{ strategy.timeframe }}</span>
+                        </div>
                         <div class="card-actions">
                             <button class="btn-icon-sm" (click)="openEditStrategyForm(strategy)" title="Edit">
                                 <i class="fa-solid fa-pen"></i>
@@ -153,6 +164,52 @@
                 <div class="form-group">
                     <label>Description</label>
                     <textarea [(ngModel)]="strategyFormDesc" placeholder="Describe your strategy..." rows="3" class="add-input"></textarea>
+                </div>
+
+                <!-- Entry Zone (optional) -->
+                <div class="form-group zone-group">
+                    <label>Entry Zone (optional)</label>
+                    <p class="text-hint">Enter zone boundaries in any order. If lower→higher = BUY zone, higher→lower = SELL zone.</p>
+                    <div class="zone-inputs">
+                        <div class="zone-field">
+                            <span class="zone-label">From</span>
+                            <input type="number" [(ngModel)]="strategyFormEntryZoneMin" placeholder="e.g. 1.1050" step="any" class="add-input">
+                        </div>
+                        <div class="zone-field">
+                            <span class="zone-label">To</span>
+                            <input type="number" [(ngModel)]="strategyFormEntryZoneMax" placeholder="e.g. 1.1060" step="any" class="add-input">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Timeframe -->
+                <div class="form-group">
+                    <label>Timeframe</label>
+                    <p class="text-hint">Defines the candle size for monitoring. Shorter frames = faster signals.</p>
+                    <select [(ngModel)]="strategyFormTimeframe" class="add-input">
+                        <option *ngFor="let opt of timeframeOptions" [value]="opt.value">{{ opt.label }}</option>
+                    </select>
+                </div>
+
+                <!-- Pairs (optional — ako prazno, koriste se globalni sa Settings) -->
+                <div class="form-group">
+                    <label>Pairs (optional)</label>
+                    <p class="text-hint">If set, only these pairs are monitored. If empty, pairs from Settings are used.</p>
+                    <div class="pair-chips" *ngIf="strategyFormPairs.length > 0">
+                        <span class="pair-chip" *ngFor="let pair of strategyFormPairs">
+                            {{ pair }}
+                            <button class="chip-remove" (click)="removePair(pair)"><i class="fa-solid fa-xmark"></i></button>
+                        </span>
+                    </div>
+                    <div class="pair-input-row">
+                        <select [(ngModel)]="strategyFormPairInput" class="add-input pair-select">
+                            <option value="">Select pair...</option>
+                            <option *ngFor="let p of filteredAvailablePairs" [value]="p">{{ p }}</option>
+                        </select>
+                        <button class="btn-add-sm" (click)="addPair()" [disabled]="!strategyFormPairInput">
+                            <i class="fa-solid fa-plus"></i>
+                        </button>
+                    </div>
                 </div>
 
                 <!-- Tag selection -->

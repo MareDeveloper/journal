@@ -20,75 +20,49 @@ import axios from 'axios';
 import 'dotenv/config';
 import { decrypt } from '../utils/encryption';
 
+// Use the shared Capital.com auth module which has:
+// - Concurrency lock to prevent hitting 1 req/sec rate limit
+// - Auth cache with 8-hour TTL
+// - Automatic 401 retry with session refresh
+import { executeWithRetry, getBaseUrl } from '../api/agent/services/capital-auth';
+
 const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
 
 /**
- * Authenticate with Capital.com
- */
-async function authenticateCapital(credentials: {
-  apiKey: string;
-  identifier: string;
-  password: string;
-}, baseUrl: string) {
-  const response = await axios.post(`${baseUrl}/session`, {
-    identifier: credentials.identifier,
-    password: credentials.password
-  }, {
-    headers: {
-      'X-CAP-API-KEY': credentials.apiKey,
-      'Content-Type': 'application/json'
-    }
-  });
-
-  return {
-    securityToken: response.headers['x-security-token'],
-    cstToken: response.headers['cst']
-  };
-}
-
-/**
- * Create an API client for Capital.com
- */
-function createCapitalClient(auth: any, credentials: any, baseUrl: string) {
-  return axios.create({
-    baseURL: baseUrl,
-    headers: {
-      'X-CAP-API-KEY': credentials.apiKey,
-      'Content-Type': 'application/json',
-      'X-SECURITY-TOKEN': auth.securityToken,
-      'CST': auth.cstToken
-    }
-  });
-}
-
-/**
  * Fetch candles from Capital.com for a given epic and timeframe.
+ * Uses the shared capital-auth module for rate-limited auth with 401 retry.
  * Returns the latest N candles (default 50) leading up to the given date.
  */
 async function fetchCandles(
   strapi: any,
-  credentials: any,
-  baseUrl: string,
+  userId: number,
+  environment: 'demo' | 'real',
   epic: string,
   resolution: 'MINUTE_5' | 'MINUTE_15' | 'HOUR' | 'HOUR_4' | 'DAY' = 'HOUR_4',
   maxCount: number = 50
 ): Promise<any[]> {
   try {
-    const auth = await authenticateCapital(credentials, baseUrl);
-    const client = createCapitalClient(auth, credentials, baseUrl);
-
     // Map epic from pair format (EUR/USD) to Capital format (EURUSD)
     const instrumentEpic = mapPairToEpic(epic);
 
-    const response = await client.get(`/prices/${instrumentEpic}`, {
-      params: {
-        resolution,
-        max: maxCount,
-      }
-    });
+    // Use executeWithRetry which:
+    // 1. Gets a shared authenticated client (rate-limited via concurrency lock)
+    // 2. Automatically retries on 401 (stale session refresh)
+    const response = await executeWithRetry<any>(
+      strapi,
+      userId,
+      environment,
+      `candles/${instrumentEpic}`,
+      (client) => client.get(`/prices/${instrumentEpic}`, {
+        params: {
+          resolution,
+          max: maxCount,
+        }
+      })
+    );
 
-    const prices = response.data.prices || [];
+    const prices = response.data?.prices || [];
     strapi.log.info(`[AI Review] Fetched ${prices.length} candles for ${epic} (${resolution})`);
 
     return prices.map((p: any) => ({
@@ -100,7 +74,12 @@ async function fetchCandles(
       timestamp: p.snapshotTime || p.lastUpdated,
     }));
   } catch (err: any) {
-    strapi.log.warn(`[AI Review] Failed to fetch candles for ${epic}: ${err.message}`);
+    // Distinguish between rate limit (429) and other errors for better diagnostics
+    if (err?.response?.status === 429) {
+      strapi.log.warn(`[AI Review] Rate limited (429) fetching candles for ${epic} — will retry on next sync`);
+    } else {
+      strapi.log.warn(`[AI Review] Failed to fetch candles for ${epic}: ${err.message}`);
+    }
     return [];
   }
 }
@@ -240,34 +219,56 @@ async function callLLMForReview(
     const geminiModel = model || 'gemini-2.0-flash';
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`;
 
-    const response = await axios.post(url, {
-      contents: [{
-        parts: [{ text: prompt }]
-      }],
-      generationConfig: {
-        temperature: 0.3,
-        maxOutputTokens: 2000,
-      }
-    });
+    try {
+      const response = await axios.post(url, {
+        contents: [{
+          parts: [{ text: prompt }]
+        }],
+        generationConfig: {
+          temperature: 0.3,
+          maxOutputTokens: 2000,
+        }
+      });
 
     responseText = response.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    } catch (llmErr: any) {
+      if (llmErr?.response?.status === 401) {
+        strapi.log.error(`[AI Review] Gemini API returned 401 Unauthorized. The API key stored for this user is invalid or expired. Please update the AI API key in Settings.`);
+      } else if (llmErr?.response?.status === 429) {
+        strapi.log.warn(`[AI Review] Gemini API rate limited (429). Will retry on next sync.`);
+      } else {
+        strapi.log.warn(`[AI Review] Gemini API error: ${llmErr.message}`);
+      }
+      return null;
+    }
   } else if (provider === 'deepseek') {
     const deepseekModel = model || 'deepseek-chat';
     const url = 'https://api.deepseek.com/chat/completions';
 
-    const response = await axios.post(url, {
-      model: deepseekModel,
-      messages: [{ role: 'user', content: prompt }],
-      temperature: 0.3,
-      max_tokens: 2000,
-    }, {
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      }
-    });
+    try {
+      const response = await axios.post(url, {
+        model: deepseekModel,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.3,
+        max_tokens: 2000,
+      }, {
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        }
+      });
 
     responseText = response.data?.choices?.[0]?.message?.content || '';
+    } catch (llmErr: any) {
+      if (llmErr?.response?.status === 401) {
+        strapi.log.error(`[AI Review] DeepSeek API returned 401 Unauthorized. The API key stored for this user is invalid or expired. Please update the AI API key in Settings.`);
+      } else if (llmErr?.response?.status === 429) {
+        strapi.log.warn(`[AI Review] DeepSeek API rate limited (429). Will retry on next sync.`);
+      } else {
+        strapi.log.warn(`[AI Review] DeepSeek API error: ${llmErr.message}`);
+      }
+      return null;
+    }
   } else {
     strapi.log.warn(`[AI Review] Unknown provider: ${provider}`);
     return null;
@@ -378,7 +379,6 @@ export async function reviewClosedTrade(
   try {
     const pair = trade.instrument_name;
     const direction = trade.direction;
-    const closeReason = trade.close_reason || '';
 
     if (!pair) {
       strapi.log.warn(`[AI Review] Skipping trade #${trade.id}: no pair name`);
@@ -387,11 +387,17 @@ export async function reviewClosedTrade(
 
     strapi.log.info(`[AI Review] Starting review for trade #${trade.id} (${pair} ${direction})`);
 
-    // 1. Fetch candles from Capital.com
-    // Use HOUR_4 resolution for swing trades, HOUR for day trades
-    // We can detect timeframe by the holding period if exit_time exists
+    // 1. Determine environment from the baseUrl
+    // The sync service passes CAPITAL_API_DEMO_URL for demo, CAPITAL_API_BASE_URL for real
+    const environment: 'demo' | 'real' = baseUrl.includes('demo') ? 'demo' : 'real';
+
+    // 2. Fetch candles from Capital.com using the shared auth module
+    // This uses executeWithRetry() which has:
+    //   - Concurrency lock (prevents 1 req/sec rate limit violation)
+    //   - Auth caching (8-hour TTL)
+    //   - 401 auto-retry (stale session refresh)
     const resolution = 'HOUR_4'; // Default to 4H for swing
-    const candles = await fetchCandles(strapi, credentials, baseUrl, pair, resolution, 50);
+    const candles = await fetchCandles(strapi, userId, environment, pair, resolution, 50);
 
     if (candles.length === 0) {
       strapi.log.warn(`[AI Review] No candle data for ${pair}, skipping review`);

@@ -43,6 +43,12 @@ export class AuthService {
   );
   public isOwner$ = this.isOwnerSubject.asObservable();
 
+  // BehaviorSubject za AI Trader access status
+  private aiTraderAccessSubject = new BehaviorSubject<boolean>(
+    localStorage.getItem('ai_trader_access') === 'true'
+  );
+  public aiTraderAccess$ = this.aiTraderAccessSubject.asObservable();
+
   constructor(private http: HttpClient, private router: Router) {
     // Pokrećemo async potvrdu sa servera, ali localStorage već drži poslednju vrednost
     this.loadInitialAccountType();
@@ -75,6 +81,7 @@ export class AuthService {
     this.accountTypeSubject.next('all');
     this.userRoleSubject.next('authenticated');
     this.isOwnerSubject.next(false);
+    this.aiTraderAccessSubject.next(false);
 
     this.router.navigate(['/login']);
   }
@@ -95,6 +102,13 @@ export class AuthService {
   /** Proverava da li je korisnik vlasnik aplikacije (owner) */
   isOwner(): boolean {
     return this.isOwnerSubject.getValue();
+  }
+
+  /** Proverava da li korisnik ima AI Trader pristup */
+  hasAiTraderAccess(): boolean {
+    // Owner always has access
+    if (this.isOwnerSubject.getValue()) return true;
+    return this.aiTraderAccessSubject.getValue();
   }
 
   /** Vraća trenutnu ulogu korisnika */
@@ -125,6 +139,11 @@ export class AuthService {
         if (user && user.isOwner !== undefined) {
           this.isOwnerSubject.next(user.isOwner);
           localStorage.setItem('is_owner', String(user.isOwner));
+        }
+        // Store AI Trader access
+        if (user && user.hasAiTraderAccess !== undefined) {
+          this.aiTraderAccessSubject.next(user.hasAiTraderAccess);
+          localStorage.setItem('ai_trader_access', String(user.hasAiTraderAccess));
         }
       })
     );
@@ -187,6 +206,11 @@ export class AuthService {
   /** POST /user-settings/toggle-auto-execute — toggle auto-execute for a user (owner only) */
   toggleAutoExecute(userId: number, allow: boolean): Observable<any> {
     return this.http.post(`${this.apiUrl}/user-settings/toggle-auto-execute`, { userId, allow });
+  }
+
+  /** POST /user-settings/toggle-ai-trader-access - toggle AI Trader page access for a user (owner only) */
+  toggleAiTraderAccess(userId: number, allow: boolean): Observable<any> {
+    return this.http.post(`${this.apiUrl}/user-settings/toggle-ai-trader-access`, { userId, allow });
   }
 
   private loadAccountTypeFromServer(): void {

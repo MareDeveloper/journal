@@ -1088,34 +1088,68 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
         }
         // ---- END AUTO-EXECUTE ----
 
-        // Send email notification for this trade alert
+        // Send email notification — to the user who triggered the alert AND to all
+        // users who are in the owner's ai_monitor_auto_execute_users list.
+        const emailRecipients: string[] = [];
+
         if (result.userEmail) {
+          emailRecipients.push(result.userEmail);
+        }
+
+        // Also add all auto-execute-allowed users' emails
+        try {
+          const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+          if (ownerEmail) {
+            const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+              where: { email: ownerEmail },
+            });
+            if (ownerUser) {
+              const allowedUserIds: number[] = ownerUser.ai_monitor_auto_execute_users || [];
+              if (allowedUserIds.length > 0) {
+                const allowedUsers = await strapi.db.query('plugin::users-permissions.user').findMany({
+                  where: { id: { $in: allowedUserIds } },
+                });
+                for (const u of allowedUsers) {
+                  if (u.email && !emailRecipients.includes(u.email)) {
+                    emailRecipients.push(u.email);
+                  }
+                }
+              }
+            }
+          }
+        } catch (err: any) {
+          strapi.log.warn(`[AI Monitor] Failed to fetch auto-execute users for email: ${err.message}`);
+        }
+
+        const emailAlertData = {
+          pair: result.pair,
+          direction: result.direction,
+          entryZone: result.entryZone,
+          stopLoss: result.stopLoss,
+          takeProfit: result.takeProfit,
+          confidence: result.confidence,
+          reasoning: result.reasoning,
+          type: result.type,
+          timeframe: settings.timeframe,
+          createdAt: alert.createdAt,
+          suggestedSize: result.suggestedSize,
+          riskAmount: result.riskAmount,
+          accountBalance: result.accountBalance,
+          riskPercent: result.riskPercent,
+        };
+
+        for (const recipientEmail of emailRecipients) {
           try {
             const { sendTradeAlertEmail } = await import('../../../services/email.js');
-            const emailResult = await sendTradeAlertEmail(result.userEmail, {
-              pair: result.pair,
-              direction: result.direction,
-              entryZone: result.entryZone,
-              stopLoss: result.stopLoss,
-              takeProfit: result.takeProfit,
-              confidence: result.confidence,
-              reasoning: result.reasoning,
-              type: result.type,
-              timeframe: settings.timeframe,
-              createdAt: alert.createdAt,
-              suggestedSize: result.suggestedSize,
-              riskAmount: result.riskAmount,
-              accountBalance: result.accountBalance,
-              riskPercent: result.riskPercent,
-            });
+            const emailResult = await sendTradeAlertEmail(recipientEmail, emailAlertData);
 
             if (emailResult.success) {
-              strapi.log.info(`[AI Monitor] 📧 Email sent to ${result.userEmail} for ${result.pair}`);
+              strapi.log.info(`[AI Monitor] 📧 Email sent to ${recipientEmail} for ${result.pair}`);
             } else {
-              strapi.log.warn(`[AI Monitor] 📧 Email not sent to ${result.userEmail}: ${emailResult.message}`);
+              strapi.log.warn(`[AI Monitor] 📧 Email not sent to ${recipientEmail}: ${emailResult.message}`);
             }
           } catch (emailErr: any) {
-            strapi.log.warn(`[AI Monitor] 📧 Failed to send email: ${emailErr.message}`);
+            strapi.log.warn(`[AI Monitor] 📧 Failed to send email to ${recipientEmail}: ${emailErr.message}`);
           }
         }
       }
