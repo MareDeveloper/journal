@@ -24,7 +24,7 @@ export interface AiConfigResponse {
 })
 export class AuthService {
 
-  private apiUrl = environment.apiUrl || 'http://localhost:1337/api';
+  private apiUrl = environment.apiUrl || 'https://journal-h1la.onrender.com/api';
 
   // BehaviorSubject za pracenje account_type stanja – init from localStorage
   private accountTypeSubject = new BehaviorSubject<string>(
