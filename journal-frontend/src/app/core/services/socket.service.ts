@@ -40,6 +40,33 @@ export interface TradeAlertEvent {
   timestamp: number;
 }
 
+export interface PriceEngineLogEvent {
+  userId: number;
+  phase: 'phase1' | 'phase2' | 'phase3' | 'phase4' | 'session' | 'cooldown';
+  status: string;
+  pair: string;
+  timeframe?: string;
+  price?: number;
+  close?: number;
+  zoneMin?: number;
+  zoneMax?: number;
+  candle?: {
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume?: number;
+  };
+  direction?: string | null;
+  confidence?: number;
+  reasoning?: string;
+  remainingSec?: number;
+  isInZone?: boolean;
+  error?: string;
+  message: string;
+  timestamp: number;
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -52,15 +79,22 @@ export class SocketService implements OnDestroy {
   private tradeAlertSubject = new Subject<TradeAlertEvent>();
   /** Subject za trade:executed događaje */
   private tradeExecutedSubject = new Subject<TradeAlertEvent>();
+  /** Subject za price-engine:log događaje */
+  private priceEngineLogSubject = new Subject<PriceEngineLogEvent>();
+
+  /** Heartbeat timer za održavanje aktivne sesije */
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(private authService: AuthService) {
     this.tryConnect();
   }
 
   ngOnDestroy(): void {
+    this.stopHeartbeat();
     this.disconnect();
     this.tradeAlertSubject.complete();
     this.tradeExecutedSubject.complete();
+    this.priceEngineLogSubject.complete();
   }
 
   /**
@@ -110,10 +144,14 @@ export class SocketService implements OnDestroy {
         if (this.userId) {
           this.socket?.emit('join-user', this.userId);
         }
+
+        // Start heartbeat da SessionTracker zna da smo aktivni
+        this.startHeartbeat();
       });
 
       this.socket.on('disconnect', (reason: string) => {
         this.isConnecting = false;
+        this.stopHeartbeat();
       });
 
       this.socket.on('connect_error', (err: any) => {
@@ -126,6 +164,10 @@ export class SocketService implements OnDestroy {
 
       this.socket.on('trade:executed', (data: TradeAlertEvent) => {
         this.tradeExecutedSubject.next(data);
+      });
+
+      this.socket.on('price-engine:log', (data: PriceEngineLogEvent) => {
+        this.priceEngineLogSubject.next(data);
       });
 
     } catch (err: any) {
@@ -164,5 +206,31 @@ export class SocketService implements OnDestroy {
     return this.tradeAlertSubject.asObservable().pipe(
       filter(data => data.status === 'pending_review')
     );
+  }
+
+  /**
+   * Observable za price-engine:log događaje (real-time phase logs).
+   */
+  onPriceEngineLog(): Observable<PriceEngineLogEvent> {
+    return this.priceEngineLogSubject.asObservable();
+  }
+
+  /**
+   * Heartbeat — šalje 'activity' signal svakih 30s da održi sesiju aktivnom.
+   */
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.socket?.connected) {
+        this.socket.emit('activity');
+      }
+    }, 30_000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
   }
 }

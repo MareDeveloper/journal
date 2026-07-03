@@ -1019,6 +1019,22 @@ textarea.add-input {
     font-family: 'SF Mono', 'Fira Code', monospace;
 }
 
+/* Risk:Reward Ratio badge on strategy card */
+.card-rr {
+    margin-top: 0.25rem;
+}
+
+.rr-badge {
+    display: inline-block;
+    background: rgba(245, 158, 11, 0.12);
+    color: #f59e0b;
+    padding: 0.2rem 0.5rem;
+    border-radius: 4px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+}
+
 /* Pair chips in form */
 .pair-chips {
     display: flex;

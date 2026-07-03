@@ -146,13 +146,16 @@ function calculateATR(candles: Candle[], period: number = 14): number {
  * @param marketContext - Live market data with S/R levels, EMAs, ATR, etc.
  * @param accountBalance - Real account balance from Capital.com
  * @param riskPercent - User's configured risk per trade (e.g. 1.0 = 1%)
+ * @param rrMultiplier - Optional custom Risk:Reward multiplier (e.g., 2.5 = 1:2.5).
+ *                       If undefined, defaults to 2.0 (1:2).
  * @returns CalculatedLevels with all numeric values
  */
 function calculateTradeLevels(
   direction: 'BUY' | 'SELL',
   marketContext: MarketContext,
   accountBalance: number,
-  riskPercent: number
+  riskPercent: number,
+  rrMultiplier?: number
 ): CalculatedLevels {
   const currentPrice = marketContext.price?.mid || 0;
   const currentBid = marketContext.price?.bid || 0;
@@ -205,15 +208,19 @@ function calculateTradeLevels(
   // Ensure SL is positive and not absurd
   if (stopLoss <= 0) stopLoss = direction === 'BUY' ? currentBid * 0.99 : currentAsk * 1.01;
 
-  // ---- 3. Calculate Take Profit (Fixed RRR 1:2) ----
+  // ---- 3. Calculate Take Profit with dynamic RR ----
   const priceRisk = Math.abs(
     direction === 'BUY' ? currentBid - stopLoss : stopLoss - currentAsk
   );
-  const takeProfit = direction === 'BUY'
-    ? Math.round((currentBid + (priceRisk * 2)) * 10000) / 10000
-    : Math.round((currentAsk - (priceRisk * 2)) * 10000) / 10000;
 
-  const rMultiple = priceRisk > 0 ? 2.0 : 0; // Fixed 1:2 RRR
+  // Use provided rrMultiplier, or fallback to 2.0 (1:2)
+  const effectiveRR = rrMultiplier && rrMultiplier > 0 ? rrMultiplier : 2.0;
+
+  const takeProfit = direction === 'BUY'
+    ? Math.round((currentBid + (priceRisk * effectiveRR)) * 10000) / 10000
+    : Math.round((currentAsk - (priceRisk * effectiveRR)) * 10000) / 10000;
+
+  const rMultiple = priceRisk > 0 ? effectiveRR : 0;
 
   // ---- 4. Calculate Position Size (1% risk) ----
   const riskAmount = accountBalance * (riskPercent / 100);
@@ -699,12 +706,23 @@ export async function analyzeWithAgent(
 
       strapi.log.info(`[Agent] Setup approved by LLM. Backend calculating SL/TP/Size for ${response.setupData.direction} ${response.setupData.pair}`);
 
-      // Backend izračunava SL, TP i veličinu pozicije
+      // Proveri da li korisnik ima definisan RR u strategiji (iz trading plana)
+      // Ovo je prosleđeno kroz LLM response kontekst — agent nema direktan pristup zone.riskRewardRatio
+      // Ali možemo proveriti da li je LLM vratio suggestedRR u setupData (ako ga je LLM predložio)
+      let rrMultiplier: number | undefined;
+      if (response.setupData.rMultiple && response.setupData.rMultiple > 0) {
+        // Ako je LLM predložio RR (preko setupData), koristi ga
+        rrMultiplier = response.setupData.rMultiple;
+      }
+      // Ako nema RR iz LLM-a, ostaje undefined → calculateTradeLevels koristi default 1:2
+
+      // Backend izračunava SL, TP i veličinu pozicije (sa opcionim RR)
       const levels = calculateTradeLevels(
         response.setupData.direction,
         marketContext as MarketContext,
         context.accountBalance || 10000,
-        context.riskPercent || 1.0
+        context.riskPercent || 1.0,
+        rrMultiplier  // NOVO: prosleđujemo opcioni RR
       );
 
       // Popuni setupData sa backend-izračunatim vrijednostima

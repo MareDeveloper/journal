@@ -7,11 +7,54 @@
     {{ errorMessage }}
   </div>
 
-  <div class="ai-trader-layout" *ngIf="!errorMessage">
+  <div class="ai-trader-layout" *ngIf="!errorMessage" [class.left-collapsed]="leftColumnCollapsed">
+
+    <!-- Collapsed left column reveal button -->
+    <button class="left-reveal-btn" *ngIf="leftColumnCollapsed" (click)="toggleLeftColumn()" title="Expand left panel">
+      <i class="fa-solid fa-chevron-right"></i>
+    </button>
     
     <!-- LEFT COLUMN: Market Info + Open Positions -->
     <div class="left-column">
       
+      <!-- Engine Logs (Real-time Price Engine phases) -->
+      <div class="card engine-log-card">
+        <div class="engine-log-header" (click)="engineLogsCollapsed = !engineLogsCollapsed">
+          <h3 class="card-title">
+            <i class="fa-solid fa-microchip"></i>
+            Engine Status
+            <span class="engine-log-badge" *ngIf="engineLogs.length > 0">{{ engineLogs.length }}</span>
+          </h3>
+          <div class="engine-log-controls">
+            <button class="engine-log-clear" *ngIf="engineLogs.length > 0" (click)="clearEngineLogs(); $event.stopPropagation()" title="Clear logs">
+              <i class="fa-solid fa-eraser"></i>
+            </button>
+            <i class="fa-solid fa-chevron-down" [class.rotated]="!engineLogsCollapsed"></i>
+          </div>
+        </div>
+
+        <div class="engine-log-body" *ngIf="!engineLogsCollapsed">
+          <div class="engine-log-empty" *ngIf="engineLogs.length === 0">
+            <i class="fa-solid fa-clock"></i>
+            <span>Waiting for Price Engine activity...</span>
+          </div>
+          <div class="engine-log-list" *ngIf="engineLogs.length > 0">
+            <div class="engine-log-item" *ngFor="let log of engineLogs"
+                 [ngClass]="getEngineLogStatusClass(log)">
+              <span class="log-time">{{ formatLogTime(log.timestamp) }}</span>
+              <span class="log-icon" [title]="log.phase">
+                <i class="fa-solid" [ngClass]="getEngineLogIcon(log)"></i>
+              </span>
+              <span class="log-phase-badge">{{ log.phase }}</span>
+              <span class="log-message">{{ log.message }}</span>
+              <span class="log-status-icon">
+                <i class="fa-solid" [ngClass]="getEngineLogStatusIcon(log)"></i>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Settings Bar -->
       <div class="settings-bar">
         <div class="settings-toggle" (click)="settingsOpen = !settingsOpen">
@@ -205,6 +248,15 @@
         </div>
       </div>
 
+    </div>
+
+    <!-- Resizable divider -->
+    <div class="column-resizer"
+         (mousedown)="startResize($event)"
+         (dblclick)="toggleLeftColumn()"
+         [class.resizing]="isResizing"
+         title="Drag to resize | Double-click to collapse/expand">
+      <div class="resizer-line"></div>
     </div>
 
     <!-- RIGHT COLUMN: AI Chat + Trade Execution -->

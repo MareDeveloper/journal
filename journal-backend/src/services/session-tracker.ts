@@ -26,7 +26,7 @@ export class SessionTracker {
   private static lastActivityTime: number = 0;
 
   /** Koliko dugo smatramo korisnika aktivnim nakon poslednje aktivnosti (ms) */
-  private static readonly ACTIVITY_TIMEOUT_MS = 60 * 1000; // 60 sekundi
+  private static readonly ACTIVITY_TIMEOUT_MS = 5 * 60 * 1000; // 5 minuta (bilo je 60s)
 
   /** Registruj korisnika kao aktivan (poziva se na `join-user` Socket.io događaj) */
   static onUserConnected(userId: number): void {

@@ -70,6 +70,9 @@ export class CandleBuilder {
   private epic: string;
   private tickCount: number = 0;
 
+  /** Vreme otvaranja poslednje zatvorene sveće — sprečava duplikate */
+  private lastClosedCandleOpenTime: number = -1;
+
   constructor(epic: string, resolutionMinutes: number) {
     this.epic = epic;
     this.resolutionMinutes = resolutionMinutes;
@@ -116,8 +119,28 @@ export class CandleBuilder {
 
     // Ako je tick izvan trenutne sveće — ZATVORI staru, otvori novu
     if (candleOpenTime > this.currentCandle.openTime) {
+      // Ne emituj duplikat (isti openTime već emitovan)
+      if (this.currentCandle.openTime === this.lastClosedCandleOpenTime) {
+        // Samo ažuriraj novu sveću bez emitovanja starog eventa
+        if (candleOpenTime > this.currentCandle.openTime) {
+          this.currentCandle = {
+            open: midPrice,
+            high: midPrice,
+            low: midPrice,
+            close: midPrice,
+            volume: 1,
+            openTime: candleOpenTime,
+            closeTime: candleCloseTime,
+            isComplete: false,
+          };
+          this.tickCount = 1;
+        }
+        return null;
+      }
+
       // Zatvori staru sveću
       this.currentCandle.isComplete = true;
+      this.lastClosedCandleOpenTime = this.currentCandle.openTime;
 
       // Sačuvaj staru sveću za event
       const closedCandle: Candle = { ...this.currentCandle };
@@ -180,6 +203,7 @@ export class CandleBuilder {
   reset(): void {
     this.currentCandle = null;
     this.tickCount = 0;
+    this.lastClosedCandleOpenTime = -1;
   }
 
   /**

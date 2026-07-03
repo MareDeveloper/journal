@@ -102,6 +102,9 @@
                         <div class="card-timeframe" *ngIf="strategy.timeframe">
                             <span class="tf-badge">{{ strategy.timeframe }}</span>
                         </div>
+                        <div class="card-rr" *ngIf="strategy.riskRewardRatio">
+                            <span class="rr-badge">RR: 1:{{ strategy.riskRewardRatio }}</span>
+                        </div>
                         <div class="card-actions">
                             <button class="btn-icon-sm" (click)="openEditStrategyForm(strategy)" title="Edit">
                                 <i class="fa-solid fa-pen"></i>
@@ -189,6 +192,24 @@
                     <select [(ngModel)]="strategyFormTimeframe" class="add-input">
                         <option *ngFor="let opt of timeframeOptions" [value]="opt.value">{{ opt.label }}</option>
                     </select>
+                </div>
+
+                <!-- Risk:Reward Ratio (opcionalno) -->
+                <div class="form-group">
+                    <label>Risk:Reward Ratio (optional)</label>
+                    <p class="text-hint">
+                        Leave empty for AI-dynamic RR (calculated from candle strength, confidence &amp; volatility).
+                        Set a fixed value to override AI &mdash; e.g. 2.0 = 1:2, 3.0 = 1:3.
+                    </p>
+                    <input
+                        type="number"
+                        [(ngModel)]="strategyFormRR"
+                        placeholder="Auto (AI calculated)"
+                        step="0.5"
+                        min="1.0"
+                        max="5.0"
+                        class="add-input"
+                    >
                 </div>
 
                 <!-- Pairs (optional — ako prazno, koriste se globalni sa Settings) -->

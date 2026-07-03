@@ -18,10 +18,52 @@
 
 .ai-trader-layout {
   display: grid;
-  grid-template-columns: 340px 1fr;
-  gap: 16px;
+  grid-template-columns: var(--left-col-width, 340px) auto 1fr;
+  gap: 0;
   height: calc(100vh - 90px);
   overflow: hidden;
+  position: relative;
+
+  &.left-collapsed {
+    .left-column {
+      overflow: hidden;
+      padding: 0;
+      margin: 0;
+      border: none;
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+
+  .left-reveal-btn {
+    display: none;
+  }
+
+  &.left-collapsed .left-reveal-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: absolute;
+    left: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 20px;
+    height: 60px;
+    background: var(--bg-card, #1e293b);
+    border: 1px solid var(--border-color, #334155);
+    border-left: none;
+    border-radius: 0 6px 6px 0;
+    cursor: pointer;
+    color: var(--text-secondary, #94a3b8);
+    font-size: 12px;
+    z-index: 10;
+    transition: color 0.15s, background 0.15s;
+
+    &:hover {
+      color: var(--accent, #3b82f6);
+      background: var(--bg-card, #1e293b);
+    }
+  }
 }
 
 // ============================================
@@ -66,6 +108,204 @@
 
   i {
     font-size: 14px;
+  }
+}
+
+// =========================================
+// ENGINE LOG CARD (Real-time Price Engine phases)
+// =========================================
+.engine-log-card {
+  flex-shrink: 0;
+  padding: 0;
+  overflow: hidden;
+
+  .engine-log-header {
+    display: flex;
+    align-items: center;
+    padding: 12px 16px;
+    cursor: pointer;
+    user-select: none;
+
+    .card-title {
+      margin: 0;
+      flex: 1;
+    }
+
+    .engine-log-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-secondary, #94a3b8);
+
+      .engine-log-clear {
+        background: none;
+        border: none;
+        color: var(--text-secondary, #94a3b8);
+        cursor: pointer;
+        font-size: 12px;
+        padding: 2px 4px;
+        border-radius: 4px;
+
+        &:hover {
+          color: var(--text-primary, #e2e8f0);
+          background: rgba(255, 255, 255, 0.05);
+        }
+      }
+
+      .fa-chevron-down {
+        transition: transform 0.2s;
+        font-size: 11px;
+
+        &.rotated {
+          transform: rotate(180deg);
+        }
+      }
+    }
+  }
+
+  .engine-log-badge {
+    background: var(--accent, #3b82f6);
+    color: white;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 10px;
+    min-width: 18px;
+    text-align: center;
+  }
+
+  .engine-log-body {
+    border-top: 1px solid var(--border-color, #334155);
+    max-height: 300px;
+    overflow-y: auto;
+
+    &::-webkit-scrollbar {
+      width: 4px;
+    }
+    &::-webkit-scrollbar-thumb {
+      background: var(--border-color, #334155);
+      border-radius: 2px;
+    }
+  }
+
+  .engine-log-empty {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 16px;
+    font-size: 12px;
+    color: var(--text-secondary, #94a3b8);
+    justify-content: center;
+
+    i {
+      font-size: 14px;
+      opacity: 0.6;
+    }
+  }
+
+  .engine-log-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .engine-log-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 16px;
+    font-size: 11px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+    animation: engineLogFadeIn 0.2s ease-out;
+
+    &:last-child {
+      border-bottom: none;
+    }
+
+    &.log-success {
+      background: rgba(34, 197, 94, 0.04);
+    }
+
+    &.log-fail {
+      background: rgba(239, 68, 68, 0.04);
+    }
+
+    &.log-pending {
+      background: rgba(59, 130, 246, 0.04);
+    }
+
+    &.log-warning {
+      background: rgba(245, 158, 11, 0.04);
+    }
+
+    .log-time {
+      font-family: 'SF Mono', 'Monaco', 'Menlo', monospace;
+      font-size: 10px;
+      color: var(--text-secondary, #94a3b8);
+      min-width: 60px;
+      flex-shrink: 0;
+    }
+
+    .log-icon {
+      width: 16px;
+      text-align: center;
+      font-size: 11px;
+      flex-shrink: 0;
+      color: var(--text-secondary, #94a3b8);
+    }
+
+    .log-phase-badge {
+      font-size: 9px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      flex-shrink: 0;
+      background: var(--bg-primary, #0f172a);
+      color: var(--text-secondary, #94a3b8);
+      border: 1px solid var(--border-color, #334155);
+    }
+
+    .log-message {
+      flex: 1;
+      color: var(--text-primary, #e2e8f0);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .log-status-icon {
+      font-size: 11px;
+      flex-shrink: 0;
+    }
+
+    &.log-success .log-status-icon {
+      color: #22c55e;
+    }
+
+    &.log-fail .log-status-icon {
+      color: #ef4444;
+    }
+
+    &.log-pending .log-status-icon {
+      color: #3b82f6;
+    }
+
+    &.log-warning .log-status-icon {
+      color: #f59e0b;
+    }
+  }
+}
+
+@keyframes engineLogFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 
@@ -480,6 +720,44 @@ select.settings-input {
 
 @keyframes spin {
   to { transform: rotate(360deg); }
+}
+
+// ============================================
+// COLUMN RESIZER
+// ============================================
+.column-resizer {
+  width: 8px;
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  flex-shrink: 0;
+  margin: 0 4px;
+  transition: background 0.15s;
+
+  .resizer-line {
+    width: 2px;
+    height: 40px;
+    background: var(--border-color, #334155);
+    border-radius: 2px;
+    transition: height 0.2s, background 0.2s;
+  }
+
+  &:hover {
+    .resizer-line {
+      height: 80px;
+      background: var(--accent, #3b82f6);
+    }
+  }
+
+  &.resizing {
+    .resizer-line {
+      height: 100%;
+      background: var(--accent, #3b82f6);
+      opacity: 0.6;
+    }
+  }
 }
 
 // ============================================
@@ -1142,6 +1420,10 @@ select.settings-input {
     min-height: 60vh;
   }
 
+  .column-resizer {
+    display: none;
+  }
+
   .analysis-controls {
     flex-wrap: wrap;
     gap: 8px;
@@ -1221,6 +1503,17 @@ select.settings-input {
 
   .confirm-dialog {
     max-width: 95vw;
+  }
+}
+
+// Global cursor when resizing columns
+body.col-resizing {
+  cursor: col-resize !important;
+  user-select: none !important;
+
+  * {
+    cursor: col-resize !important;
+    user-select: none !important;
   }
 }
 

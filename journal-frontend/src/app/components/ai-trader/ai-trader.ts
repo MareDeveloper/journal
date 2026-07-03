@@ -1,4 +1,4 @@
-import { Component, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
+import { Component, OnInit, OnDestroy, ChangeDetectorRef, Renderer2, ViewChild, ElementRef } from '@angular/core';
 
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
@@ -10,6 +10,7 @@ import { AiTraderService, AccountInfo, OpenPosition, TradeExecutionRequest } fro
 import { TradeService } from '../../core/services/trade.service';
 import { AiTraderAlertService } from '../../core/services/ai-trader-alert.service';
 import { MonitorAlert, AiMonitorService } from '../../core/services/ai-monitor.service';
+import { SocketService, PriceEngineLogEvent } from '../../core/services/socket.service';
 import { Subscription } from 'rxjs';
 
 interface TraderSettings {
@@ -112,6 +113,22 @@ export class AiTrader implements OnInit, OnDestroy {
   // Error state
   errorMessage: string = '';
 
+  // Engine logs (real-time phase progress from Price Engine)
+  engineLogs: PriceEngineLogEvent[] = [];
+  engineLogsCollapsed: boolean = false;
+  private readonly MAX_ENGINE_LOGS = 50;
+  private engineLogSub: Subscription | null = null;
+
+  // Left column resize
+  leftColumnWidth: number = 340;
+  leftColumnCollapsed: boolean = false;
+  isResizing: boolean = false;
+  private readonly MIN_LEFT_WIDTH = 220;
+  private readonly MAX_LEFT_WIDTH = 600;
+  private resizeStartX: number = 0;
+  private resizeStartWidth: number = 0;
+  private resizeRafId: number | null = null;
+
   // Subscription for incoming alerts from notification bell
   private alertSub: Subscription | null = null;
 
@@ -122,6 +139,8 @@ export class AiTrader implements OnInit, OnDestroy {
     private tradeService: TradeService,
     private aiMonitorService: AiMonitorService,
     private alertService: AiTraderAlertService,
+    private socketService: SocketService,
+    private renderer: Renderer2,
     private cdr: ChangeDetectorRef
   ) {}
 
@@ -139,7 +158,23 @@ export class AiTrader implements OnInit, OnDestroy {
     this.loadUserSettings();
     this.loadMonitorPairs();
     this.loadMarketData();
+
+    // Set initial CSS variable for left column width (avoids Angular binding reflow)
+    const layoutEl = document.querySelector('.ai-trader-layout') as HTMLElement;
+    if (layoutEl) {
+      layoutEl.style.setProperty('--left-col-width', `${this.leftColumnWidth}px`);
+    }
     this.loadTodaysLog();
+
+    // Subscribe to real-time Price Engine phase logs
+    this.engineLogSub = this.socketService.onPriceEngineLog().subscribe((log) => {
+      this.engineLogs.unshift(log);
+      // Keep only the latest entries
+      if (this.engineLogs.length > this.MAX_ENGINE_LOGS) {
+        this.engineLogs.pop();
+      }
+      this.cdr.detectChanges();
+    });
 
     // Check if there's a pending alert from the notification bell
     this.alertSub = this.alertService.pendingAlert$.subscribe((alert) => {
@@ -156,6 +191,9 @@ export class AiTrader implements OnInit, OnDestroy {
   ngOnDestroy() {
     if (this.alertSub) {
       this.alertSub.unsubscribe();
+    }
+    if (this.engineLogSub) {
+      this.engineLogSub.unsubscribe();
     }
   }
 
@@ -797,4 +835,142 @@ export class AiTrader implements OnInit, OnDestroy {
     this.suggestedTrade = null;
     this.executionResult = null;
   }
+
+  // =========================================
+  // ENGINE LOG UTILITY
+  // =========================================
+
+  /**
+   * Get icon class for a phase log entry.
+   */
+  getEngineLogIcon(log: PriceEngineLogEvent): string {
+    switch (log.phase) {
+      case 'phase1': return 'fa-location-dot';
+      case 'phase2': return 'fa-chart-simple';
+      case 'phase3': return 'fa-brain';
+      case 'phase4': return 'fa-rocket';
+      case 'session': return 'fa-user-check';
+      case 'cooldown': return 'fa-hourglass-half';
+      default: return 'fa-circle';
+    }
+  }
+
+  /**
+   * Get status icon (check/cross/pending) for a phase log entry.
+   */
+  getEngineLogStatusIcon(log: PriceEngineLogEvent): string {
+    const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed'];
+    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed'];
+
+    if (successStatuses.includes(log.status)) return 'fa-circle-check';
+    if (failStatuses.includes(log.status)) return 'fa-circle-xmark';
+    if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
+    return 'fa-circle';
+  }
+
+  /**
+   * Get CSS status class for a phase log entry.
+   */
+  getEngineLogStatusClass(log: PriceEngineLogEvent): string {
+    const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed'];
+    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed'];
+
+    if (successStatuses.includes(log.status)) return 'log-success';
+    if (failStatuses.includes(log.status)) return 'log-fail';
+    if (log.status === 'llm_calling') return 'log-pending';
+    if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
+    return 'log-info';
+  }
+
+  /**
+   * Format timestamp to HH:MM:SS
+   */
+  formatLogTime(timestamp: number): string {
+    const d = new Date(timestamp);
+    return d.toLocaleTimeString('en-US', { hour12: false });
+  }
+
+  /**
+   * Clear engine logs
+   */
+  clearEngineLogs() {
+    this.engineLogs = [];
+  }
+
+  // =========================================
+  // LEFT COLUMN RESIZE
+  // =========================================
+
+  /**
+   * Start dragging the column resizer.
+   */
+  startResize(event: MouseEvent): void {
+    event.preventDefault();
+    this.isResizing = true;
+    this.resizeStartX = event.clientX;
+    this.resizeStartWidth = this.leftColumnWidth;
+
+    // Add a global cursor class to avoid flickering
+    document.body.classList.add('col-resizing');
+
+    // Add global listeners
+    document.addEventListener('mousemove', this.onMouseMove);
+    document.addEventListener('mouseup', this.onMouseUp);
+  }
+
+  /**
+   * Handle mouse move during resize — uses requestAnimationFrame for smoothness.
+   */
+  private onMouseMove = (event: MouseEvent): void => {
+    if (!this.isResizing) return;
+
+    // Throttle with requestAnimationFrame
+    if (this.resizeRafId !== null) return;
+
+    this.resizeRafId = requestAnimationFrame(() => {
+      this.resizeRafId = null;
+
+      const delta = event.clientX - this.resizeStartX;
+      const newWidth = this.resizeStartWidth + delta;
+
+      this.leftColumnWidth = Math.min(this.MAX_LEFT_WIDTH, Math.max(this.MIN_LEFT_WIDTH, newWidth));
+      this.leftColumnCollapsed = false;
+
+      // Direct DOM manipulation — no Angular change detection
+      const layoutEl = document.querySelector('.ai-trader-layout') as HTMLElement;
+      if (layoutEl) {
+        layoutEl.style.setProperty('--left-col-width', `${this.leftColumnWidth}px`);
+      }
+    });
+  };
+
+  /**
+   * Handle mouse up to end resize.
+   */
+  private onMouseUp = (): void => {
+    this.isResizing = false;
+    document.body.classList.remove('col-resizing');
+
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+
+    document.removeEventListener('mousemove', this.onMouseMove);
+    document.removeEventListener('mouseup', this.onMouseUp);
+  };
+
+  /**
+   * Double-click to toggle collapse/expand.
+   */
+  toggleLeftColumn(): void {
+    this.leftColumnCollapsed = !this.leftColumnCollapsed;
+
+    // Direct DOM manipulation
+    const layoutEl = document.querySelector('.ai-trader-layout') as HTMLElement;
+    if (layoutEl) {
+      layoutEl.style.setProperty('--left-col-width', this.leftColumnCollapsed ? '0px' : `${this.leftColumnWidth}px`);
+    }
+  }
+
 }

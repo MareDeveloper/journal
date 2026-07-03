@@ -40,6 +40,27 @@ export class NotificationBell implements OnInit, OnDestroy {
         this.cdr.detectChanges();
       })
     );
+
+    // Real-time notifikacije preko Socket.io — odmah osveži alert listu
+    this.subs.push(
+      this.socketService.onTradeAlert().subscribe(() => {
+        this.monitorService.refreshAlerts();
+      })
+    );
+    this.subs.push(
+      this.socketService.onTradeExecuted().subscribe(() => {
+        this.monitorService.refreshAlerts();
+      })
+    );
+    // Takođe reaguj na price-engine logove (phase 1-4)
+    this.subs.push(
+      this.socketService.onPriceEngineLog().subscribe((log) => {
+        // Ako je trade executed, refresh-uj alerts odmah
+        if (log.status === 'trade_executed' || log.phase === 'phase4') {
+          this.monitorService.refreshAlerts();
+        }
+      })
+    );
   }
 
   ngOnDestroy() {
