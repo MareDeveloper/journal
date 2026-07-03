@@ -29,6 +29,13 @@ export interface Strategy {
   entryZoneMin?: number;
   /** Gornja granica entry zone (opciono — ako nije setovana, strategija je samo opisna) */
   entryZoneMax?: number;
+  /**
+   * Ručno postavljen Risk:Reward ratio (opciono).
+   * Ako je 0 ili undefined → Price Engine dinamički računa RR.
+   * Ako je postavljen (npr. 3.0 = 1:3) → koristi se fiksno bez AI kalkulacije.
+   * Primeri: 2.0 = 1:2, 3.0 = 1:3, 1.5 = 1:1.5
+   */
+  riskRewardRatio?: number;
 }
 
 export interface TradingPlan {
@@ -91,3 +98,4 @@ export class TradingPlanService {
     return environment.strapiUrl;
   }
 }
+

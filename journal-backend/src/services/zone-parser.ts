@@ -48,6 +48,20 @@ export interface ActiveZone {
   riskPercent: number;
   /** Da li je zona aktivna */
   active: boolean;
+  /**
+   * Ručno postavljen Risk:Reward ratio od strane korisnika u strategiji.
+   * Ako je 0 ili undefined → Price Engine će dinamički izračunati RR
+   * na osnovu LLM analize (confidence, candle wick, ATR).
+   * Ako je postavljen (npr. 3.0 = 1:3) → koristi se bez AI kalkulacije.
+   */
+  riskRewardRatio?: number;
+  /**
+   * Izvor RR vrednosti — za audit/debug svrhe.
+   * 'manual' = korisnik postavio u strategiji
+   * 'ai_dynamic' = PE izračunao iz LLM podataka
+   * 'default' = fallback na 1:2
+   */
+  rrSource?: 'manual' | 'ai_dynamic' | 'default';
 }
 
 /**
@@ -68,6 +82,13 @@ export interface StrategyRaw {
   environment?: 'demo' | 'real';
   autoExecute?: boolean;
   riskPercent?: number;
+  /**
+   * Opcioni Risk:Reward ratio koji korisnik može postaviti u strategiji.
+   * Ako je 0 ili undefined → Price Engine dinamički računa RR.
+   * Ako je postavljen (npr. 2.5) → koristi se fiksno.
+   * Primeri: 2.0 = 1:2, 3.0 = 1:3, 1.5 = 1:1.5
+   */
+  riskRewardRatio?: number;
 }
 
 /**
@@ -296,6 +317,13 @@ function parseStrategy(
   const autoExecute = strategy.autoExecute !== undefined ? strategy.autoExecute : (globalSettings?.globalAutoExecute ?? true);
   const riskPercent = strategy.riskPercent || globalSettings?.globalRiskPercent || 1.0;
 
+  // Opcioni Risk:Reward ratio — ako je postavljen, PE ga koristi direktno
+  // Ako je 0 ili undefined → PE dinamički računa
+  const riskRewardRatio = strategy.riskRewardRatio && strategy.riskRewardRatio > 0
+    ? strategy.riskRewardRatio
+    : undefined;
+  const rrSource: 'manual' | 'ai_dynamic' | 'default' = riskRewardRatio ? 'manual' : undefined;
+
   // ====================================
   // 5. Kreiraj zonu za svaki pair
   // ====================================
@@ -320,6 +348,8 @@ function parseStrategy(
       autoExecute,
       riskPercent,
       active: true,
+      // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
+      ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
     });
   }
 
@@ -518,8 +548,11 @@ export function isCandleCloseInZone(
 export function formatZonesForLog(zones: ActiveZone[]): string {
   if (zones.length === 0) return '(no active zones)';
 
-  return zones.map(z =>
-    `[${z.userId}] ${z.pair} (${z.epic}) ${z.entryZoneMin}-${z.entryZoneMax} @${z.timeframe} | ` +
-    `env=${z.environment} auto=${z.autoExecute} risk=${z.riskPercent}% | "${z.strategyName}"`
-  ).join('\n  ');
+  return zones.map(z => {
+    const rrInfo = z.riskRewardRatio
+      ? ` RR=1:${z.riskRewardRatio}(${z.rrSource || 'manual'})`
+      : ' RR=auto';
+    return `[${z.userId}] ${z.pair} (${z.epic}) ${z.entryZoneMin}-${z.entryZoneMax} @${z.timeframe} | ` +
+    `env=${z.environment} auto=${z.autoExecute} risk=${z.riskPercent}%${rrInfo} | "${z.strategyName}"`;
+  }).join('\n  ');
 }

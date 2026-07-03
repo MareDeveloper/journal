@@ -41,6 +41,9 @@ export class Discipline implements OnInit {
   strategyFormEntryZoneMin: number | null = null;
   strategyFormEntryZoneMax: number | null = null;
 
+  // Risk:Reward Ratio (opciono — ako je null/0, PE dinamički računa)
+  strategyFormRR: number | null = null;
+
   // Timeframe
   strategyFormTimeframe: string = '15m';
   readonly timeframeOptions: { value: string; label: string }[] = [
@@ -190,6 +193,7 @@ export class Discipline implements OnInit {
     this.strategyFormImageId = null;
     this.strategyFormEntryZoneMin = null;
     this.strategyFormEntryZoneMax = null;
+    this.strategyFormRR = null;
     this.strategyFormTimeframe = '15m';
     this.strategyFormPairs = [];
     this.strategyFormPairInput = '';
@@ -209,6 +213,7 @@ export class Discipline implements OnInit {
     this.strategyFormImageId = strategy.imageId || null;
     this.strategyFormEntryZoneMin = strategy.entryZoneMin ?? null;
     this.strategyFormEntryZoneMax = strategy.entryZoneMax ?? null;
+    this.strategyFormRR = strategy.riskRewardRatio ?? null;
     this.strategyFormPairs = strategy.pairs ? [...strategy.pairs] : [];
     this.strategyFormTimeframe = strategy.timeframe || '15m';
     this.strategyFormPairInput = '';
@@ -224,6 +229,7 @@ export class Discipline implements OnInit {
     this.strategyFormImagePreview = null;
     this.strategyFormEntryZoneMin = null;
     this.strategyFormEntryZoneMax = null;
+    this.strategyFormRR = null;
     this.strategyFormTimeframe = '15m';
     this.strategyFormPairs = [];
     this.strategyFormPairInput = '';
@@ -291,6 +297,7 @@ export class Discipline implements OnInit {
               timeframe: this.strategyFormTimeframe,
               entryZoneMin: this.strategyFormEntryZoneMin ?? undefined,
               entryZoneMax: this.strategyFormEntryZoneMax ?? undefined,
+              riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
             };
           }
         } else {
@@ -307,6 +314,7 @@ export class Discipline implements OnInit {
             timeframe: this.strategyFormTimeframe,
             entryZoneMin: this.strategyFormEntryZoneMin ?? undefined,
             entryZoneMax: this.strategyFormEntryZoneMax ?? undefined,
+            riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
           });
         }
 

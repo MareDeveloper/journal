@@ -64,6 +64,11 @@ export interface TradeExecutionRequest {
 }
 
 /**
+ * Tip RR izvora — za audit i logovanje.
+ */
+export type RRSource = 'manual' | 'ai_llm_suggested' | 'ai_dynamic_calculated' | 'default';
+
+/**
  * Rezultat LLM poziva (Faza 3).
  */
 export interface LLMConfirmation {
@@ -71,6 +76,12 @@ export interface LLMConfirmation {
   direction: 'BUY' | 'SELL' | null;
   reasoning: string;
   confidence: number; // 0-100
+  /**
+   * Opcioni: LLM može predložiti R:R multiplikator na osnovu candle strukture.
+   * Npr.: 2.5 = 1:2.5, 3.0 = 1:3
+   * Ako je null ili 0 → PE će sam izračunati dinamički RR.
+   */
+  suggestedRR?: number;
 }
 
 // ================================================
@@ -96,6 +107,9 @@ export class PriceEngine {
    */
   private lastLLMCheck: Map<string, number> = new Map();
   private readonly LLM_COOLDOWN_MS = 15 * 60 * 1000; // 15 minuta
+
+  /** Da li je poll ciklus trenutno u toku — sprečava preklapanje */
+  private isPollingInProgress: boolean = false;
 
   /** Timer ID za polling */
   private pollTimer: NodeJS.Timeout | null = null;
@@ -337,6 +351,13 @@ export class PriceEngine {
    * Koristi jednu autentikaciju po ciklusu, sa refresh-om na 401.
    */
   private async pollAllPrices(): Promise<void> {
+    if (this.isPollingInProgress) {
+      this.strapi.log.warn('[PriceEngine] ⚠️ Previous poll cycle still in progress, skipping...');
+      return;
+    }
+
+    this.isPollingInProgress = true;
+
     const epics = Array.from(this.activeZones.keys());
     if (epics.length === 0) return;
 
@@ -405,6 +426,8 @@ export class PriceEngine {
       }
     } catch (err: any) {
       this.strapi.log.warn(`[PriceEngine] Auth failed during poll: ${err.message}`);
+    } finally {
+      this.isPollingInProgress = false;
     }
   }
 
@@ -435,6 +458,22 @@ export class PriceEngine {
 
       this.stats.phase1Passed++;
 
+      // Emituj Phase 1 događaj frontendu
+      if (zone.userId) {
+        this.emitSocketEvent('price-engine:log', {
+          userId: zone.userId,
+          phase: 'phase1',
+          status: 'price_in_zone',
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          price: midPrice,
+          zoneMin: zone.entryZoneMin,
+          zoneMax: zone.entryZoneMax,
+          message: `📍 Phase 1: ${zone.pair} price ${midPrice.toFixed(5)} INSIDE zone [${zone.entryZoneMin}-${zone.entryZoneMax}]`,
+          timestamp: Date.now(),
+        });
+      }
+
       // ============================================
       // FAZA 2: Da li se sveća zatvorila u zoni?
       // ============================================
@@ -445,6 +484,30 @@ export class PriceEngine {
 
       if (candleEvent) {
         this.strapi.log.info(`[PriceEngine] 🔥 CANDLE CLOSED for ${zone.pair} @${zone.timeframe}: O=${candleEvent.candle.open} H=${candleEvent.candle.high} L=${candleEvent.candle.low} C=${candleEvent.candle.close} vol=${candleEvent.candle.volume} isInZone=${candleEvent.isInZone}`);
+
+        // Emituj Candle Closed događaj frontendu
+        if (zone.userId) {
+          const zoneLabel = candleEvent.isInZone ? 'INSIDE zone' : 'OUTSIDE zone';
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase2',
+            status: candleEvent.isInZone ? 'candle_in_zone' : 'candle_outside_zone',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            candle: {
+              open: candleEvent.candle.open,
+              high: candleEvent.candle.high,
+              low: candleEvent.candle.low,
+              close: candleEvent.candle.close,
+              volume: candleEvent.candle.volume,
+            },
+            isInZone: candleEvent.isInZone,
+            zoneMin: zone.entryZoneMin,
+            zoneMax: zone.entryZoneMax,
+            message: `🕯️ Candle closed for ${zone.pair} @${zone.timeframe}: O=${candleEvent.candle.open} H=${candleEvent.candle.high} L=${candleEvent.candle.low} C=${candleEvent.candle.close} — ${zoneLabel}`,
+            timestamp: Date.now(),
+          });
+        }
       } else {
         continue; // Sveća se nije zatvorila — čekamo sledeći tick
       }
@@ -458,6 +521,21 @@ export class PriceEngine {
         this.strapi.log.info(
           `[PriceEngine] ⏭️ Phase 2 FAILED: close=${candleEvent.candle.close} OUTSIDE zone [${zone.entryZoneMin}-${zone.entryZoneMax}] for ${zone.pair}`
         );
+        // Emituj Phase 2 FAILED događaj frontendu
+        if (zone.userId) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase2',
+            status: 'failed',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            close: candleEvent.candle.close,
+            zoneMin: zone.entryZoneMin,
+            zoneMax: zone.entryZoneMax,
+            message: `⏭️ Phase 2 FAILED: ${zone.pair} close ${candleEvent.candle.close.toFixed(5)} OUTSIDE zone [${zone.entryZoneMin}-${zone.entryZoneMax}]`,
+            timestamp: Date.now(),
+          });
+        }
         continue;
       }
 
@@ -466,19 +544,21 @@ export class PriceEngine {
         `[PriceEngine] ✅ Phase 2 PASSED: close=${candleEvent.candle.close} INSIDE zone [${zone.entryZoneMin}-${zone.entryZoneMax}] for ${zone.pair}`
       );
 
-      // ============================================
-      // SESSION CHECK: Preskoči Fazu 3 i 4 ako korisnik nije aktivan
-      // ============================================
-      const isUserActive = this.isUserSessionActive(zone.userId);
-      if (!isUserActive) {
-        this.strapi.log.info(
-          `[PriceEngine] ⏭️ Skipping Phase 3/4 for user ${zone.userId} — no active session`
-        );
-        continue;
+      // Emituj Phase 2 PASSED događaj frontendu
+      if (zone.userId) {
+        this.emitSocketEvent('price-engine:log', {
+          userId: zone.userId,
+          phase: 'phase2',
+          status: 'passed',
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          close: candleEvent.candle.close,
+          zoneMin: zone.entryZoneMin,
+          zoneMax: zone.entryZoneMax,
+          message: `✅ Phase 2 PASSED: ${zone.pair} close ${candleEvent.candle.close.toFixed(5)} INSIDE zone [${zone.entryZoneMin}-${zone.entryZoneMax}]`,
+          timestamp: Date.now(),
+        });
       }
-      this.strapi.log.info(
-        `[PriceEngine] ✅ Session active for user ${zone.userId}, proceeding to Phase 3...`
-      );
 
       // ============================================
       // FAZA 3: LLM potvrda price action retesta
@@ -491,6 +571,19 @@ export class PriceEngine {
         this.strapi.log.info(
           `[PriceEngine] ⏳ Cooldown active for zone ${zone.strategyId} user ${zone.userId} — ${Math.round(remainingSec / 60)}min ${remainingSec % 60}s remaining`
         );
+        // Emituj Cooldown događaj frontendu
+        if (zone.userId) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'cooldown',
+            status: 'active',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            remainingSec,
+            message: `⏳ Cooldown active for ${zone.pair} — ${Math.round(remainingSec / 60)}min ${remainingSec % 60}s remaining`,
+            timestamp: Date.now(),
+          });
+        }
         continue;
       }
       this.lastLLMCheck.set(cooldownKey, Date.now());
@@ -498,6 +591,27 @@ export class PriceEngine {
       this.strapi.log.info(
         `[PriceEngine] 🤖 Calling LLM for ${zone.pair} ${zone.zoneDirection} | Zone: ${zone.entryZoneMin}-${zone.entryZoneMax} | Candle: O=${candleEvent.candle.open} H=${candleEvent.candle.high} L=${candleEvent.candle.low} C=${candleEvent.candle.close}`
       );
+
+      // Emituj LLM Calling događaj frontendu
+      if (zone.userId) {
+        this.emitSocketEvent('price-engine:log', {
+          userId: zone.userId,
+          phase: 'phase3',
+          status: 'llm_calling',
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          zoneMin: zone.entryZoneMin,
+          zoneMax: zone.entryZoneMax,
+          candle: {
+            open: candleEvent.candle.open,
+            high: candleEvent.candle.high,
+            low: candleEvent.candle.low,
+            close: candleEvent.candle.close,
+          },
+          message: `🤖 Calling LLM for ${zone.pair} ${zone.zoneDirection}`,
+          timestamp: Date.now(),
+        });
+      }
 
       const llmResult = await this.callLLMForConfirmation(
         zone, candleEvent
@@ -509,6 +623,21 @@ export class PriceEngine {
         this.strapi.log.info(
           `[PriceEngine] ❌ LLM rejected setup for ${zone.pair}: ${llmResult.reasoning?.substring(0, 100)}`
         );
+        // Emituj LLM Rejected događaj frontendu
+        if (zone.userId) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase3',
+            status: 'llm_rejected',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            direction: null,
+            confidence: 0,
+            reasoning: llmResult.reasoning?.substring(0, 200) || '',
+            message: `❌ LLM rejected setup for ${zone.pair}: ${llmResult.reasoning?.substring(0, 100)}`,
+            timestamp: Date.now(),
+          });
+        }
         continue; // LLM nije potvrdio — preskoči
       }
 
@@ -522,6 +651,22 @@ export class PriceEngine {
         `Confidence: ${llmResult.confidence}% | Reasoning: ${llmResult.reasoning?.substring(0, 200)}`
       );
 
+      // Emituj LLM Confirmed događaj frontendu
+      if (zone.userId) {
+        this.emitSocketEvent('price-engine:log', {
+          userId: zone.userId,
+          phase: 'phase3',
+          status: 'llm_confirmed',
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          direction: llmResult.direction,
+          confidence: llmResult.confidence,
+          reasoning: llmResult.reasoning?.substring(0, 200) || '',
+          message: `✅ LLM CONFIRMED ${zone.pair} ${llmResult.direction} (${llmResult.confidence}% confidence)`,
+          timestamp: Date.now(),
+        });
+      }
+
       try {
         await this.executeTrade(
           zone,
@@ -531,10 +676,37 @@ export class PriceEngine {
           llmResult
         );
         this.stats.phase4Executed++;
+        // Emituj Phase 4 success događaj frontendu
+        if (zone.userId) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase4',
+            status: 'trade_executed',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            direction: llmResult.direction,
+            message: `🚀 Phase 4: Trade EXECUTED for ${zone.pair} ${llmResult.direction}`,
+            timestamp: Date.now(),
+          });
+        }
       } catch (err: any) {
         this.strapi.log.error(
           `[PriceEngine] ❌ Trade execution failed for ${zone.pair}: ${err.message}`
         );
+        // Emituj Phase 4 failure događaj frontendu
+        if (zone.userId) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase4',
+            status: 'execution_failed',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            direction: llmResult.direction,
+            error: err.message,
+            message: `❌ Phase 4: Trade execution FAILED for ${zone.pair}: ${err.message}`,
+            timestamp: Date.now(),
+          });
+        }
       }
     }
   }
@@ -577,6 +749,10 @@ export class PriceEngine {
       const candleWick = candle.high - Math.max(candle.open, candle.close);
       const candleTail = Math.min(candle.open, candle.close) - candle.low;
 
+      // Proveri da li je korisnik već postavio manualni RR u strategiji
+      // Ako jeste — ne pitamo LLM za suggestedRR (ušteda tokena)
+      const hasManualRR = !!zone.riskRewardRatio && zone.riskRewardRatio > 0;
+
       const systemPrompt = `You are a professional price action analyst.
 You analyze candle close data to confirm trade setups.
 You ONLY respond with JSON. No markdown, no explanation.
@@ -584,14 +760,20 @@ You ONLY respond with JSON. No markdown, no explanation.
 Your job: Given a candle that closed inside an entry zone, determine if:
 1. The candle shows a valid retest of the zone (e.g., rejection wick, strong close)
 2. The direction is BUY or SELL based on the candle structure
-3. The confidence level (0-100) of the setup
+3. The confidence level (0-100) of the setup${!hasManualRR ? `
+4. Optionally suggest a Risk:Reward ratio (suggestedRR) based on the candle structure:
+   - Strong rejection wick (>50% of candle) + good close → higher RR (e.g., 2.5-3.0)
+   - Moderate wick + close inside zone → moderate RR (e.g., 1.5-2.0)
+   - Weak close, barely inside zone → lower RR (e.g., 1.0-1.5)
+   - Leave null if unsure. Values should be between 1.0 and 5.0.` : ''}
 
 Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,
   "direction": "BUY" or "SELL" or null,
   "reasoning": "brief explanation of price action",
-  "confidence": 0-100
+  "confidence": 0-100${!hasManualRR ? `,
+  "suggestedRR": 2.5 or null (optional, based on candle strength)` : ''}
 }`;
 
       const userPrompt = `## ENTRY ZONE
@@ -661,6 +843,10 @@ If NO, why not?`;
         direction: parsed.direction === 'BUY' ? 'BUY' : parsed.direction === 'SELL' ? 'SELL' : null,
         reasoning: parsed.reasoning || 'No reasoning provided',
         confidence: typeof parsed.confidence === 'number' ? Math.min(100, Math.max(0, parsed.confidence)) : 50,
+        // Extrahuj suggestedRR ako ga je LLM vratio (opciono)
+        suggestedRR: parsed.suggestedRR && typeof parsed.suggestedRR === 'number' && parsed.suggestedRR > 0
+          ? Math.min(Math.max(parsed.suggestedRR, 1.0), 5.0)
+          : undefined,
       };
     } catch {
       return {
@@ -675,7 +861,7 @@ If NO, why not?`;
   /**
    * FAZA 4: Izvrši trade nakon LLM potvrde.
    *
-   * 1. Izračunaj SL/TP/Size (back-end matematika)
+   * 1. Izračunaj SL/TP/Size (back-end matematika sa dinamičkim RR)
    * 2. Kreiraj "pending review" alert (kao AI Monitor)
    * 3. Ako je autoExecute=true, sačekaj 60s pa izvrši preko Capital.com API-ja
    * 4. Emituj Socket.io događaj frontendu
@@ -688,23 +874,46 @@ If NO, why not?`;
     llmResult: LLMConfirmation
   ): Promise<void> {
     // ============================================
-    // 1. Izračunaj SL/TP/Size
+    // 1. Izračunaj SL/TP/Size sa dinamičkim RR
     // ============================================
     const entryPrice = direction === 'BUY' ? tick.ask : tick.bid;
     const atr = this.calculateSimpleATR(zone.epic);
-    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr);
-    const takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss);
+
+    // Izračunaj Stop Loss — strukturalni (iza candle) ili ATR-based
+    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent);
+
+    // Odredi Risk:Reward ratio — dinamički, na osnovu prioriteta:
+    //   1. zone.riskRewardRatio (manual, user-set)
+    //   2. llmResult.suggestedRR (LLM suggested)
+    //   3. calculateDynamicRR() (PE calculated from confidence + wick + ATR)
+    //   4. Fallback 1:2
+    const { ratio: rrMultiplier, source: rrSource } = this.determineRiskRewardRatio(
+      zone, llmResult, candleEvent, atr, entryPrice
+    );
+
+    // Izračunaj Take Profit sa dinamičkim RR umesto fiksnog 1:2
+    const takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss, rrMultiplier);
     const priceRisk = Math.abs(entryPrice - stopLoss);
 
-    // Dobavi account balance za korisnika
-    let accountBalance = 10000; // Default
+    this.strapi.log.info(
+      `[PriceEngine] 📐 RR decision: 1:${rrMultiplier} (source: ${rrSource}) | ` +
+      `Entry: ${entryPrice} SL: ${stopLoss} TP: ${takeProfit} | Risk: ${priceRisk.toFixed(5)} pips`
+    );
+
+    // Dobavi stvarni account balance sa Capital.com API-ja
+    let accountBalance: number;
     try {
-      const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
-        where: { id: zone.userId },
-      });
-      accountBalance = user?.account_balance || 10000;
-    } catch {
-      // Ako ne možemo dohvatiti, koristimo default
+      const { getAccountInfo } = await import('../api/ai-trader/services/ai-trader.js');
+      const accountInfo = await getAccountInfo(this.strapi, zone.userId, zone.environment);
+      if (accountInfo && accountInfo.balance > 0) {
+        accountBalance = accountInfo.balance;
+      } else {
+        this.strapi.log.error(`[PriceEngine] ❌ Cannot proceed: account balance is 0 or unavailable for user ${zone.userId} on ${zone.environment}`);
+        return; // Prekini izvršenje — ne trejdaj sa $0
+      }
+    } catch (err: any) {
+      this.strapi.log.error(`[PriceEngine] ❌ Cannot proceed: failed to fetch account balance for user ${zone.userId} on ${zone.environment}: ${err.message}`);
+      return; // Prekini izvršenje — ne trejdaj bez balansa
     }
 
     const riskPercent = zone.riskPercent || 1.0;
@@ -734,6 +943,9 @@ If NO, why not?`;
       riskAmount: Math.round(actualRiskAmount * 100) / 100,
       accountBalance: accountBalance,
       riskPercent: riskPercent,
+      // Dodaj informacije o RR-u u alert
+      riskRewardRatio: rrMultiplier,
+      rrSource: rrSource,
       publishedAt: new Date(),
     };
 
@@ -764,6 +976,8 @@ If NO, why not?`;
       riskAmount: Math.round(actualRiskAmount * 100) / 100,
       accountBalance: accountBalance,
       riskPercent: riskPercent,
+      riskRewardRatio: rrMultiplier,
+      rrSource: rrSource,
     });
 
     // ============================================
@@ -791,6 +1005,8 @@ If NO, why not?`;
         message: `${direction} signal detected on ${zone.pair} (${zone.timeframe}). Auto-executing in 60s unless cancelled.`,
         reasoning: llmResult.reasoning,
         strategyName: zone.strategyName,
+        rrMultiplier,
+        rrSource,
         candle: {
           open: candleEvent.candle.open,
           high: candleEvent.candle.high,
@@ -853,6 +1069,8 @@ If NO, why not?`;
           takeProfit,
           size: finalSize,
           strategyName: zone.strategyName,
+          rrMultiplier,
+          rrSource,
           timestamp: Date.now(),
         });
 
@@ -877,6 +1095,8 @@ If NO, why not?`;
         message: `${direction} signal detected on ${zone.pair} (${zone.timeframe}). Manual review required.`,
         reasoning: llmResult.reasoning,
         strategyName: zone.strategyName,
+        rrMultiplier,
+        rrSource,
         candle: {
           open: candleEvent.candle.open,
           high: candleEvent.candle.high,
@@ -900,9 +1120,31 @@ If NO, why not?`;
   }
 
   /**
-   * Izračunaj Stop Loss na osnovu smera, cene i ATR-a.
+   * Izračunaj Stop Loss na osnovu smera, cene, ATR-a i opcionog sugerisanog SL nivoa.
+   *
+   * Prioritet SL određivanja:
+   *   1. Strukturalni SL — iza candle low (BUY) ili candle high (SELL) close event-a
+   *   2. ATR-based — 1.5× ATR distance (trenutni default)
    */
-  private calculateStopLoss(direction: 'BUY' | 'SELL', entryPrice: number, atr: number): number {
+  private calculateStopLoss(
+    direction: 'BUY' | 'SELL',
+    entryPrice: number,
+    atr: number,
+    candle?: CandleCloseEvent
+  ): number {
+    if (candle) {
+      if (direction === 'BUY') {
+        // SL just below the candle low (structural)
+        const structuralSL = candle.candle.low - (candle.candle.low * 0.0001); // 0.01% buffer
+        return Math.round(structuralSL * 10000) / 10000;
+      } else {
+        // SL just above the candle high (structural)
+        const structuralSL = candle.candle.high + (candle.candle.high * 0.0001);
+        return Math.round(structuralSL * 10000) / 10000;
+      }
+    }
+
+    // Fallback: ATR-based SL (konzervativni pristup)
     const slDistance = Math.max(atr, entryPrice * 0.001); // Minimum 0.1%
 
     if (direction === 'BUY') {
@@ -913,15 +1155,168 @@ If NO, why not?`;
   }
 
   /**
-   * Izračunaj Take Profit na osnovu 1:2 RRR.
+   * Dinamički izračunaj Risk:Reward ratio na osnovu dostupnih informacija.
+   *
+   * Prioritet RR određivanja (PRVI postavljeni nivo se koristi):
+   *   1. MANUAL:   zone.riskRewardRatio (korisnik postavio u strategiji) → direktno koristi
+   *   2. AI_LLM:   llmResult.suggestedRR (LLM predložio na osnovu candle strukture) → koristi ako je confidence >= 60
+   *   3. AI_DYNAMIC: PE izračunava na osnovu confidence + wick rejection + ATR
+   *   4. DEFAULT:  Fallback na 1:2
+   *
+   * @returns { ratio: number; source: RRSource }
    */
-  private calculateTakeProfit(direction: 'BUY' | 'SELL', entryPrice: number, stopLoss: number): number {
+  private determineRiskRewardRatio(
+    zone: ActiveZone,
+    llmResult: LLMConfirmation,
+    candleEvent: CandleCloseEvent,
+    atr: number,
+    entryPrice: number
+  ): { ratio: number; source: RRSource } {
+    // ============================================
+    // NIVO 1: MANUAL — korisnik postavio RR u strategiji
+    // ============================================
+    if (zone.riskRewardRatio && zone.riskRewardRatio > 0) {
+      this.strapi.log.info(
+        `[PriceEngine] 📐 Using MANUAL RR: 1:${zone.riskRewardRatio} for strategy "${zone.strategyName}"`
+      );
+      return { ratio: zone.riskRewardRatio, source: 'manual' };
+    }
+
+    // ============================================
+    // NIVO 2: AI LLM SUGGESTED — LLM predložio RR i confidence >= 60
+    // ============================================
+    if (llmResult.suggestedRR && llmResult.suggestedRR > 0 && llmResult.confidence >= 60) {
+      const clampedRR = Math.min(Math.max(llmResult.suggestedRR, 1.0), 5.0); // Clamp 1:1 do 1:5
+      this.strapi.log.info(
+        `[PriceEngine] 📐 Using LLM-suggested RR: 1:${clampedRR} (confidence: ${llmResult.confidence}%)`
+      );
+      return { ratio: clampedRR, source: 'ai_llm_suggested' };
+    }
+
+    // ============================================
+    // NIVO 3: AI DYNAMIC — PE izračunava iz dostupnih podataka
+    // ============================================
+    const dynamicRR = this.calculateDynamicRR(llmResult, candleEvent, atr, entryPrice);
+    this.strapi.log.info(
+      `[PriceEngine] 📐 Using AI-dynamic RR: 1:${dynamicRR} (confidence: ${llmResult.confidence}%, wick: ${this.getWickRatio(candleEvent)}%)`
+    );
+    return { ratio: dynamicRR, source: 'ai_dynamic_calculated' };
+
+    // NIVO 4: DEFAULT (1:2) — ovo se nikad ne bi trebalo desiti jer calculateDynamicRR uvek vraća >= 1.0
+  }
+
+  /**
+   * Izračunaj RR na osnovu LLM confidence-a, wick rejection-a i ATR-a.
+   * Ovo je čista matematika — nema LLM poziva.
+   *
+   * Faktori koji utiču na RR:
+   *   - Confidence (0-100): viši confidence = viši RR
+   *   - Wick rejection ratio: jaka reakcija na ivici zone = viši RR
+   *   - ATR volatilnost: veća volatilnost = veći RR (do limita)
+   *
+   * @returns RR multiplikator (npr. 2.0 = 1:2, 3.5 = 1:3.5)
+   */
+  private calculateDynamicRR(
+    llmResult: LLMConfirmation,
+    candleEvent: CandleCloseEvent,
+    atr: number,
+    entryPrice: number
+  ): number {
+    let rr = 2.0; // Start from 1:2 default
+
+    // ---- Faktor 1: Confidence (0-100) ----
+    if (llmResult.confidence >= 85) {
+      rr += 0.8; // Very high confidence → 1:2.8
+    } else if (llmResult.confidence >= 70) {
+      rr += 0.5; // High confidence → 1:2.5
+    } else if (llmResult.confidence >= 60) {
+      rr += 0.2; // Moderate confidence → 1:2.2
+    } else if (llmResult.confidence < 50) {
+      rr -= 0.5; // Low confidence → 1:1.5
+    }
+
+    // ---- Faktor 2: Wick rejection strength ----
+    const candle = candleEvent.candle;
+    const candleRange = candle.high - candle.low;
+    const entryZoneWidth = candleEvent.zoneMax - candleEvent.zoneMin;
+
+    if (candleRange > 0) {
+      let rejectionRatio = 0;
+
+      if (llmResult.direction === 'BUY') {
+        // For BUY: look at lower tail (rejection below)
+        const lowerTail = Math.min(candle.open, candle.close) - candle.low;
+        rejectionRatio = lowerTail / candleRange;
+      } else if (llmResult.direction === 'SELL') {
+        // For SELL: look at upper wick (rejection above)
+        const upperWick = candle.high - Math.max(candle.open, candle.close);
+        rejectionRatio = upperWick / candleRange;
+      }
+
+      // Strong rejection (wick > 50% of candle) → larger move expected
+      if (rejectionRatio > 0.6) {
+        rr += 0.5; // Very strong rejection
+      } else if (rejectionRatio > 0.4) {
+        rr += 0.3; // Strong rejection
+      } else if (rejectionRatio > 0.25) {
+        rr += 0.1; // Moderate rejection
+      }
+
+      // Zone width factor: narrow zone = tighter stop = better RR potential
+      const zoneRatio = entryPrice > 0 ? entryZoneWidth / entryPrice : 0;
+      if (zoneRatio < 0.001 && zoneRatio > 0) {
+        rr += 0.3; // Very narrow zone (e.g., scalp setup)
+      }
+    }
+
+    // ---- Faktor 3: ATR volatilnost ----
+    const atrPercent = entryPrice > 0 ? (atr / entryPrice) * 100 : 0;
+    if (atrPercent > 0.5) {
+      rr = Math.min(rr + 0.3, 5.0); // Higher RR for volatile pairs, cap at 1:5
+    } else if (atrPercent < 0.1) {
+      rr = Math.max(rr - 0.3, 1.0); // Lower RR for quiet pairs, min 1:1
+    }
+
+    // Round to 1 decimal place and clamp between 1.0 and 5.0
+    return Math.min(Math.max(Math.round(rr * 10) / 10, 1.0), 5.0);
+  }
+
+  /**
+   * Izračunaj wick/tail procenat za logovanje.
+   */
+  private getWickRatio(candleEvent: CandleCloseEvent): string {
+    const candle = candleEvent.candle;
+    const range = candle.high - candle.low;
+    if (range <= 0) return '0';
+
+    const upperWick = (candle.high - Math.max(candle.open, candle.close)) / range * 100;
+    const lowerTail = (Math.min(candle.open, candle.close) - candle.low) / range * 100;
+
+    return `upper=${upperWick.toFixed(0)}% lower=${lowerTail.toFixed(0)}%`;
+  }
+
+  /**
+   * Izračunaj Take Profit na osnovu dinamičkog RR (Risk:Reward) umesto fiksnog 1:2.
+   *
+   * TP = entryPrice ± (|entryPrice - stopLoss| * riskRewardMultiplier)
+   *
+   * @param direction — BUY ili SELL
+   * @param entryPrice — cena ulaska
+   * @param stopLoss — cena stop loss-a
+   * @param rrMultiplier — Risk:Reward multiplikator (npr. 2.0 = 1:2, 3.0 = 1:3)
+   */
+  private calculateTakeProfit(
+    direction: 'BUY' | 'SELL',
+    entryPrice: number,
+    stopLoss: number,
+    rrMultiplier: number
+  ): number {
     const priceRisk = Math.abs(entryPrice - stopLoss);
 
     if (direction === 'BUY') {
-      return Math.round((entryPrice + priceRisk * 2) * 10000) / 10000;
+      return Math.round((entryPrice + priceRisk * rrMultiplier) * 10000) / 10000;
     } else {
-      return Math.round((entryPrice - priceRisk * 2) * 10000) / 10000;
+      return Math.round((entryPrice - priceRisk * rrMultiplier) * 10000) / 10000;
     }
   }
 
@@ -951,11 +1346,9 @@ If NO, why not?`;
         forceOpen: true,
       };
 
-      // Dodaj SL i TP ako su validni
+      // Dodaj SL i TP ako su validni — Capital.com API format: stopLevel, profitLevel
       if (stopLoss > 0) {
-        payload.stopLoss = {
-          level: stopLoss,
-        };
+        payload.stopLevel = stopLoss;
       }
       if (takeProfit > 0) {
         payload.profitLevel = takeProfit;
@@ -1073,6 +1466,8 @@ If NO, why not?`;
     riskAmount?: number;
     accountBalance?: number;
     riskPercent?: number;
+    riskRewardRatio?: number;   // NOVO: dinamički RR
+    rrSource?: string;          // NOVO: izvor RR-a
   }): Promise<void> {
     try {
       const { sendTradeAlertEmail } = await import('./email.js');
@@ -1104,16 +1499,9 @@ If NO, why not?`;
    * Proveri da li korisnik ima aktivnu Socket.io sesiju.
    * Ako nema, preskačemo Fazu 3 (LLM) i Fazu 4 (trade) za njega.
    */
-  private isUserSessionActive(userId: number): boolean {
-    try {
-      const { SessionTracker } = require('./session-tracker');
-      return SessionTracker.hasActiveUsers(); // Bar jedan korisnik mora biti povezan
-    } catch {
-      return true; // Ako ne možemo učitati tracker, dozvoli nastavak (fallback)
-    }
-  }
-
   /**
+
+
    * Vrati statistiku za monitoring.
    */
   getStats() {
@@ -1136,7 +1524,10 @@ If NO, why not?`;
     Array.from(this.activeZones.entries()).forEach(([epic, zones]) => {
       output += `\n${epic}:`;
       zones.forEach(z => {
-        output += `\n  [${z.userId}] ${z.pair} ${z.entryZoneMin}-${z.entryZoneMax} @${z.timeframe} | auto=${z.autoExecute} "${z.strategyName}"`;
+        const rrInfo = z.riskRewardRatio
+          ? ` RR=1:${z.riskRewardRatio}(${z.rrSource || 'manual'})`
+          : ' RR=auto';
+        output += `\n  [${z.userId}] ${z.pair} ${z.entryZoneMin}-${z.entryZoneMax} @${z.timeframe} | auto=${z.autoExecute} risk=${z.riskPercent}%${rrInfo} "${z.strategyName}"`;
       });
     });
     return output || '(no active zones)';
