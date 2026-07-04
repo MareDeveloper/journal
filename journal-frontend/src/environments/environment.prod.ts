@@ -4,3 +4,4 @@ export const environment = {
   apiUrl: 'https://journal-h1la.onrender.com/api',
   strapiUrl: 'https://journal-h1la.onrender.com/',
 };
+

@@ -32,7 +32,8 @@ async function hasAiTraderAccess(strapi, userId) {
       where: { email: ownerEmail },
     });
     if (!ownerUser) return false;
-    const accessUsers = ownerUser.ai_trader_access_users || [];
+    const rawAccess = ownerUser.ai_trader_access_users;
+    const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
     return accessUsers.includes(userId);
   } catch (e) {
     return false;

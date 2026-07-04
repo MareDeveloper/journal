@@ -11,8 +11,6 @@ export default [
             "'self'",
             'https:',
             process.env.ALLOWED_ORIGIN_localhost,
-            process.env.ALLOWED_ORIGIN_STABLE,
-            process.env.ALLOWED_ORIGIN_ANGULAR,
             process.env.ALLOWED_ORIGIN_PROD,
           ].filter(Boolean),
           'img-src': ["'self'", 'data:', 'blob:', 'https://market-assets.strapi.io'],
@@ -31,10 +29,7 @@ export default [
     config: {
       origin: [
         process.env.ALLOWED_ORIGIN_localhost,
-        process.env.ALLOWED_ORIGIN_STABLE,
-        process.env.ALLOWED_ORIGIN_ANGULAR,
         process.env.ALLOWED_ORIGIN_PROD,
-        'http://localhost:1337',
       ],
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
       headers: ['Content-Type', 'Authorization', 'Origin', 'Accept'],
