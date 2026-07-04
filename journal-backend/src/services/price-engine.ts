@@ -1433,8 +1433,8 @@ If NO, why not?`;
     try {
       const ownerUser = await this.getOwnerUser();
       if (!ownerUser) return [];
-
-      const allowedUserIds: number[] = ownerUser.ai_monitor_auto_execute_users || [];
+      const rawAllowed = ownerUser.ai_monitor_auto_execute_users;
+      const allowedUserIds: number[] = Array.isArray(rawAllowed) ? rawAllowed : [];
       if (allowedUserIds.length === 0) return [];
 
       const users = await this.strapi.db.query('plugin::users-permissions.user').findMany({

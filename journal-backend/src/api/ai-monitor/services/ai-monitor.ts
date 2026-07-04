@@ -40,7 +40,8 @@ async function isUserAllowedAutoExecute(strapi: any, userId: number): Promise<bo
     if (!ownerUser) return false;
 
     // The allowed list is stored on the owner's record
-    const allowedUsers: number[] = ownerUser.ai_monitor_auto_execute_users || [];
+    const rawAllowed = ownerUser.ai_monitor_auto_execute_users;
+    const allowedUsers: number[] = Array.isArray(rawAllowed) ? rawAllowed : [];
     return allowedUsers.includes(userId);
   } catch {
     return false;
@@ -1104,7 +1105,8 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
               where: { email: ownerEmail },
             });
             if (ownerUser) {
-              const allowedUserIds: number[] = ownerUser.ai_monitor_auto_execute_users || [];
+              const rawAllowed = ownerUser.ai_monitor_auto_execute_users;
+              const allowedUserIds: number[] = Array.isArray(rawAllowed) ? rawAllowed : [];
               if (allowedUserIds.length > 0) {
                 const allowedUsers = await strapi.db.query('plugin::users-permissions.user').findMany({
                   where: { id: { $in: allowedUserIds } },

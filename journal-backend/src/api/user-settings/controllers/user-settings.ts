@@ -70,7 +70,8 @@ export default {
             where: { email: ownerEmail },
           });
           if (ownerUser) {
-            const accessUsers = ownerUser.ai_trader_access_users || [];
+            const rawAccess = ownerUser.ai_trader_access_users;
+            const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
             hasAiTraderAccess = accessUsers.includes(numericId);
           }
         } catch (e) {
@@ -297,25 +298,33 @@ export default {
         where: { id: numericId },
       });
 
+      if (!dbUser) {
+        return ctx.notFound('Authenticated user not found');
+      }
+
       const ownerEmail = process.env.JOURNAL_USER_EMAIL;
-      if (!ownerEmail || dbUser?.email !== ownerEmail) {
+      if (!ownerEmail || dbUser.email !== ownerEmail) {
         return ctx.forbidden('Only the app owner can manage auto-execute permissions');
       }
 
       // Read current auto-execute users list (stored on the owner's record)
-      const allowedUsers: number[] = dbUser.ai_monitor_auto_execute_users || [];
+      // JSON polja mogu doci kao string (neparsirani JSON) iz baze
+      const rawAllowed = dbUser.ai_monitor_auto_execute_users;
+      const allowedUsers: number[] = Array.isArray(rawAllowed) ? rawAllowed : [];
+
+      const targetId = Number(targetUserId);
 
       let updatedList: number[];
       if (allow) {
         // Add user ID to the list
-        if (!allowedUsers.includes(targetUserId)) {
-          updatedList = [...allowedUsers, targetUserId];
+        if (!allowedUsers.includes(targetId)) {
+          updatedList = [...allowedUsers, targetId];
         } else {
           updatedList = allowedUsers;
         }
       } else {
         // Remove user ID from the list
-        updatedList = allowedUsers.filter(id => id !== targetUserId);
+        updatedList = allowedUsers.filter(id => id !== targetId);
       }
 
       // Update the owner's record
@@ -373,22 +382,30 @@ export default {
         where: { id: numericId },
       });
 
+      if (!dbUser) {
+        return ctx.notFound('Authenticated user not found');
+      }
+
       const ownerEmail = process.env.JOURNAL_USER_EMAIL;
-      if (!ownerEmail || dbUser?.email !== ownerEmail) {
+      if (!ownerEmail || dbUser.email !== ownerEmail) {
         return ctx.forbidden('Only the app owner can manage AI Trader access');
       }
 
-      const accessUsers = dbUser.ai_trader_access_users || [];
+      // JSON polja mogu doci kao string (neparsirani JSON) iz baze
+      const rawAccess = dbUser.ai_trader_access_users;
+      const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
+
+      const targetId = Number(targetUserId);
 
       let updatedList;
       if (allow) {
-        if (!accessUsers.includes(targetUserId)) {
-          updatedList = [...accessUsers, targetUserId];
+        if (!accessUsers.includes(targetId)) {
+          updatedList = [...accessUsers, targetId];
         } else {
           updatedList = accessUsers;
         }
       } else {
-        updatedList = accessUsers.filter(id => id !== targetUserId);
+        updatedList = accessUsers.filter(id => id !== targetId);
       }
 
       await strapi.db.query('plugin::users-permissions.user').update({
