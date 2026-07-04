@@ -15,11 +15,15 @@ export default ({ strapi }: { strapi: any }) => ({
 
     if (!dbUser) return ctx.notFound('User not found');
 
+    // JSON polja mogu doci kao string iz baze, osiguraj da su pravi array
+    const rawPairs = dbUser.ai_monitor_pairs;
+    const pairs: string[] = Array.isArray(rawPairs) ? rawPairs : [];
+
     return {
       data: {
         enabled: dbUser.ai_monitor_enabled || false,
         interval: dbUser.ai_monitor_interval || 30,
-        pairs: dbUser.ai_monitor_pairs || [],
+        pairs,
         timeframe: dbUser.ai_monitor_timeframe || '15m',
         soundEnabled: dbUser.ai_monitor_sound !== false,
       },
@@ -36,7 +40,10 @@ export default ({ strapi }: { strapi: any }) => ({
     const updateData: Record<string, any> = {};
     if (enabled !== undefined) updateData.ai_monitor_enabled = enabled;
     if (interval !== undefined) updateData.ai_monitor_interval = interval;
-    if (pairs !== undefined) updateData.ai_monitor_pairs = pairs;
+    if (pairs !== undefined) {
+      // Osiguraj da se array cuva kao proper JSON za PostgreSQL
+      updateData.ai_monitor_pairs = Array.isArray(pairs) ? pairs : JSON.parse(pairs);
+    }
     if (timeframe !== undefined) updateData.ai_monitor_timeframe = timeframe;
     if (soundEnabled !== undefined) updateData.ai_monitor_sound = soundEnabled;
 
@@ -184,10 +191,12 @@ export async function getMonitorSettings(strapi: any, userId: number) {
   const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
     where: { id: userId },
   });
+  const rawPairs = dbUser?.ai_monitor_pairs;
+  const pairs: string[] = Array.isArray(rawPairs) ? rawPairs : [];
   return {
     enabled: dbUser?.ai_monitor_enabled || false,
     interval: dbUser?.ai_monitor_interval || 30,
-    pairs: dbUser?.ai_monitor_pairs || [],
+    pairs,
     timeframe: dbUser?.ai_monitor_timeframe || '15m',
     soundEnabled: dbUser?.ai_monitor_sound !== false,
   };
