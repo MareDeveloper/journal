@@ -986,7 +986,8 @@ If NO, why not?`;
    *
    * 1. Izračunaj SL/TP/Size (back-end matematika sa dinamičkim RR)
    * 2. Kreiraj "pending review" alert (kao AI Monitor)
-   * 3. Ako je autoExecute=true, sačekaj 60s pa izvrši preko Capital.com API-ja
+   * 3. Ako je autoExecute=true, odmah izvrši preko Capital.com API-ja
+   *    (bez čekanja — PE sam donosi odluku, notifikacija je informativna)
    * 4. Emituj Socket.io događaj frontendu
    */
   private async executeTrade(
@@ -1104,57 +1105,15 @@ If NO, why not?`;
     });
 
     // ============================================
-    // 3. Ako je autoExecute=true, sačekaj 60s pa izvrši
+    // 3. Ako je autoExecute=true, odmah izvrši trade
+    //    (bez čekanja 60s — PE odmah aktivira trejd)
     // ============================================
     if (zone.autoExecute && alertId) {
       this.strapi.log.info(
-        `[PriceEngine] ⏳ Auto-execute enabled for ${zone.pair}. Waiting 60s before execution...`
+        `[PriceEngine] ⚡ Auto-executing ${direction} ${finalSize} ${zone.pair} @ ${entryPrice} (no delay)...`
       );
 
-      // Emituj Socket.io događaj da frontend dobije "pending" notifikaciju
-      this.emitSocketEvent('trade:alert', {
-        type: 'pending',
-        alertId,
-        userId: zone.userId,
-        pair: zone.pair,
-        direction,
-        entryPrice,
-        stopLoss,
-        takeProfit,
-        suggestedSize: finalSize,
-        riskAmount: actualRiskAmount,
-        confidence: llmResult.confidence,
-        status: 'pending_review',
-        message: `${direction} signal detected on ${zone.pair} (${zone.timeframe}). Auto-executing in 60s unless cancelled.`,
-        reasoning: llmResult.reasoning,
-        strategyName: zone.strategyName,
-        rrMultiplier,
-        rrSource,
-        candle: {
-          open: candleEvent.candle.open,
-          high: candleEvent.candle.high,
-          low: candleEvent.candle.low,
-          close: candleEvent.candle.close,
-        },
-        timestamp: Date.now(),
-      });
-
-      // Sačekaj 60 sekundi da korisnik može da otkaže
-      await this.delay(60000);
-
-      // Proveri da li je alert još uvek "pending_review" (nije dismiss-ovan)
       try {
-        const currentAlert = await this.strapi.db.query('api::ai-monitor.ai-monitor').findOne({
-          where: { id: alertId },
-        });
-
-        if (!currentAlert || currentAlert.status !== 'pending_review') {
-          this.strapi.log.info(
-            `[PriceEngine] ⏭️ Alert #${alertId} was ${currentAlert?.status || 'deleted'}. Skipping auto-execute.`
-          );
-          return;
-        }
-
         // Izvrši trade preko Capital.com API-ja — koristimo korisnikove kredencijale
         await this.executeMarketOrder(
           zone.userId,
@@ -1180,7 +1139,7 @@ If NO, why not?`;
           `[PriceEngine] ✅ Trade EXECUTED: ${direction} ${finalSize} ${zone.pair} @ ${entryPrice} | SL: ${stopLoss} TP: ${takeProfit}`
         );
 
-        // Emituj Socket.io događaj da je trade izvršen
+        // Pošalji informativnu notifikaciju (bez dugmadi — PE sam odlučuje)
         this.emitSocketEvent('trade:executed', {
           type: 'executed',
           alertId,
@@ -1194,11 +1153,28 @@ If NO, why not?`;
           strategyName: zone.strategyName,
           rrMultiplier,
           rrSource,
+          isAutoExecuted: true,
           timestamp: Date.now(),
+          message: `🤖 PE auto-executed: ${direction} ${zone.pair} (${zone.timeframe})`,
         });
 
       } catch (err: any) {
         this.strapi.log.error(`[PriceEngine] ❌ Auto-execute failed: ${err.message}`);
+
+        // Pošalji notifikaciju o grešci
+        this.emitSocketEvent('trade:alert', {
+          type: 'error',
+          alertId,
+          userId: zone.userId,
+          pair: zone.pair,
+          direction,
+          entryPrice,
+          status: 'execution_failed',
+          message: `❌ Auto-execute failed for ${zone.pair}: ${err.message}`,
+          reasoning: llmResult.reasoning,
+          strategyName: zone.strategyName,
+          timestamp: Date.now(),
+        });
       }
     } else if (alertId) {
       // Samo emit event — korisnik će ručno odlučiti
