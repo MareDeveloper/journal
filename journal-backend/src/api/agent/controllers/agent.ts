@@ -74,7 +74,7 @@ export default ({ strapi }) => ({
 
       if (!hasBrokerCredentials) {
         return {
-          analysis: 'Hello! Before we can start analyzing markets, please configure your **Broker Settings** first.\n\n👉 [Go to Settings → Broker Settings](/journal/settings)\n\nYou need to add your Capital.com API credentials (API Key, Email, and Password) so I can access live market data.',
+          analysis: 'Hello! Before we can start analyzing markets, please configure your Broker Settings first.\n\n👉 [Go to Settings → Broker Settings](/journal/settings)\n\nYou need to add your Capital.com API credentials (API Key, Email, and Password) so I can access live market data.',
           setupValidity: null,
           calculatedRiskPercentage: null,
           technicalSummary: null,
@@ -94,7 +94,7 @@ export default ({ strapi }) => ({
 
       if (!hasTradingSettings) {
         return {
-          analysis: 'Your broker is connected, but your **Trading Settings** are not configured yet.\n\n👉 [Go to Settings → Trading Settings](/journal/settings)\n\nPlease set:\n• **Risk per trade (%)** — Maximum risk per trade (e.g., 1%)\n• **Max trades per day** — Daily trade limit (e.g., 3)\n• **Account** — Demo or Real trading environment\n\nOnce configured, I can analyze trades with your actual risk parameters and account balance.',
+          analysis: 'Your broker is connected, but your Trading Settings are not configured yet.\n\n👉 [Go to Settings → Trading Settings](/journal/settings)\n\nPlease set:\n• Risk per trade (%) — Maximum risk per trade (e.g., 1%)\n• Max trades per day — Daily trade limit (e.g., 3)\n• Account — Demo or Real trading environment\n\nOnce configured, I can analyze trades with your actual risk parameters and account balance.',
           setupValidity: null,
           calculatedRiskPercentage: null,
           technicalSummary: null,
@@ -128,7 +128,7 @@ export default ({ strapi }) => ({
       // -------- 5b. Check if user has selected pairs for monitoring --------
       if (!monitorPairs || monitorPairs.length === 0) {
         return {
-          analysis: 'Hello! Before I can analyze markets for you, please select which pairs you want to monitor.\n\n👉 [Go to Settings → Trading Settings](/journal/settings)\n\nIn the **Monitored Pairs** section, add the currency pairs or instruments you trade (e.g., EUR/USD, XAU/USD, GBP/USD).\n\nOnce you\'ve selected your pairs, I can provide live market analysis and identify potential trade setups!',
+          analysis: 'Hello! Before I can analyze markets for you, please select which pairs you want to monitor.\n\n👉 [Go to Settings → Trading Settings](/journal/settings)\n\nIn the Monitored Pairs section, add the currency pairs or instruments you trade (e.g., EUR/USD, XAU/USD, GBP/USD).\n\nOnce you\'ve selected your pairs, I can provide live market analysis and identify potential trade setups!',
           setupValidity: null,
           calculatedRiskPercentage: null,
           technicalSummary: null,
