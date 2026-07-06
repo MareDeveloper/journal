@@ -17,6 +17,101 @@
 import 'dotenv/config';
 
 // ==============================
+// CRYPTO PAIR DETECTION
+// ==============================
+// Cache of instrument names known to be crypto, seeded from Capital.com data.
+// When cache is unavailable, falls back to pattern-based detection.
+let cryptoCache: Set<string> | null = null;
+
+/**
+ * Seed the crypto cache with instrument names from Capital.com.
+ * Called by services that already fetch instrument data from Capital.com
+ * (e.g., market-data.ts, ai-trader.ts).
+ *
+ * @param cryptoInstrumentNames - Array of instrument names/epics identified as crypto
+ */
+export function seedCryptoCache(cryptoInstrumentNames: string[]): void {
+  cryptoCache = new Set();
+  for (const name of cryptoInstrumentNames) {
+    const normalized = name.toUpperCase().replace(/\s/g, '');
+    cryptoCache.add(normalized);
+    // Also add variant without slash
+    cryptoCache.add(normalized.replace('/', ''));
+  }
+}
+
+/**
+ * Check if an instrument is a crypto pair (trades 24/7).
+ *
+ * Uses two layers:
+ *   1. Capital.com cache (seeded from actual instrument data) — most accurate
+ *   2. Pattern-based fallback — identifies crypto by ruling out known fiat/commodity pairs
+ *
+ * The pattern check is deliberately conservative: anything with a base currency
+ * that is NOT a known fiat (EUR, GBP, JPY, etc.) and NOT a known commodity
+ * (XAU/Gold, XAG/Silver) is treated as a 24/7 market instrument.
+ */
+function isCryptoPair(instrumentName: string): boolean {
+  if (!instrumentName) return false;
+
+  const normalized = instrumentName.toUpperCase().replace(/\s/g, '');
+
+  // 1. Check cache first (seeded from Capital.com data)
+  if (cryptoCache) {
+    if (cryptoCache.has(normalized)) return true;
+
+    // Also check without slash
+    const noSlash = normalized.replace('/', '');
+    if (cryptoCache.has(noSlash)) return true;
+
+    // Check for partial EPIC matches (e.g., cache has "BTCUSD", we get "BTC/USD")
+    for (const cached of cryptoCache) {
+      if (normalized.includes(cached) || cached.includes(normalized)) return true;
+    }
+  }
+
+  // 2. Pattern-based fallback when cache is not yet loaded
+  // Extract the base currency from the pair name
+  // e.g., "BTC/USD" → "BTC", "ETHUSD" → "ETH", "CS.D.BTCUSD.TODAY.IP" → extract BTC
+  const noSlashName = normalized.replace('/', '');
+
+  // For Capital.com full EPIC format: "CS.D.BTCUSD.TODAY.IP"
+  const epicMatch = noSlashName.match(/^(?:CS\.D\.)?([A-Z]{3,6})(?:USD|EUR|GBP|JPY|AUD|NZD|CAD|CHF|USDT|BUSD|DAI)/);
+  const baseCurrency = epicMatch
+    ? epicMatch[1]
+    : normalized.includes('/')
+      ? normalized.split('/')[0]
+      : noSlashName.replace(/(USD|EUR|GBP|JPY|AUD|NZD|CAD|CHF|USDT|BUSD|DAI)$/, '');
+
+  // Known fiat currencies and commodities (follow traditional market hours)
+  const nonCryptoBases = new Set([
+    'EUR', 'GBP', 'USD', 'JPY', 'AUD', 'NZD', 'CAD', 'CHF',
+    'XAU', 'XAG', 'XPT', 'XPD',
+    'XAUEUR', 'XAGEUR',
+    'GOLD', 'SILVER',
+  ]);
+
+  // If base currency is a known fiat/commodity → NOT crypto (follows forex schedule)
+  if (nonCryptoBases.has(baseCurrency)) return false;
+
+  // If base currency is 2-6 letters and not a known fiat → could be crypto, index, or share
+  if (baseCurrency.length >= 2 && baseCurrency.length <= 6) {
+    // Known index prefixes (NOT crypto)
+    const indexPrefixes = ['US', 'UK', 'GER', 'FRA', 'AUS', 'JPN', 'HKG', 'ESP', 'EU', 'CHN', 'IND'];
+    if (indexPrefixes.some(idx => baseCurrency.startsWith(idx)) && baseCurrency.length <= 5) {
+      return false;
+    }
+
+    // Any other non-fiat, non-index, non-commodity base → likely crypto
+    // This is conservative: we'd rather treat an unknown instrument as crypto (open 24/7)
+    // than incorrectly mark it as closed on weekends
+    return true;
+  }
+
+  return false;
+}
+
+// ==============================
 // HOLIDAY CALENDAR
 // ==============================
 // Format: 'MM-DD' for recurring holidays, 'YYYY-MM-DD' for specific dates
@@ -119,13 +214,12 @@ function findHoliday(date: Date): HolidayEntry | null {
 /**
  * Check the current market status for a given instrument/pair.
  *
- * All forex pairs and XAU/USD follow the same schedule:
- *   - Open: Sunday 21:00 GMT → Friday 22:00 GMT
- *   - Closed: Friday 22:00 GMT → Sunday 21:00 GMT
- *   - Holidays may cause full or partial closures
- *
- * For simplicity, all instruments use the same rule set.
- * If you add crypto or indices later, you can extend this.
+ * Rules by instrument type:
+ *   - Crypto (BTC/USD, ETH/USD, etc.): trades 24/7/365 — always open
+ *   - Forex pairs & XAU/USD (Gold): follow forex session hours
+ *     - Open: Sunday 21:00 GMT → Friday 22:00 GMT
+ *     - Closed: Friday 22:00 GMT → Sunday 21:00 GMT
+ *   - Holidays may cause full or partial closures for traditional markets
  */
 export function getMarketStatus(instrumentName?: string): MarketStatus {
   const now = nowGMT();
@@ -134,7 +228,16 @@ export function getMarketStatus(instrumentName?: string): MarketStatus {
   const utcMin = now.getUTCMinutes();
   const utcTotalMinutes = utcHour * 60 + utcMin;
 
-  // 1. Check holidays
+  // 0. Crypto pairs trade 24/7 — always open, regardless of weekend/holidays
+  if (instrumentName && isCryptoPair(instrumentName)) {
+    return {
+      open: true,
+      reason: 'Crypto markets are open 24/7',
+      label: 'open',
+    };
+  }
+
+  // 1. Check holidays (for traditional markets only)
   const holiday = findHoliday(now);
   if (holiday) {
     const holidayName = holiday.name;
@@ -252,10 +355,27 @@ export function getMarketStatusMessage(instrumentName?: string): string {
 /**
  * Get the historical period to fetch when markets are closed.
  * Returns the last 7 trading days (roughly Mon-Fri of the previous week).
+ *
+ * For crypto pairs (24/7 markets), this simply returns the last 7 days
+ * without any weekend adjustment.
+ *
+ * @param instrumentName - Optional instrument name to adjust period for crypto
  */
-export function getHistoricalPeriod(): HistoricalPeriod {
+export function getHistoricalPeriod(instrumentName?: string): HistoricalPeriod {
   const now = nowGMT();
   const utcDay = now.getUTCDay();
+
+  // For crypto pairs, just return the last 7 calendar days (24/7 market)
+  if (instrumentName && isCryptoPair(instrumentName)) {
+    const toDate = new Date(now);
+    const fromDate = new Date(now);
+    fromDate.setUTCDate(fromDate.getUTCDate() - 7);
+    return {
+      from: fromDate.toISOString(),
+      to: toDate.toISOString(),
+      label: `Last 7 calendar days (${fromDate.toUTCString().slice(0, 11)} – ${toDate.toUTCString().slice(0, 11)})`,
+    };
+  }
 
   // If we're in the weekend gap (Fri 22:00 → Sun 21:00),
   // the last close was Friday 22:00 GMT
@@ -300,7 +420,7 @@ export function getClosedMarketAnalysisPrompt(
   pair: string,
   historicalDataSummary: string
 ): string {
-  const status = getMarketStatus();
+  const status = getMarketStatus(pair);
   const { nextOpen } = status;
   const openTime = nextOpen ? new Date(nextOpen) : null;
 

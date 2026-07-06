@@ -125,6 +125,19 @@ export default ({ strapi }) => ({
         ? dbUser.ai_monitor_pairs
         : undefined;
 
+      // -------- 5b. Check if user has selected pairs for monitoring --------
+      if (!monitorPairs || monitorPairs.length === 0) {
+        return {
+          analysis: 'Hello! Before I can analyze markets for you, please select which pairs you want to monitor.\n\n👉 [Go to Settings → Trading Settings](/journal/settings)\n\nIn the **Monitored Pairs** section, add the currency pairs or instruments you trade (e.g., EUR/USD, XAU/USD, GBP/USD).\n\nOnce you\'ve selected your pairs, I can provide live market analysis and identify potential trade setups!',
+          setupValidity: null,
+          calculatedRiskPercentage: null,
+          technicalSummary: null,
+          mentorFeedback: null,
+          actionItems: ['Select pairs to monitor in Settings → Trading Settings', 'Add at least one pair (e.g., EUR/USD, XAU/USD)'],
+          setupData: null,
+        };
+      }
+
       // -------- 6. Build Context with Real User Settings --------
       const agentContext = {
         accountBalance: realAccountBalance,
@@ -255,6 +268,14 @@ export default ({ strapi }) => ({
         }
       } catch {
         // Ignore — use defaults
+      }
+
+      // Return early if no pairs selected
+      if (!monitorPairs || monitorPairs.length === 0) {
+        return {
+          data: [],
+          message: 'No pairs selected. Go to Settings → Trading Settings to add pairs.',
+        };
       }
 
       const snapshots = await refreshMarketOverview(strapi, userId, monitorPairs, traderEnvironment);

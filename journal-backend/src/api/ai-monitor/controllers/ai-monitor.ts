@@ -115,7 +115,12 @@ export default ({ strapi }: { strapi: any }) => ({
     const settings = await getMonitorSettings(strapi, userId);
 
     if (!settings.enabled || !settings.pairs.length) {
-      return { ok: false, message: 'Monitoring is not enabled or no pairs selected' };
+      return {
+        ok: false,
+        message: !settings.pairs.length
+          ? 'No pairs selected for monitoring. Go to Settings → Trading Settings to add pairs.'
+          : 'Monitoring is not enabled. Enable it in Settings → AI Monitor.'
+      };
     }
 
     strapi.log.info(`[AI Monitor] Manual triggerCheck for user ${userId}: pairs=${settings.pairs.join(', ')}, timeframe=${settings.timeframe}`);

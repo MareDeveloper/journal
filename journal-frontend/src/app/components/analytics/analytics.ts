@@ -59,7 +59,7 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   userInput: string = '';
   isAnalyzing: boolean = false;
 
-  // ===== TRADING STYLE =====
+  // ===== USER'S MON
   tradingStyle: 'swing' | 'day_trading' = 'swing';
   private styleChangeTimer: any = null;
 
@@ -279,9 +279,9 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   // ============================================================
   private getWelcomeMessage(): string {
     if (this.tradingStyle === 'day_trading') {
-      return 'Hello, trader. I am your **AI Day Trading Mentor** (Pure Price Action). I analyze intraday setups on XAU/USD, GBP/USD, and EUR/USD using **supply & demand zones** and **market structure** on 1H/15m/5m timeframes. I enforce a strict **1% risk-per-trade rule** and do NOT use any lagging indicators.\n\nHow can I help you today?\n\n• Analyze a market: "Analyze XAU/USD on 15m"\n• Evaluate a zone: "Check this demand zone on GBP/USD"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
+      return 'Hello, trader. I am your AI Day Trading Mentor (Pure Price Action). I analyze intraday setups using supply & demand, and support & resistance zones, and market structure on 1H/15m/5m timeframes. I support any instrument: forex, crypto, commodities, and indices. I enforce a strict risk-per-trade rule that you added in Trading Settings, if not, I will be strict with 1%, and will never approve a trade that exceeds it.\n\nHow can I help you today?\n\n• You can ask me for example: Analyze a market: "Analyze BTC/USD on 15m"\n• Evaluate a zone: "Check this demand zone on XAU/USD"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
     }
-    return 'Hello, trader. I am your **AI Trading Mentor**. I analyze setups on the 4H and 1H timeframes for EUR/USD, GBP/USD, and XAU/USD. I enforce a strict **1% risk-per-trade rule** and will never approve a trade that exceeds it.\n\nHow can I help you today? You can ask me to:\n\n• Analyze a market: "Analyze EUR/USD on 4H"\n• Evaluate a setup: "Is this a good setup?"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
+    return 'Hello, trader. I am your AI Trading Mentor. I analyze setups on the 4H and 1H timeframes for any financial instrument: forex, crypto, commodities, and indices. I enforce a strict I enforce a strict risk-per-trade rule that you added in Trading Settings, if not, I will be strict with 1%, and will never approve a trade that exceeds it.\n\nHow can I help you today? You can ask me for example to:\n\n• Analyze a market: "Analyze BTC/USD on 4H"\n• Evaluate a setup: "Is this a good setup?"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
   }
 
   private loadSavedData() {
@@ -567,22 +567,22 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     let message = response.analysis || '';
 
     if (response.technicalSummary) {
-      message += `\n\n📊 **Technical Summary:**\n${response.technicalSummary}`;
+      message += `\n\n📊 <b>Technical Summary:</b>\n${response.technicalSummary}`;
     }
 
     if (response.calculatedRiskPercentage !== null && response.calculatedRiskPercentage !== undefined) {
-      message += `\n\n⚠️ **Risk:** ${response.calculatedRiskPercentage.toFixed(1)}% of account`;
+      message += `\n\n⚠️ <b>Risk:</b> ${response.calculatedRiskPercentage.toFixed(1)}% of account`;
       if (response.calculatedRiskPercentage > 1) {
         message += ' ❌ **Exceeds 1% max risk!**';
       }
     }
 
     if (response.mentorFeedback) {
-      message += `\n\n💬 **Mentor Feedback:**\n${response.mentorFeedback}`;
+      message += `\n\n💬 <b>Mentor Feedback:</b>\n${response.mentorFeedback}`;
     }
 
     if (response.actionItems && response.actionItems.length > 0) {
-      message += `\n\n📋 **Action Items:**\n`;
+      message += `\n\n📋 <b>Action Items:</b>\n`;
       response.actionItems.forEach((item: string, i: number) => {
         message += `  ${i + 1}. ${item}\n`;
       });
@@ -607,23 +607,44 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   // ============================================================
   // INTENT DETECTION — Classifies user query
   // The LLM receives this intent + live market data to respond
+  //
+  // Now supports ANY financial instrument, not just 4 hardcoded pairs.
+  // Uses regex to detect common pair patterns like:
+  //   - Standard: EUR/USD, BTC/USD, ADA/USD, SOL/USD, ETH/USD
+  //   - Without slash: EURUSD, BTCUSD, ADAUSD
+  //   - Named: "bitcoin", "cardano", "ethereum", "gold", "silver"
+  //   - Commodities: XAU/USD, XAG/USD, GOLD, SILVER
+  //   - Indices: US500, UK100, GER40
   // ============================================================
   private detectIntent(query: string): AnalysisIntent {
     // Always use the selected trading style from the toggle
     const style = this.tradingStyle;
 
-    if (query.includes('eur/usd') || query.includes('eurusd')) {
-      return { type: 'market_analysis', pair: 'EUR/USD', timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
+    // Step 1: Try to extract any pair name from the query
+    // Patterns to detect:
+    //   - "xxx/yyy" format (EUR/USD, BTC/USD, ADA/USD, etc.)
+    //   - "xxxusd", "xxxeur", "xxxgbp" format (BTCUSD, ADAUSD, etc.)
+    //   - Named currencies (bitcoin, ethereum, cardano, gold, silver)
+    const pairMatch = this.extractPairFromQuery(query);
+
+    // Common timeframe/analysis keywords
+    const wantsAnalysis = query.includes('analyze') || query.includes('analysis') || 
+                          query.includes('check') || query.includes('what about') ||
+                          query.includes('look at') || query.includes('scan') ||
+                          query.includes('how is') || query.includes('price');
+
+    // If we detected a specific pair → market_analysis
+    if (pairMatch) {
+      return { 
+        type: 'market_analysis', 
+        pair: pairMatch, 
+        timeframe: this.extractTimeframe(query), 
+        userThesis: query, 
+        trading_style: style 
+      };
     }
-    if (query.includes('gbp/usd') || query.includes('gbpusd') || query.includes('cable')) {
-      return { type: 'market_analysis', pair: 'GBP/USD', timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
-    }
-    if (query.includes('xau/usd') || query.includes('xauusd') || query.includes('gold')) {
-      return { type: 'market_analysis', pair: 'XAU/USD', timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
-    }
-    if (query.includes('usd/jpy') || query.includes('usdjpy')) {
-      return { type: 'market_analysis', pair: 'USD/JPY', timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
-    }
+
+    // Step 2: Intent-based classification (no specific pair detected)
     if (query.includes('setup') || query.includes('evaluate') || query.includes('good trade') || query.includes('should i')) {
       return { type: 'setup_evaluation', pair: null, timeframe: null, userThesis: query, trading_style: style };
     }
@@ -636,7 +657,86 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     if (query.includes('performance') || query.includes('stats') || query.includes('win rate') || query.includes('how am i')) {
       return { type: 'performance_report', pair: null, timeframe: null, userThesis: query, trading_style: style };
     }
+
+    // Step 3: If the user mentions wanting analysis but no specific pair was detected,
+    // still send as market_analysis with null pair so LLM can ask what they want
+    if (wantsAnalysis) {
+      return { type: 'market_analysis', pair: null, timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
+    }
+
     return { type: 'help', pair: null, timeframe: null, userThesis: query, trading_style: style };
+  }
+
+  /**
+   * Extract any financial pair name from a user query.
+   * Supports multiple formats:
+   *   - Standard pairs: ADA/USD, BTC/USD, EUR/USD, XAU/USD
+   *   - Without slash: ADAUSD, BTCUSD, EURUSD
+   *   - Named: "cardano", "bitcoin", "ethereum", "gold", "silver"
+   *   - Capital.com format: CS.D.BTCUSD.TODAY.IP
+   */
+  private extractPairFromQuery(query: string): string | null {
+    // 1. Check for standard "XXX/YYY" pair format (e.g., "ADA/USD", "BTC/USD", "EUR/USD")
+    const standardPairMatch = query.match(/\b([A-Za-z]{2,6})\/([A-Za-z]{2,6})\b/);
+    if (standardPairMatch) {
+      return standardPairMatch[0].toUpperCase();
+    }
+
+    // 2. Check for "XXXUSD", "XXXEUR", "XXXGBP" format (e.g., "ADAUSD", "BTCUSD")
+    const epicMatch = query.match(/\b([A-Za-z]{2,6})(USD|EUR|GBP|JPY|AUD|NZD|CAD|CHF|USDT|BUSD|DAI)\b/i);
+    if (epicMatch) {
+      const base = epicMatch[1].toUpperCase();
+      const quote = epicMatch[2].toUpperCase();
+      return `${base}/${quote}`;
+    }
+
+    // 3. Named cryptocurrencies (map common names to their standard pair)
+    const cryptoMap: Record<string, string> = {
+      'bitcoin': 'BTC/USD',
+      'btc': 'BTC/USD',
+      'ethereum': 'ETH/USD',
+      'eth': 'ETH/USD',
+      'cardano': 'ADA/USD',
+      'ada': 'ADA/USD',
+      'solana': 'SOL/USD',
+      'sol': 'SOL/USD',
+      'ripple': 'XRP/USD',
+      'xrp': 'XRP/USD',
+      'polkadot': 'DOT/USD',
+      'dot': 'DOT/USD',
+      'dogecoin': 'DOGE/USD',
+      'doge': 'DOGE/USD',
+      'avalanche': 'AVAX/USD',
+      'avax': 'AVAX/USD',
+      'chainlink': 'LINK/USD',
+      'link': 'LINK/USD',
+      'polygon': 'MATIC/USD',
+      'matic': 'MATIC/USD',
+      'litecoin': 'LTC/USD',
+      'ltc': 'LTC/USD',
+    };
+
+    for (const [name, pair] of Object.entries(cryptoMap)) {
+      if (query.includes(name)) {
+        return pair;
+      }
+    }
+
+    // 4. Named commodities
+    const commodityMap: Record<string, string> = {
+      'gold': 'XAU/USD',
+      'silver': 'XAG/USD',
+      'platinum': 'XPT/USD',
+      'palladium': 'XPD/USD',
+    };
+
+    for (const [name, pair] of Object.entries(commodityMap)) {
+      if (query.includes(name)) {
+        return pair;
+      }
+    }
+
+    return null;
   }
 
   private extractTimeframe(query: string): string {

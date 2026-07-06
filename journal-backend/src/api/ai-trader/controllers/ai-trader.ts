@@ -472,6 +472,27 @@ export default ({ strapi }) => ({
             existingEpics.add(m.epic);
           }
         }
+
+        // ========== SEED CRYPTO CACHE ==========
+        // Share Capital.com's instrument categorization with market-hours service
+        // so crypto pairs are correctly identified as 24/7 markets
+        try {
+          const { seedCryptoCache } = await import('../../agent/services/market-hours.js');
+          const cryptoNames = allMarkets
+            .filter((m: any) => {
+              const type = (m.instrumentType || m.marketType || '').toLowerCase();
+              return type === 'cryptocurrencies' || type === 'crypto' || type === 'cryptocurrency';
+            })
+            .map((m: any) => m.instrumentName || m.name || m.epic || '')
+            .filter(Boolean);
+          if (cryptoNames.length > 0) {
+            seedCryptoCache(cryptoNames);
+            strapi.log.info(`[AITrader] Seeded crypto cache with ${cryptoNames.length} instruments from Capital.com`);
+          }
+        } catch {
+          // Non-critical — fallback pattern matching will be used
+        }
+        // ========== END CRYPTO CACHE SEED ==========
       } catch (apiErr: any) {
         strapi.log.warn(`[AITrader] Could not fetch pairs from Capital.com: ${apiErr.message}. Using defaults.`);
         // Fall back to defaults

@@ -478,10 +478,11 @@ export async function analyzeWithAgent(
     intent.trading_style === 'day_trading' || intent.type === 'day_trading' ? 'day_trading' : 'swing';
 
   // 3. Check if markets are open or closed using market-hours service
+  // Pass the pair name so crypto pairs are correctly identified as 24/7 markets
   let marketStatus: { open: boolean; reason?: string; label: string; nextOpen?: string; lastClose?: string } = { open: true, label: 'open' };
   try {
     const { getMarketStatus } = await import('./market-hours.js');
-    marketStatus = getMarketStatus();
+    marketStatus = getMarketStatus(intent.pair || undefined);
   } catch {
     // market-hours module not available, assume open
   }
@@ -606,10 +607,10 @@ export async function analyzeWithAgent(
   userPromptExtra += `\n## USER'S MONITORED PAIRS\n`;
   if (monitorPairs && monitorPairs.length > 0) {
     userPromptExtra += `Your configured pairs: ${monitorPairs.join(', ')}\n`;
+    userPromptExtra += `When asked to scan markets, focus on these monitored pairs first, but you can also analyze any other instrument the user asks about.\n`;
   } else {
-    userPromptExtra += `No specific pairs configured. Default: EUR/USD, GBP/USD, XAU/USD, USD/JPY\n`;
+    userPromptExtra += `No specific pairs configured. The user can ask about any financial instrument.\n`;
   }
-  userPromptExtra += `When asked to scan markets, focus on these monitored pairs.\n`;
 
   const userPrompt = buildUserPrompt({
     message: message + userPromptExtra,

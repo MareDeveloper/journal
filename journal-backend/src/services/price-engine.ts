@@ -125,6 +125,9 @@ export class PriceEngine {
   /** Da li je engine pokrenut */
   public isActive: boolean = false;
 
+  /** Referenca na WebSocket stream (ako je aktivan) — da izbegnemo duple processTick pozive */
+  private wsStream: any = null;
+
   /** Statistika */
   private stats = {
     totalTicks: 0,
@@ -158,7 +161,39 @@ export class PriceEngine {
 
     try {
       await this.loadAllUserZones();
-      this.startPolling();
+
+      // Preload-uj AI config keš za sve usere sa aktivnim zonama
+      // Ovo sprečava "Unable to acquire a connection" greške tokom LLM poziva
+      // jer se svi DB query-ji za AI config obave odmah na startupu, a ne u toku poll ciklusa
+      await this.preloadAiConfigCache();
+
+      // Initialize CapitalStream WebSocket for real-time price feeds
+      try {
+        const { initializeCapitalStream } = require('./capital-stream');
+        const stream = await initializeCapitalStream(this.strapi, async (tick: PriceTick) => {
+          // WebSocket tick → PriceEngine processing
+          this.lastPrices.set(tick.epic, tick);
+          await this.processTick(tick);
+        });
+
+        if (stream) {
+          this.wsStream = stream; // sačuvaj referencu za provere u pollingu
+          this.strapi.log.info('[PriceEngine] ✅ WebSocket connection established');
+          // Subscribe to all tracked EPICs
+          const epics = Array.from(this.activeZones.keys());
+          if (epics.length > 0) {
+            stream.subscribeMany(epics);
+            this.strapi.log.info(`[PriceEngine] 🔔 Subscribed to ${epics.length} EPICs on WebSocket`);
+          }
+        } else {
+          this.strapi.log.warn('[PriceEngine] ⚠️ WebSocket not available — falling back to REST polling');
+          this.startPolling();
+        }
+      } catch (err: any) {
+        this.strapi.log.warn(`[PriceEngine] ⚠️ WebSocket init failed (${err.message}) — falling back to REST polling`);
+        this.startPolling();
+      }
+
       this.isActive = true;
 
       this.strapi.log.info(`[PriceEngine] ✅ Initialized: ${this.countTotalZones()} active zones for ${this.countUsers()} users`);
@@ -201,6 +236,13 @@ export class PriceEngine {
 
     for (const user of users) {
       try {
+        // Skip users who haven't selected any pairs in Trading Settings
+        const hasPairs = Array.isArray((user as any).ai_monitor_pairs) && (user as any).ai_monitor_pairs.length > 0;
+        if (!hasPairs) {
+          this.strapi.log.debug(`[PriceEngine] 👤 User ${(user as any).id}: skipped (no pairs selected in Trading Settings)`);
+          continue;
+        }
+
         const accountType = (user as any).account_type || 'demo';
         const result = parseTradingPlan(
           user,  // Prosleđujemo ceo user objekat da bi se povukla globalna podešavanja
@@ -254,12 +296,65 @@ export class PriceEngine {
   }
 
   /**
+   * Preload-uj AI config keš za sve usere koji imaju aktivne zone.
+   * Ovo se poziva na startup-u da se izbegnu DB query-ji tokom LLM poziva.
+   * Pošto koristimo PostgreSQL, "Unable to acquire a connection" se dešava kada
+   * Strapi-jev connection pool nema slobodnih konekcija. Preload-ovanjem keša
+   * na startup-u, LLM pozivi kasnije ne moraju da diraju bazu.
+   */
+  private async preloadAiConfigCache(): Promise<void> {
+    const { getUserAiConfig } = await import('../api/agent/services/agent.js');
+
+    // Skupi sve unique user ID-ove iz aktivnih zona
+    const userIds = new Set<number>();
+    for (const zones of this.activeZones.values()) {
+      for (const zone of zones) {
+        userIds.add(zone.userId);
+      }
+    }
+
+    if (userIds.size === 0) {
+      this.strapi.log.info('[PriceEngine] No users with active zones, skipping AI config preload');
+      return;
+    }
+
+    this.strapi.log.info(`[PriceEngine] Preloading AI config for ${userIds.size} users...`);
+
+    let loaded = 0;
+    let failed = 0;
+    for (const userId of userIds) {
+      try {
+        const config = await getUserAiConfig(this.strapi, userId);
+        this.aiConfigCache.set(userId, config);
+        loaded++;
+      } catch (err: any) {
+        failed++;
+        this.strapi.log.warn(`[PriceEngine] Could not preload AI config for user ${userId}: ${err.message}`);
+      }
+    }
+
+    this.aiConfigLoaded = true;
+    this.strapi.log.info(`[PriceEngine] AI config preloaded: ${loaded} loaded, ${failed} failed`);
+  }
+
+  /**
    * Dodaj jednu zonu u mapu.
    */
   private addZone(zone: ActiveZone): void {
     const epic = zone.epic;
     if (!this.activeZones.has(epic)) {
       this.activeZones.set(epic, []);
+
+      // Subscribe to this EPIC on the WebSocket stream
+      try {
+        const { getCapitalStream } = require('./capital-stream');
+        const stream = getCapitalStream();
+        if (stream) {
+          stream.subscribe(epic);
+        }
+      } catch {
+        // WebSocket not available
+      }
     }
     this.activeZones.get(epic)!.push(zone);
 
@@ -279,6 +374,17 @@ export class PriceEngine {
       const filtered = zones.filter(z => z.userId !== userId);
       if (filtered.length === 0) {
         this.activeZones.delete(epic);
+
+        // Unsubscribe from this EPIC — no more zones for it
+        try {
+          const { getCapitalStream } = require('./capital-stream');
+          const stream = getCapitalStream();
+          if (stream) {
+            stream.unsubscribe(epic);
+          }
+        } catch {
+          // WebSocket not available
+        }
       } else {
         this.activeZones.set(epic, filtered);
     }
@@ -391,7 +497,12 @@ export class PriceEngine {
           };
 
           this.lastPrices.set(epic, tick);
-          await this.processTick(tick);
+
+          // Ako je WebSocket aktivan, REST polling samo čuva cene ali ne procesuira tick
+          // (WS već radi processTick preko onTick callback-a — izbegavamo duple logove)
+          if (!this.wsStream) {
+            await this.processTick(tick);
+          }
         } catch (err: any) {
           if (err.response?.status === 401 && !retried) {
             // Sesija istekla — refresuj token i ponovi sve epic-e
@@ -412,7 +523,9 @@ export class PriceEngine {
                   timestamp: Date.now(),
                 };
                 this.lastPrices.set(epic, tick);
-                await this.processTick(tick);
+                if (!this.wsStream) {
+                  await this.processTick(tick);
+                }
               }
             } catch (retryErr: any) {
               if (retryErr.response?.status !== 404) {
@@ -731,8 +844,18 @@ export class PriceEngine {
       // Keširan AI config — dohvati iz baze samo jednom po user-u
       let aiConfig = this.aiConfigCache.get(zone.userId);
       if (!aiConfig) {
-        aiConfig = await getUserAiConfig(this.strapi, zone.userId);
-        this.aiConfigCache.set(zone.userId, aiConfig);
+        try {
+          aiConfig = await getUserAiConfig(this.strapi, zone.userId);
+          this.aiConfigCache.set(zone.userId, aiConfig);
+        } catch (dbErr: any) {
+          this.strapi.log.warn(`[PriceEngine] DB error fetching AI config for user ${zone.userId}: ${dbErr.message}`);
+          return {
+            setupValid: false,
+            direction: null,
+            reasoning: `AI config temporarily unavailable: ${dbErr.message}`,
+            confidence: 0,
+          };
+        }
       }
 
       if (!aiConfig.apiKey) {

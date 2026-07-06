@@ -332,10 +332,24 @@ export class AiTrader implements OnInit, OnDestroy {
     this.chatMessages.push({ role: 'user', text: userMessage });
 
     // Extract pair from the user's message
-    // If they mention a specific pair in their text, use that; otherwise fall back to dropdown
+    // Try to detect any pair the user mentions (including crypto, commodities, etc.)
+    // Fall back to the dropdown selection if nothing is detected.
     const msgLower = userMessage.toLowerCase();
-    const mentionedPair = this.pairs.find(p => msgLower.includes(p.toLowerCase().replace('/', '')) || msgLower.includes(p.toLowerCase()));
-    const effectivePair = mentionedPair || this.selectedPair;
+    
+    // First, try to detect a pair using the same smart algorithm as the Analytics page
+    const detectedPair = this.extractPairFromQuery(msgLower);
+    
+    // If no pair detected via smart match, check against the user's configured pairs
+    const mentionedConfiguredPair = detectedPair ? null : this.pairs.find(p => 
+      msgLower.includes(p.toLowerCase().replace('/', '')) || msgLower.includes(p.toLowerCase())
+    );
+    
+    const effectivePair = detectedPair || mentionedConfiguredPair || this.selectedPair;
+
+    // Auto-select the detected pair in the dropdown
+    if (detectedPair && this.pairs.includes(detectedPair)) {
+      this.selectedPair = detectedPair;
+    }
 
     // Timeframe comes from the dropdown selector
     const effectiveTf = this.selectedTimeframe;
@@ -808,6 +822,77 @@ export class AiTrader implements OnInit, OnDestroy {
   // =========================================
   // UTILITY
   // =========================================
+
+  /**
+   * Extract any financial pair name from a user query.
+   * Supports multiple formats:
+   *   - Standard pairs: ADA/USD, BTC/USD, EUR/USD, XAU/USD
+   *   - Without slash: ADAUSD, BTCUSD, EURUSD
+   *   - Named: "cardano", "bitcoin", "ethereum", "gold", "silver"
+   */
+  extractPairFromQuery(query: string): string | null {
+    // 1. Check for standard "XXX/YYY" pair format (e.g., "ADA/USD", "BTC/USD", "EUR/USD")
+    const standardPairMatch = query.match(/\b([A-Za-z]{2,6})\/([A-Za-z]{2,6})\b/);
+    if (standardPairMatch) {
+      return standardPairMatch[0].toUpperCase();
+    }
+
+    // 2. Check for "XXXUSD", "XXXEUR", "XXXGBP" format (e.g., "ADAUSD", "BTCUSD")
+    const epicMatch = query.match(/\b([A-Za-z]{2,6})(USD|EUR|GBP|JPY|AUD|NZD|CAD|CHF|USDT|BUSD|DAI)\b/i);
+    if (epicMatch) {
+      const base = epicMatch[1].toUpperCase();
+      const quote = epicMatch[2].toUpperCase();
+      return `${base}/${quote}`;
+    }
+
+    // 3. Named cryptocurrencies
+    const cryptoMap: Record<string, string> = {
+      'bitcoin': 'BTC/USD',
+      'btc': 'BTC/USD',
+      'ethereum': 'ETH/USD',
+      'eth': 'ETH/USD',
+      'cardano': 'ADA/USD',
+      'ada': 'ADA/USD',
+      'solana': 'SOL/USD',
+      'sol': 'SOL/USD',
+      'ripple': 'XRP/USD',
+      'xrp': 'XRP/USD',
+      'polkadot': 'DOT/USD',
+      'dot': 'DOT/USD',
+      'dogecoin': 'DOGE/USD',
+      'doge': 'DOGE/USD',
+      'avalanche': 'AVAX/USD',
+      'avax': 'AVAX/USD',
+      'chainlink': 'LINK/USD',
+      'link': 'LINK/USD',
+      'polygon': 'MATIC/USD',
+      'matic': 'MATIC/USD',
+      'litecoin': 'LTC/USD',
+      'ltc': 'LTC/USD',
+    };
+
+    for (const [name, pair] of Object.entries(cryptoMap)) {
+      if (query.includes(name)) {
+        return pair;
+      }
+    }
+
+    // 4. Named commodities
+    const commodityMap: Record<string, string> = {
+      'gold': 'XAU/USD',
+      'silver': 'XAG/USD',
+      'platinum': 'XPT/USD',
+      'palladium': 'XPD/USD',
+    };
+
+    for (const [name, pair] of Object.entries(commodityMap)) {
+      if (query.includes(name)) {
+        return pair;
+      }
+    }
+
+    return null;
+  }
 
   getSnapshot(pair: string): MarketSnapshot | undefined {
     return this.marketSnapshots.find(s => s.pair === pair);
