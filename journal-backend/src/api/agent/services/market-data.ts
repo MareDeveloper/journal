@@ -449,17 +449,27 @@ export async function getMarketSnapshots(
   const pairs = optionalPairs && optionalPairs.length > 0 ? optionalPairs : Object.keys(INSTRUMENT_EPICS);
   const snapshots: MarketSnapshot[] = [];
 
-  // Get global market-hours status (weekend/holiday detection)
-  let marketIsGloballyOpen = true;
-  let marketStatusReason = '';
+  // Try to seed the crypto cache from the full Capital.com markets list
+  // This ensures crypto detection works even before individual pair lookups
   try {
-    const { getMarketStatus } = await import('./market-hours.js');
-    const mhStatus = getMarketStatus();
-    marketIsGloballyOpen = mhStatus.open;
-    marketStatusReason = mhStatus.reason || '';
+    const client = await getAuthenticatedClient(strapi, userId, environment);
+    const marketsResponse = await client.get('/markets', { params: { size: 500 } });
+    const allMarkets = marketsResponse.data.markets || marketsResponse.data.instruments || [];
+    const cryptoNames = allMarkets
+      .filter((m: any) => {
+        const type = (m.instrumentType || m.marketType || '').toLowerCase();
+        return type === 'cryptocurrencies' || type === 'crypto' || type === 'cryptocurrency';
+      })
+      .map((m: any) => m.instrumentName || m.name || m.epic || '')
+      .filter(Boolean);
+
+    if (cryptoNames.length > 0) {
+      const { seedCryptoCache } = await import('./market-hours.js');
+      seedCryptoCache(cryptoNames);
+      strapi.log.info(`[MarketData] Seeded crypto cache with ${cryptoNames.length} instruments`);
+    }
   } catch {
-    // market-hours module not available, fall back to live API check
-    marketIsGloballyOpen = true;
+    // Non-critical — fallback pattern matching will be used
   }
 
   // try-catch at the top level so individual failures don't block all pairs
@@ -473,9 +483,7 @@ export async function getMarketSnapshots(
         (client) => client.get(`/markets/${epic}`)
       );
 
-      const snapshot = response.data.snapshot;
-      const instrument = response.data.instrument;
-
+            const snapshot = response.data.snapshot;
       const bid = snapshot?.bid || 0;
       const ask = snapshot?.offer || 0;
 
@@ -490,13 +498,22 @@ export async function getMarketSnapshots(
 
       // Use market-hours service for status (more accurate than Capital's marketStatus)
       // Capital.com demo accounts may show TRADEABLE even on weekends
-      const status = marketIsGloballyOpen ? 'open' : 'closed';
+      // Check per-pair so crypto is correctly identified as always open (24/7)
+      let pairStatus: 'open' | 'closed' = 'open';
+      try {
+        const { getMarketStatus } = await import('./market-hours.js');
+        const mhStatus = getMarketStatus(pair);
+        pairStatus = mhStatus.open ? 'open' : 'closed';
+      } catch {
+        // market-hours module not available, assume open
+        pairStatus = 'open';
+      }
 
       snapshots.push({
         epic,
         instrumentName: pair, // Use our standard pair identifier, not Capital.com's name
         price,
-        status,
+        status: pairStatus,
         updateTime: price.timestamp,
       });
     } catch (err: any) {

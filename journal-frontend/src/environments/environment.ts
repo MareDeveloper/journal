@@ -1,6 +1,6 @@
 export const environment = {
   production: false,
-  apiUrl: 'https://journal-h1la.onrender.com/api',
-  strapiUrl: 'https://journal-h1la.onrender.com/',
+  apiUrl: 'http://localhost:1337/api',
+  strapiUrl: 'http://localhost:1337',
 };
 

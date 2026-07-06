@@ -154,29 +154,8 @@ export function parseTradingPlan(
   const globalAutoExecute: boolean = userObj?.ai_monitor_enabled !== false;
 
   if (!tradingPlan || !tradingPlan.strategies || tradingPlan.strategies.length === 0) {
-    // Ako nema strategija, ali ima globalnih parova — kreiraj default zone
-    if (globalPairs.length > 0) {
-      for (const pair of globalPairs) {
-        const epic = resolveEpic(pair);
-        if (!epic) continue;
-
-        result.zones.push({
-          userId,
-          strategyId: 'global',
-          strategyName: 'AI Monitor (global)',
-          pair: normalizePairName(pair),
-          epic,
-          entryZoneMin: 0,
-          entryZoneMax: 999999,
-          zoneDirection: 'BUY',
-          timeframe: globalTimeframe,
-          environment: defaultEnvironment,
-          autoExecute: globalAutoExecute,
-          riskPercent: globalRiskPercent,
-          active: true,
-        });
-      }
-    }
+    // User has no strategies — no zones to monitor.
+    // Global pairs alone (without a strategy with an entry zone) are not sufficient.
     return result;
   }
 

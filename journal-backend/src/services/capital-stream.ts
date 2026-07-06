@@ -5,9 +5,13 @@
  * Ovo je zamena za REST polling u Price Engine-u.
  *
  * Kapitalne izmene u odnosu na prvu verziju:
- *   1. WS URL koristi ISTI host kao REST API (demo-api-capital, a ne demo-streaming-capital)
- *   2. Koristi STOMP protokol preko WebSocket-a (ne raw JSON)
- *   3. CST + X-SECURITY-TOKEN se šalju u STOMP CONNECT frame-u (ne u WS HTTP header-ima)
+ *   1. WS URL koristi streaming host: api-streaming-capital.backend-capital.com/connect
+ *   2. Koristi JSON poruke preko WebSocket-a (Capital.com ne koristi STOMP)
+ *   3. CST + X-SECURITY-TOKEN se šalju u SVAKOJ poruci (destination, cst, securityToken, payload)
+ *      Heartbeat koristi marketData.subscribe sa praznim epics[] (ne {type:"ping"} koji daje BAD_REQUEST)
+ *   4. openWebSocket() se resolvuje čim se dobije prva poruka (bilo subscription OK ili price update)
+ *   5. Reconnect uvek poziva authenticate() pre openWebSocket() jer Capital.com
+ *      invalidira tokene kada se WS sesija naglo prekine (code 1006).
  */
 
 import 'dotenv/config';
@@ -57,10 +61,10 @@ export class CapitalStream {
   /** Da li je stream aktivan */
   public isActive: boolean = false;
 
-  /** Da li je STOMP CONNECT frame potvrđen */
-  private stompConnected: boolean = false;
+  /** Da li je WS auth potvrđen (JSON potvrda od servera) */
+  private wsAuthenticated: boolean = false;
 
-  /** Buffer poruka poslatih pre STOMP CONNECTED */
+  /** Buffer poruka poslatih pre autentikacije */
   private pendingMessages: string[] = [];
 
   /** Statistika */
@@ -102,6 +106,9 @@ export class CapitalStream {
       this.log('error', 'Connection failed: ' + err.message);
       this.isActive = false;
       this.stats.connected = false;
+      // Reset pending promise references on failure
+      this.pendingResolve = null;
+      this.pendingReject = null;
       this.scheduleReconnect();
     }
   }
@@ -110,7 +117,7 @@ export class CapitalStream {
     this.log('info', 'Disconnecting Capital.com WebSocket...');
     this.isActive = false;
     this.stats.connected = false;
-    this.stompConnected = false;
+    this.wsAuthenticated = false;
 
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -138,7 +145,7 @@ export class CapitalStream {
     this.subscribedEpics.add(epic);
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      if (this.stompConnected) {
+      if (this.wsAuthenticated) {
         this.sendSubscriptionMessage(epic);
       } else {
         const msg = this.buildSubscribeFrame(epic);
@@ -178,7 +185,7 @@ export class CapitalStream {
       subscribedEpics: this.subscribedEpics.size,
       epics: Array.from(this.subscribedEpics),
       reconnectionAttempts: this.reconnectAttempts,
-      stompConnected: this.stompConnected,
+      wsAuthenticated: this.wsAuthenticated,
     };
   }
 
@@ -224,22 +231,32 @@ export class CapitalStream {
   }
 
   // ================================================
-  // WEBSOCKET (ISTI host kao REST API)
+  // WEBSOCKET (isti host kao REST API)
   // ================================================
+
+  private pendingResolve: (() => void) | null = null;
+  private pendingReject: ((err: Error) => void) | null = null;
 
   private async openWebSocket(): Promise<void> {
     const { environment } = this.config;
 
+    // Capital.com streaming WebSocket endpoint
+    // Production: wss://api-streaming-capital.backend-capital.com/connect
+    // Demo: also uses the same host (no separate demo streaming subdomain exists)
     const wsUrl = environment === 'demo'
-      ? 'wss://demo-api-capital.backend-capital.com/'
-      : 'wss://api-capital.backend-capital.com/';
+      ? 'wss://api-streaming-capital.backend-capital.com/connect'
+      : 'wss://api-streaming-capital.backend-capital.com/connect';
 
     return new Promise((resolve, reject) => {
       try {
-        this.stompConnected = false;
+        this.wsAuthenticated = false;
+        this.pendingResolve = resolve;
+        this.pendingReject = reject;
         this.ws = new WebSocket(wsUrl);
 
         const timeoutId = setTimeout(() => {
+          this.pendingResolve = null;
+          this.pendingReject = null;
           reject(new Error('WebSocket connection timeout after 15s'));
           this.ws?.close();
         }, 15000);
@@ -248,10 +265,34 @@ export class CapitalStream {
           clearTimeout(timeoutId);
           this.log('info', 'WebSocket connection opened');
 
-          // Pošalji STOMP CONNECT frame sa auth tokenima
-          this.sendConnectFrame();
+          // Immediately resolve the promise — connection is established.
+          // Auth is done via tokens in subscribe messages.
+          // Mark as authenticated so subscribe() sends immediately.
+          this.wsAuthenticated = true;
 
-          resolve();
+          // *** FIX: Start heartbeat immediately on open ***
+          this.startHeartbeat();
+
+          if (this.pendingResolve) {
+            this.pendingResolve();
+            this.pendingResolve = null;
+            this.pendingReject = null;
+          }
+
+          // Subscribe all pending EPICs
+          const epics = Array.from(this.subscribedEpics);
+          if (epics.length > 0) {
+            for (const epic of epics) {
+              this.sendSubscriptionMessage(epic);
+            }
+            this.log('info', 'Subscribed to ' + epics.length + ' EPICs on open');
+          } else {
+            this.log('info', 'No EPICs to subscribe yet');
+            // *** FIX: Send a session-establishment message to prevent idle disconnect ***
+            // Capital.com closes idle connections that don't send any message after opening.
+            // Even with no EPICs, we send an empty subscribe to establish the streaming session.
+            this.sendSessionEstablishmentMessage();
+          }
         });
 
         this.ws.on('message', (data: WebSocket.Data) => {
@@ -262,17 +303,28 @@ export class CapitalStream {
           this.log('warn', 'WebSocket closed: code=' + code + ' reason=' + (reason?.toString() || 'unknown'));
           this.stats.connected = false;
           this.isActive = false;
-          this.stompConnected = false;
+          this.wsAuthenticated = false;
 
           if (this.heartbeatTimer) {
             clearInterval(this.heartbeatTimer);
             this.heartbeatTimer = null;
           }
-          this.scheduleReconnect();
+
+          // If the promise hasn't resolved yet, reject it
+          if (this.pendingReject) {
+            this.pendingReject(new Error('WebSocket closed before authentication: code=' + code));
+            this.pendingResolve = null;
+            this.pendingReject = null;
+          } else if (!this.reconnectTimer) {
+            // Only trigger reconnect if not already waiting for one
+            // (prevents duplicate reconnects from error+close or rapid disconnects)
+            this.scheduleReconnect();
+          }
         });
 
         this.ws.on('error', (err: Error) => {
           this.log('error', 'WebSocket error: ' + err.message);
+          // close event will fire after error
         });
 
       } catch (err: any) {
@@ -282,42 +334,32 @@ export class CapitalStream {
   }
 
   // ================================================
-  // STOMP PROTOKOL
+  // JSON PROTOKOL (Capital.com WebSocket API)
   // ================================================
 
+  /** Correlation ID counter */
+  private correlationId: number = 0;
+
   /**
-   * Pošalji STOMP CONNECT frame.
-   * Capital.com zahteva CST i X-SECURITY-TOKEN unutar STOMP frame-a.
+   * Pošalji subscribe poruku sa CST i X-SECURITY-TOKEN.
+   * Po Capital.com API-ju, cst i securityToken se šalju u SVAKOJ poruci.
+   * Ne postoji posebna auth poruka — auth se vrši prvom subscribe porukom.
    */
   private sendConnectFrame(): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-
-    const host = this.config.environment === 'demo'
-      ? 'demo-api-capital.backend-capital.com'
-      : 'api-capital.backend-capital.com';
-
-    const stompConnect = [
-      'CONNECT',
-      'accept-version:1.2',
-      'host:' + host,
-      'cst:' + this.cst,
-      'security-token:' + this.securityToken,
-      '',
-      '\x00',
-    ].join('\n');
-
-    this.ws.send(stompConnect);
-    this.log('info', 'STOMP CONNECT frame sent');
+    // Deprecated — subscription happens on WS open now
   }
 
   private buildSubscribeFrame(epic: string): string {
-    return [
-      'SUBSCRIBE',
-      'id:sub-' + epic,
-      'destination:/price/' + epic,
-      '',
-      '\x00',
-    ].join('\n');
+    const msg = {
+      destination: 'marketData.subscribe',
+      correlationId: String(++this.correlationId),
+      cst: this.cst,
+      securityToken: this.securityToken,
+      payload: {
+        epics: [epic],
+      },
+    };
+    return JSON.stringify(msg);
   }
 
   private sendSubscriptionMessage(epic: string): void {
@@ -328,18 +370,51 @@ export class CapitalStream {
   private sendUnsubscriptionMessage(epic: string): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
-    const stompUnsubscribe = [
-      'UNSUBSCRIBE',
-      'id:sub-' + epic,
-      '',
-      '\x00',
-    ].join('\n');
+    const msg = JSON.stringify({
+      destination: 'marketData.unsubscribe',
+      correlationId: String(++this.correlationId),
+      cst: this.cst,
+      securityToken: this.securityToken,
+      payload: {
+        epics: [epic],
+      },
+    });
 
-    this.ws.send(stompUnsubscribe);
+    this.ws.send(msg);
   }
 
   /**
-   * Heartbeat - STOMP standard (šaljemo newline svakih 8 minuta).
+   * Send a session establishment message when no EPICs are available yet.
+   * Capital.com WS API requires at least one message to be sent after opening
+   * the connection, otherwise it will close the connection as idle.
+   *
+   * We send marketData.subscribe with an empty epics array. Capital.com returns
+   * "error.null.epic" which we gracefully ignore in handleMessage().
+   * This is preferred over BAD_REQUEST which we got from sending {type:"ping"} with auth tokens.
+   */
+  private sendSessionEstablishmentMessage(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    
+    // Send marketData.subscribe with empty epics array — capital.com will return
+    // "error.null.epic" but this establishes the WS session and avoids BAD_REQUEST.
+    const msg = JSON.stringify({
+      destination: 'marketData.subscribe',
+      correlationId: String(++this.correlationId),
+      cst: this.cst,
+      securityToken: this.securityToken,
+      payload: {
+        epics: [],
+      },
+    });
+    
+    this.ws.send(msg);
+    this.log('info', 'Session establishment ping sent');
+  }
+
+  /**
+   * Heartbeat - šaljemo JSON ping svakih 60 sekundi.
+   * Capital.com ima 10-minutni idle timeout, ali je 60s safer
+   * da sesija ne istekne usled network fluktuacija.
    */
   private startHeartbeat(): void {
     if (this.heartbeatTimer) {
@@ -347,143 +422,142 @@ export class CapitalStream {
     }
     this.heartbeatTimer = setInterval(() => {
       this.sendHeartbeat();
-    }, 8 * 60 * 1000);
+    }, 60 * 1000); // ping every 60 seconds to prevent idle disconnect
   }
 
   private sendHeartbeat(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
-      this.ws.send('\n');
-      this.log('debug', 'Heartbeat sent');
+      // Capital.com NE podržava { type: 'ping' } poruke — čak ni sa cst/securityToken.
+      // To uzrokuje BAD_REQUEST i može dovesti do prekida sesije od strane servera.
+      // Umesto toga, šaljemo marketData.subscribe sa praznim epics array-em
+      // (ista tehnika koju koristi sendSessionEstablishmentMessage). Capital.com
+      // odgovara sa error.null.epic koji ignorišemo, ali sesija ostaje aktivna.
+      this.ws.send(JSON.stringify({
+        destination: 'marketData.subscribe',
+        correlationId: String(++this.correlationId),
+        cst: this.cst,
+        securityToken: this.securityToken,
+        payload: {
+          epics: [],
+        },
+      }));
+      this.log('debug', 'Heartbeat sent (marketData.subscribe empty)');
     } catch (err: any) {
       this.log('warn', 'Heartbeat failed: ' + err.message);
     }
   }
 
   // ================================================
-  // OBRADA DOLAZEĆIH STOMP FRAME-OVA
+  // OBRADA DOLAZEĆIH JSON PORUKA
   // ================================================
 
   private handleMessage(data: WebSocket.Data): void {
     try {
-      const text = data.toString();
+      const text = data.toString().trim();
+      if (!text) return;
 
-      // STOMP frame-ovi su null-terminated
-      const frames = text.split('\x00').filter(f => f.trim().length > 0);
-
-      for (const frameText of frames) {
-        this.processStompFrame(frameText);
+      let msg: any;
+      try {
+        msg = JSON.parse(text);
+      } catch {
+        this.log('debug', 'Non-JSON message: ' + text.substring(0, 100));
+        return;
       }
+
+      const destination = msg.destination || '';
+      const status = msg.status || '';
+
+      this.log('debug', 'WS message: dest=' + destination + ' status=' + status + ' body=' + JSON.stringify(msg).substring(0, 300));
+
+      // Handle subscription confirmation
+      if (destination === 'marketData.subscribe' && status === 'OK') {
+        this.log('info', 'Subscription response received: ' + JSON.stringify(msg.payload?.subscriptions || {}));
+        this.handleSubscriptionConfirmed(msg);
+        return;
+      }
+
+      // Handle unsubscription confirmation
+      if (destination === 'marketData.unsubscribe' && status === 'OK') {
+        this.log('info', 'Unsubscription confirmed: ' + JSON.stringify(msg.payload?.subscriptions || {}));
+        return;
+      }
+
+      // Handle price updates (destination: "quote")
+      if (destination === 'quote' && status === 'OK') {
+        this.handlePriceUpdateMessage(msg);
+        return;
+      }
+
+      // Handle OHLC price updates
+      if (destination === 'ohlc.event' && status === 'OK') {
+        this.handleOhlcUpdate(msg);
+        return;
+      }
+
+      // Handle errors
+      if (status === 'ERROR' || status === 'error' || msg.error) {
+        // Ignore benign errors that are responses to our own protocol messages:
+        // - "error.null.epic": response to marketData.subscribe with empty epics array
+        //   (sent to establish session or as heartbeat)
+        // - "BAD_REQUEST": Capital.com may return this for invalid message format;
+        //   our heartbeat (marketData.subscribe empty) should not cause this,
+        //   but if it does, it's non-critical.
+        const errorCode = msg.error || msg.payload?.errorCode || '';
+        if (errorCode === 'error.null.epic' || errorCode === 'error.null.client.token' || errorCode === 'BAD_REQUEST') {
+          this.log('debug', 'Ignored benign error: ' + errorCode);
+          return;
+        }
+        this.log('error', 'WS error: ' + errorCode);
+        if (this.pendingReject) {
+          this.pendingReject(new Error('WS error: ' + (msg.payload?.errorCode || 'unknown')));
+          this.pendingResolve = null;
+          this.pendingReject = null;
+        }
+        return;
+      }
+
+      this.log('debug', 'Unknown WS message: ' + JSON.stringify(msg).substring(0, 200));
     } catch (err: any) {
       this.log('warn', 'Failed to parse WS message: ' + err.message);
     }
   }
 
-  private processStompFrame(frameText: string): void {
-    const lines = frameText.split('\n');
-    const command = lines[0].trim();
+  private handleSubscriptionConfirmed(msg: any): void {
+    this.log('info', 'Subscription confirmed: ' + JSON.stringify(msg.payload?.subscriptions || {}));
+    this.wsAuthenticated = true;
 
-    if (!command) {
-      this.log('debug', 'STOMP heartbeat received');
-      return;
-    }
-
-    // Parsiraj headere
-    const headers: Record<string, string> = {};
-    let bodyStartIndex = -1;
-
-    for (let i = 1; i < lines.length; i++) {
-      if (lines[i].trim() === '') {
-        bodyStartIndex = i + 1;
-        break;
-      }
-      const colonIdx = lines[i].indexOf(':');
-      if (colonIdx > 0) {
-        headers[lines[i].substring(0, colonIdx).trim().toLowerCase()] =
-          lines[i].substring(colonIdx + 1).trim();
-      }
-    }
-
-    // Body
-    let body: any = null;
-    if (bodyStartIndex > 0 && bodyStartIndex < lines.length) {
-      const bodyText = lines.slice(bodyStartIndex).join('\n').trim();
-      if (bodyText) {
-        try { body = JSON.parse(bodyText); } catch { body = bodyText; }
-      }
-    }
-
-    this.log('debug', 'STOMP frame: ' + command + ' destination=' + (headers['destination'] || 'N/A'));
-
-    switch (command) {
-      case 'CONNECTED':
-        this.handleStompConnected();
-        break;
-
-      case 'MESSAGE':
-        this.handleStompMessage(headers, body);
-        break;
-
-      case 'RECEIPT':
-        break;
-
-      case 'ERROR':
-        this.log('error', 'STOMP ERROR: ' + (headers['message'] || JSON.stringify(body)));
-        break;
-
-      default:
-        this.log('debug', 'Unknown STOMP command: ' + command);
-        break;
-    }
-  }
-
-  private handleStompConnected(): void {
-    this.log('info', 'STOMP CONNECTED received - authentication successful');
-    this.stompConnected = true;
-
-    // Pošalji pending subscribe poruke
-    for (const msg of this.pendingMessages) {
+    // Resolve remaining pending messages (none expected at this point, but safe)
+    for (const msgStr of this.pendingMessages) {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(msg);
+        this.ws.send(msgStr);
       }
     }
     this.pendingMessages = [];
-
-    // Subscribe-uj sve EPIC-ove
-    this.subscribedEpics.forEach(epic => {
-      this.sendSubscriptionMessage(epic);
-    });
-
-    this.startHeartbeat();
-  }
-
-  private handleStompMessage(headers: Record<string, string>, body: any): void {
-    const destination = headers['destination'] || '';
-
-    if (destination.startsWith('/price/')) {
-      const epic = destination.replace('/price/', '');
-      this.handlePriceUpdate(epic, body);
-    }
   }
 
   /**
-   * Obradi price update.
-   * Capital.com STOMP price format (body): { bid, offer, high, low, change, changePct, timestamp }
+   * Handle quote (price tick) updates.
+   * Format: { "status": "OK", "destination": "quote", "payload": { "epic": "...", "bid": ..., "ofr": ..., "timestamp": ... } }
    */
-  private handlePriceUpdate(epic: string, payload: any): void {
+  private handlePriceUpdateMessage(msg: any): void {
+    const payload = msg.payload || {};
+    const epic = payload.epic || '';
+
+    if (!epic) return;
+
     this.stats.totalTicksReceived++;
     this.stats.lastTickTime = Date.now();
 
-    if (!payload) return;
-
-    const bid = payload.bid ?? payload.Bid;
-    const offer = payload.offer ?? payload.Offer ?? payload.ask;
-    const timestamp = payload.timestamp || payload.Timestamp || Date.now();
+    const bid = payload.bid;
+    const offer = payload.ofr ?? payload.offer ?? payload.ask;
 
     if (bid === undefined || bid === null || offer === undefined || offer === null) {
       this.log('warn', 'Price update for ' + epic + ' missing bid/offer');
       return;
     }
+
+    const timestamp = payload.timestamp || Date.now();
 
     const tick: PriceTick = {
       epic,
@@ -495,17 +569,12 @@ export class CapitalStream {
 
     this.log('debug', epic + ': bid=' + bid + ' ask=' + offer + ' mid=' + tick.mid);
 
-    // Prosledi tick CandleBuilderManager-u
-    if (this.candleManager) {
-      const timeframes = ['1m', '5m', '15m', '1H', '4H'];
-      for (const tf of timeframes) {
-        try {
-          this.candleManager.processTick(epic, bid, offer, tick.timestamp, tf);
-        } catch {}
-      }
-    }
+    // NE pozivamo candleManager ovde — onTick callback (→ price-engine.processTick)
+    // već poziva candleManager.processTick sa tačnim zone.timeframe-om.
+    // Duplo pozivanje uzrokuje duple logove na frontendu.
+    // CandleBuilderManager se i dalje puni kroz PriceEngine.processTick().
 
-    // Pozovi callback
+    // Call the onTick callback
     if (this.config.onTick) {
       this.config.onTick(tick).catch((err: any) => {
         this.log('error', 'onTick callback failed: ' + err.message);
@@ -513,11 +582,26 @@ export class CapitalStream {
     }
   }
 
+  /**
+   * Handle OHLC (candlestick) updates.
+   * Format: { "status": "OK", "destination": "ohlc.event", "payload": { "epic": "...", "resolution": "MINUTE", ... } }
+   */
+  private handleOhlcUpdate(msg: any): void {
+    const payload = msg.payload || {};
+    // OHLC events could be used for candle builder in the future
+    this.log('debug', 'OHLC update for ' + (payload.epic || '') + ': ' + JSON.stringify(payload));
+  }
+
   // ================================================
   // RECONNECT LOGIKA
   // ================================================
 
   private scheduleReconnect(): void {
+    if (this.reconnectTimer) {
+      this.log('debug', 'Already have a reconnect scheduled, skipping');
+      return;
+    }
+
     if (this.reconnectAttempts >= this.MAX_RECONNECT_ATTEMPTS) {
       this.log('error', 'Max reconnection attempts (' + this.MAX_RECONNECT_ATTEMPTS + ') reached. Giving up.');
       return;
@@ -535,14 +619,29 @@ export class CapitalStream {
 
     this.reconnectTimer = setTimeout(async () => {
       try {
+        // Always re-authenticate before reconnecting — Capital.com invalidates
+        // session tokens when a WebSocket connection is closed abnormally (code 1006).
+        // Using stale tokens results in "error.invalid.session.token".
+        // Rate limiting is handled by Capital.com's REST API which allows ~3 req/s,
+        // so occasional re-auth on reconnect is safe.
+        this.reconnectTimer = null;
+        this.log('info', 'Re-authenticating before reconnect...');
         await this.authenticate();
         await this.openWebSocket();
         this.isActive = true;
         this.stats.connected = true;
-        this.reconnectAttempts = 0;
         this.log('info', 'Reconnected successfully');
+        // Reset reconnect attempts only after connection stays stable for 5 seconds
+        // Prevents rapid infinite loop when connection keeps dropping
+        setTimeout(() => {
+          if (this.isActive) {
+            this.reconnectAttempts = 0;
+            this.log('info', 'Connection stable (5s), reconnect counter reset');
+          }
+        }, 5000);
       } catch (err: any) {
         this.log('error', 'Reconnect failed: ' + err.message);
+        this.reconnectTimer = null;
         this.scheduleReconnect();
       }
     }, delay);

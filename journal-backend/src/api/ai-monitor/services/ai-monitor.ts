@@ -608,7 +608,7 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
     // Skip immediately if markets are closed (weekend/holiday)
     try {
       const { getMarketStatus } = await import('../../agent/services/market-hours.js');
-      const marketStatus = getMarketStatus();
+      const marketStatus = getMarketStatus(pair);
       if (!marketStatus.open) {
         strapi.log.info(`[AI Monitor] ⏭️ SKIPPING ${pair} for user ${userId}: Markets closed (${marketStatus.reason || 'unknown reason'})`);
         return null;
