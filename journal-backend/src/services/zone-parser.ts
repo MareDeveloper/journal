@@ -28,6 +28,8 @@ export interface ActiveZone {
   strategyId: string;
   /** Naziv strategije */
   strategyName: string;
+  /** Opis strategije (korisnikove instrukcije, candle patterns, pravila) */
+  strategyDescription?: string;
   /** Trading par (npr. "EUR/USD") */
   pair: string;
   /** Capital.com epic (npr. "EURUSD") */
@@ -62,6 +64,15 @@ export interface ActiveZone {
    * 'default' = fallback na 1:2
    */
   rrSource?: 'manual' | 'ai_dynamic' | 'default';
+  /**
+   * Rezultat AI zone validacije (Phase 0).
+   * Postavlja se nakon LLM analize zone.
+   */
+  aiRating?: 'A' | 'B' | 'C';
+  /** Vreme (ms) kada je zona poslednji put analizirana od strane LLM-a */
+  aiLastAnalyzed?: number;
+  /** Pouzdanost zone (0-100) od strane LLM-a */
+  confidenceScore?: number;
 }
 
 /**
@@ -89,6 +100,45 @@ export interface StrategyRaw {
    * Primeri: 2.0 = 1:2, 3.0 = 1:3, 1.5 = 1:1.5
    */
   riskRewardRatio?: number;
+  /**
+   * Višestruke zone — zamena za entryZoneMin/entryZoneMax.
+   * Svaka zona ima min i max (redosled određuje smer: min<max = BUY, min>max = SELL).
+   */
+  zones?: { min: number; max: number }[];
+  /**
+   * Da li AI može automatski da ažurira zone kada pronađe bolje nivoe.
+   * Korisnik mora eksplicitno da uključi (opt-in).
+   */
+  autoUpdateZones?: boolean;
+  /**
+   * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
+   * Popunjava se nakon što LLM validira zone.
+   */
+  aiZoneAnalysis?: {
+    /** Timestamp (ms) kada je analiza urađena */
+    lastAnalyzed: number;
+    /** Ukupna ocena svih zona (0-100) */
+    overallScore: number;
+    /** Analiza pojedinačnih zona */
+    zones: {
+      min: number;
+      max: number;
+      /** Ocena: A = savršeno, B = blizu, C = loše */
+      rating: 'A' | 'B' | 'C';
+      /** Da li je zona usklađena sa stvarnim tržišnim nivoima */
+      aligned: boolean;
+      /** Predlog nove donje granice (opciono) */
+      suggestedMin?: number;
+      /** Predlog nove gornje granice (opciono) */
+      suggestedMax?: number;
+      /** Objašnjenje zašto je zona dobra/loša */
+      reasoning: string;
+    }[];
+    /** Detektovani stil trgovanja iz opisa strategije */
+    styleDetected: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined' | 'unknown';
+    /** Kratak sažetak analize */
+    summary: string;
+  };
 }
 
 /**
@@ -213,17 +263,26 @@ function parseStrategy(
   const zones: ActiveZone[] = [];
   const strategyId = strategy.id || '';
   const strategyName = strategy.title || 'Untitled Strategy';
-  const description = strategy.description || '';
+  const strategyDescriptionRaw = strategy.description || '';
 
   // ====================================
   // 1. Izvuci entry zonu (strukturirana polja IMU prioritet)
   // ====================================
+  // Prioritet: zones[] (novi format) > entryZoneMin/entryZoneMax (stari format) > opis
   let rawMin: number | undefined = strategy.entryZoneMin;
   let rawMax: number | undefined = strategy.entryZoneMax;
 
+  // Novi format: strategy.zones = [{ min, max }, ...]
+  // Za sada uzimamo samo prvu zonu iz niza za backward compatibility
+  // (višestruke zone po strategiji će se podržati kasnije)
+  if ((rawMin === undefined || rawMax === undefined) && strategy.zones && strategy.zones.length > 0) {
+    rawMin = strategy.zones[0].min;
+    rawMax = strategy.zones[0].max;
+  }
+
   // Ako nema strukturiranih polja, probaj iz opisa
   if (rawMin === undefined || rawMax === undefined) {
-    const parsedFromDesc = parseZoneFromDescription(description);
+    const parsedFromDesc = parseZoneFromDescription(strategyDescriptionRaw);
     if (parsedFromDesc) {
       rawMin = parsedFromDesc.rawMin;
       rawMax = parsedFromDesc.rawMax;
@@ -257,7 +316,7 @@ function parseStrategy(
     pairs = globalSettings.globalPairs;
   } else {
     // Probaj da izvučeš par iz opisa
-    const pairFromDesc = parsePairFromDescription(description);
+    const pairFromDesc = parsePairFromDescription(strategyDescriptionRaw);
     if (pairFromDesc) {
       pairs = [pairFromDesc];
     }
@@ -275,7 +334,7 @@ function parseStrategy(
   let timeframe = strategy.timeframe || globalSettings?.globalTimeframe || '15m';
 
   if (!strategy.timeframe && !globalSettings?.globalTimeframe) {
-    const tfFromDesc = parseTimeframeFromDescription(description);
+    const tfFromDesc = parseTimeframeFromDescription(strategyDescriptionRaw);
     if (tfFromDesc) {
       timeframe = tfFromDesc;
     }
@@ -317,6 +376,7 @@ function parseStrategy(
       userId,
       strategyId,
       strategyName,
+      strategyDescription: strategyDescriptionRaw || undefined,
       pair: normalizePairName(pair),
       epic,
       entryZoneMin,
@@ -531,7 +591,10 @@ export function formatZonesForLog(zones: ActiveZone[]): string {
     const rrInfo = z.riskRewardRatio
       ? ` RR=1:${z.riskRewardRatio}(${z.rrSource || 'manual'})`
       : ' RR=auto';
+    const descInfo = z.strategyDescription
+      ? ` desc="${z.strategyDescription.substring(0, 60)}..."`
+      : '';
     return `[${z.userId}] ${z.pair} (${z.epic}) ${z.entryZoneMin}-${z.entryZoneMax} @${z.timeframe} | ` +
-    `env=${z.environment} auto=${z.autoExecute} risk=${z.riskPercent}%${rrInfo} | "${z.strategyName}"`;
+    `env=${z.environment} auto=${z.autoExecute} risk=${z.riskPercent}%${rrInfo} | "${z.strategyName}"${descInfo}`;
   }).join('\n  ');
 }

@@ -8,6 +8,17 @@
                 <i class="fa-solid fa-spinner fa-spin"></i> Saving...
             </div>
 
+            <!-- ========== VALIDATION MESSAGE ========== -->
+            <div class="validation-indicator" *ngIf="validationMessage"
+                 [class.validation-success]="validationMessageType === 'success'"
+                 [class.validation-error]="validationMessageType === 'error'"
+                 [class.validation-info]="validationMessageType === 'info'">
+                <i class="fa-solid" [class.fa-check-circle]="validationMessageType === 'success'"
+                   [class.fa-exclamation-circle]="validationMessageType === 'error'"
+                   [class.fa-info-circle]="validationMessageType === 'info'"></i>
+                {{ validationMessage }}
+            </div>
+
             <!-- ========== PRE-TRADE CHECKLIST ========== -->
             <div class="section-header">
                 <h1>Trading Plan</h1>
@@ -83,19 +94,49 @@
             <div class="strategy-cards">
                 <div class="strategy-card" *ngFor="let strategy of plan.strategies; let i = index">
                     <div class="card-text">
-                        <button class="card-delete-btn" (click)="deleteStrategy(i); $event.stopPropagation()" title="Delete strategy">
-                            <i class="fa-solid fa-xmark"></i>
-                        </button>
                         <p class="card-title">{{ strategy.title }}</p>
                         <p class="card-desc">{{ strategy.description || 'No description' }}</p>
                         <div class="card-tags" *ngIf="getTagNamesForStrategy(strategy).length > 0">
                             <span class="mini-tag" *ngFor="let tagName of getTagNamesForStrategy(strategy)">{{ tagName }}</span>
                         </div>
-                        <div class="card-zone" *ngIf="strategy.entryZoneMin && strategy.entryZoneMax">
-                            <span class="zone-badge" [class.zone-buy]="strategy.entryZoneMin < strategy.entryZoneMax" [class.zone-sell]="strategy.entryZoneMin > strategy.entryZoneMax">
-                                {{ strategy.entryZoneMin < strategy.entryZoneMax ? 'BUY' : 'SELL' }} Zone: {{ strategy.entryZoneMin }} — {{ strategy.entryZoneMax }}
+                        <div class="card-zones" *ngIf="getZonesForStrategy(strategy).length > 0">
+                            <span
+                                class="zone-badge"
+                                *ngFor="let zone of getZonesForStrategy(strategy); let zi = index"
+                                [class.zone-buy]="zone.min < zone.max"
+                                [class.zone-sell]="zone.min > zone.max"
+                                (click)="openZoneDetail(strategy)"
+                                style="cursor: pointer;"
+                                title="Click to see AI analysis"
+                            >
+                                {{ zone.min < zone.max ? 'BUY' : 'SELL' }} Zone: {{ zone.min }} — {{ zone.max }}
+                                <!-- AI Rating Badge -->
+                                <span class="ai-rating-badge" *ngIf="getAiRatingForZone(strategy, zi)"
+                                      [style.background]="getRatingColor(getAiRatingForZone(strategy, zi)!)"
+                                      [style.color]="'white'">
+                                    {{ getAiRatingForZone(strategy, zi) }}
+                                </span>
                             </span>
                         </div>
+
+                        <!-- AI Zone Score & Style (collapsed summary) -->
+                        <div class="ai-score-bar" *ngIf="strategy.aiZoneAnalysis">
+                            <div class="ai-score-header">
+                                <span class="ai-score-label">
+                                    <i class="fa-solid fa-microchip"></i> Zone AI:
+                                </span>
+                                <span class="ai-score-value" [style.color]="getScoreColor(strategy.aiZoneAnalysis.overallScore)">
+                                    {{ strategy.aiZoneAnalysis.overallScore }}/100
+                                </span>
+                                <span class="ai-style-badge">{{ strategy.aiZoneAnalysis.styleDetected }}</span>
+                                <span class="ai-analyzed-time">{{ formatLastAnalyzed(strategy.aiZoneAnalysis.lastAnalyzed) }}</span>
+                            </div>
+                            <p class="ai-summary">{{ strategy.aiZoneAnalysis.summary }}</p>
+                            <button class="btn-ai-detail" (click)="openZoneDetail(strategy)">
+                                <i class="fa-solid fa-chevron-right"></i> View Details
+                            </button>
+                        </div>
+
                         <div class="card-pairs" *ngIf="strategy.pairs && strategy.pairs.length > 0">
                             <span class="pair-badge" *ngFor="let pair of strategy.pairs">{{ pair }}</span>
                         </div>
@@ -108,6 +149,9 @@
                         <div class="card-actions">
                             <button class="btn-icon-sm" (click)="openEditStrategyForm(strategy)" title="Edit">
                                 <i class="fa-solid fa-pen"></i>
+                            </button>
+                            <button class="btn-icon-sm" (click)="copyStrategy(i)" title="Copy strategy">
+                                <i class="fa-solid fa-copy"></i>
                             </button>
                             <button class="btn-icon-sm btn-remove" (click)="deleteStrategy(i)" title="Delete">
                                 <i class="fa-solid fa-trash-can"></i>
@@ -138,12 +182,20 @@
                 </button>
             </div>
 
-            <!-- ========== AI ANALYZE BUTTON ========== -->
-            <button class="btn-verify" (click)="analyzePlan()" [disabled]="isAnalyzing || !canAnalyze">
-                <i class="fa-solid" [class.fa-wand-magic-sparkles]="!isAnalyzing" [class.fa-spinner]="isAnalyzing" [class.fa-spin]="isAnalyzing"></i>
-                {{ isAnalyzing ? 'Analyzing...' : 'AI Analyze Plan' }}
-            </button>
+            <!-- ========== AI BUTTONS ========== -->
+            <div class="ai-buttons-row">
+                <button class="btn-verify" (click)="analyzePlan()" [disabled]="isAnalyzing || !canAnalyze">
+                    <i class="fa-solid" [class.fa-wand-magic-sparkles]="!isAnalyzing" [class.fa-spinner]="isAnalyzing" [class.fa-spin]="isAnalyzing"></i>
+                    {{ isAnalyzing ? 'Analyzing...' : 'AI Analyze Plan' }}
+                </button>
+
+                <button class="btn-validate" (click)="triggerZoneValidation()" [disabled]="isValidatingZones || !canValidateZones">
+                    <i class="fa-solid" [class.fa-microchip]="!isValidatingZones" [class.fa-spinner]="isValidatingZones" [class.fa-spin]="isValidatingZones"></i>
+                    {{ isValidatingZones ? 'Validating...' : 'AI Validate Zones' }}
+                </button>
+            </div>
             <p class="text-hint" *ngIf="!canAnalyze">Add checklist items or strategies to enable AI analysis.</p>
+            <p class="text-hint" *ngIf="!canValidateZones">Add zones to strategies to enable AI zone validation.</p>
 
         </div>
     </div>
@@ -169,20 +221,30 @@
                     <textarea [(ngModel)]="strategyFormDesc" placeholder="Describe your strategy..." rows="3" class="add-input"></textarea>
                 </div>
 
-                <!-- Entry Zone (optional) -->
+                <!-- Entry Zones (optional — multiple supported) -->
                 <div class="form-group zone-group">
-                    <label>Entry Zone (optional)</label>
-                    <p class="text-hint">Enter zone boundaries in any order. If lower→higher = BUY zone, higher→lower = SELL zone.</p>
-                    <div class="zone-inputs">
-                        <div class="zone-field">
-                            <span class="zone-label">From</span>
-                            <input type="number" [(ngModel)]="strategyFormEntryZoneMin" placeholder="e.g. 1.1050" step="any" class="add-input">
-                        </div>
-                        <div class="zone-field">
-                            <span class="zone-label">To</span>
-                            <input type="number" [(ngModel)]="strategyFormEntryZoneMax" placeholder="e.g. 1.1060" step="any" class="add-input">
+                    <label>Entry Zones (optional)</label>
+                    <p class="text-hint">Add one or more entry zones. For each zone, enter boundaries in any order (lower→higher = BUY, higher→lower = SELL).</p>
+                    <div class="zone-list">
+                        <div class="zone-row" *ngFor="let zone of strategyFormZones; let z = index">
+                            <div class="zone-inputs">
+                                <div class="zone-field">
+                                    <span class="zone-label">From</span>
+                                    <input type="number" [(ngModel)]="zone.min" placeholder="e.g. 1.1050" step="any" class="add-input">
+                                </div>
+                                <div class="zone-field">
+                                    <span class="zone-label">To</span>
+                                    <input type="number" [(ngModel)]="zone.max" placeholder="e.g. 1.1060" step="any" class="add-input">
+                                </div>
+                            </div>
+                            <button class="btn-remove-zone" (click)="removeZone(z)" title="Remove this zone">
+                                <i class="fa-solid fa-xmark"></i>
+                            </button>
                         </div>
                     </div>
+                    <button class="btn-add-zone" (click)="addZone()">
+                        <i class="fa-solid fa-plus"></i> Add Zone
+                    </button>
                 </div>
 
                 <!-- Timeframe -->
@@ -269,6 +331,19 @@
 
                     <p class="text-error" *ngIf="uploadError">{{ uploadError }}</p>
                 </div>
+
+                <!-- Auto-update zones toggle -->
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormAutoUpdate" id="auto-update-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Auto-update zones from AI suggestions</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, AI can automatically improve your zone boundaries based on market structure analysis.
+                        Your zones will be updated when better levels are found.
+                    </p>
+                </div>
             </div>
 
             <div class="modal-footer">
@@ -346,6 +421,90 @@
 
             <div class="modal-footer">
                 <button class="btn-cancel" (click)="closeAnalysis()">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ========== ZONE ANALYSIS DETAIL MODAL ========== -->
+    <div class="modal-overlay" *ngIf="showZoneDetail && selectedStrategyForDetail?.aiZoneAnalysis" (click)="closeZoneDetail()">
+        <div class="modal-panel zone-detail-panel" (click)="$event.stopPropagation()">
+            <div class="modal-header">
+                <h3>AI Zone Analysis — {{ selectedStrategyForDetail?.title }}</h3>
+                <button class="btn-close-modal" (click)="closeZoneDetail()">
+                    <i class="fa-solid fa-xmark"></i>
+                </button>
+            </div>
+
+            <div class="modal-body zone-detail-body">
+                <!-- Overall Score -->
+                <div class="zone-detail-summary" *ngIf="selectedStrategyForDetail?.aiZoneAnalysis">
+                    <div class="zd-score-row">
+                        <span class="zd-score-label">Overall Score:</span>
+                        <span class="zd-score-value" [style.color]="getScoreColor(selectedStrategyForDetail!.aiZoneAnalysis!.overallScore)">
+                            {{ selectedStrategyForDetail!.aiZoneAnalysis!.overallScore }}/100
+                        </span>
+                    </div>
+                    <div class="zd-style-row">
+                        <span class="zd-style-label">Detected Style:</span>
+                        <span class="zd-style-value">{{ selectedStrategyForDetail!.aiZoneAnalysis!.styleDetected }}</span>
+                    </div>
+                    <div class="zd-summary-text">
+                        {{ selectedStrategyForDetail!.aiZoneAnalysis!.summary }}
+                    </div>
+                    <div class="zd-analyzed-time">
+                        <i class="fa-solid fa-clock"></i> Analyzed {{ formatLastAnalyzed(selectedStrategyForDetail!.aiZoneAnalysis!.lastAnalyzed) }}
+                    </div>
+                </div>
+
+                <!-- Per-zone details -->
+                <div class="zone-detail-list" *ngIf="selectedStrategyForDetail?.aiZoneAnalysis?.zones">
+                    <h4>Zone Ratings</h4>
+                    <div class="zone-detail-item" *ngFor="let zone of selectedStrategyForDetail!.aiZoneAnalysis!.zones; let zi = index">
+                        <div class="zd-zone-header">
+                            <div class="zd-zone-range">
+                                <span class="zd-zone-label">Zone {{ zi + 1 }}:</span>
+                                <span class="zd-zone-values">{{ zone.min }} — {{ zone.max }}</span>
+                            </div>
+                            <div class="zd-zone-badges">
+                                <span class="zd-rating-badge"
+                                      [style.background]="getRatingColor(zone.rating)"
+                                      [style.color]="'white'">
+                                    {{ zone.rating }}
+                                </span>
+                                <span class="zd-aligned-badge" *ngIf="zone.aligned">
+                                    <i class="fa-solid fa-check-circle"></i> Aligned
+                                </span>
+                                <span class="zd-aligned-badge zd-misaligned" *ngIf="!zone.aligned">
+                                    <i class="fa-solid fa-exclamation-triangle"></i> Misaligned
+                                </span>
+                            </div>
+                        </div>
+                        <p class="zd-reasoning">{{ zone.reasoning }}</p>
+
+                        <!-- Suggested improvements -->
+                        <div class="zd-suggestion" *ngIf="zone.suggestedMin !== undefined && zone.suggestedMax !== undefined">
+                            <div class="zd-suggestion-header">
+                                <i class="fa-solid fa-lightbulb"></i> Suggested Improvement
+                            </div>
+                            <div class="zd-suggestion-range">
+                                Current: <span class="zd-old-range">{{ zone.min }} — {{ zone.max }}</span>
+                                → Suggested: <span class="zd-new-range">{{ zone.suggestedMin }} — {{ zone.suggestedMax }}</span>
+                            </div>
+                            <div class="zd-apply-row">
+                                <button class="btn-apply-suggestion" (click)="applyZoneSuggestion(selectedStrategyForDetail!, zi, zone)">
+                                    <i class="fa-solid fa-check"></i> Apply Suggestion
+                                </button>
+                                <span class="zd-auto-hint" *ngIf="selectedStrategyForDetail?.autoUpdateZones">
+                                    <i class="fa-solid fa-robot"></i> Auto-update is ON — this will be applied automatically next time
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="modal-footer">
+                <button class="btn-cancel" (click)="closeZoneDetail()">Close</button>
             </div>
         </div>
     </div>

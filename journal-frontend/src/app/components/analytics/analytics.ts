@@ -44,6 +44,7 @@ interface MentorStats {
 export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   Math = Math;
   private refreshInterval: any;
+  private tradeRefreshInterval: any;
 
   constructor(
     private agentService: AgentService,
@@ -180,6 +181,14 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     this.refreshInterval = setInterval(() => {
       this.loadMarketOverview();
     }, 30000);
+
+    // Auto-refresh trade stats every 60 seconds (so discipline dashboard updates
+    // when a trade is executed or closed by the AI Trader/AI Monitor sync)
+    this.tradeRefreshInterval = setInterval(() => {
+      const accountType = this.authService.getCurrentAccountType();
+      const filterAccountType = accountType === 'all' ? 'all' : accountType;
+      this.fetchAndCalculateTrades(filterAccountType);
+    }, 60000);
   }
 
   ngAfterViewChecked() {
@@ -189,6 +198,9 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   ngOnDestroy() {
     if (this.refreshInterval) {
       clearInterval(this.refreshInterval);
+    }
+    if (this.tradeRefreshInterval) {
+      clearInterval(this.tradeRefreshInterval);
     }
     if (this.styleChangeTimer) {
       clearTimeout(this.styleChangeTimer);
@@ -326,35 +338,34 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   // DISCIPLINE & RISK STATS — Calculated from real trade data
   // ============================================================
   private loadTradeStats() {
-    // Load trade stats once on init — don't subscribe to accountType$ changes
-    // to avoid infinite loop (getCurrentUser() emits new values to accountType$)
     const accountType = this.authService.getCurrentAccountType();
     const filterAccountType = accountType === 'all' ? 'all' : accountType;
 
+    // Try to get maxDailyTrades from user settings (non-blocking)
     this.authService.getCurrentUser().subscribe({
       next: (user: any) => {
-        // Use the user's Trading Settings for max daily trades (from Settings → Trading Settings)
-        this.maxDailyTrades = user.ai_trader_max_daily_trades || 3;
-
-        this.tradeService.getTrades(1, 500, filterAccountType).subscribe({
-          next: (response) => {
-            const trades = response.data || [];
-            this.calculateDisciplineStats(trades);
-            this.cdr.detectChanges();
-          },
-          error: () => {},
-        });
+        if (user && user.ai_trader_max_daily_trades) {
+          this.maxDailyTrades = user.ai_trader_max_daily_trades;
+        }
       },
-      error: () => {
+      error: () => {},
+    });
 
-        this.tradeService.getTrades(1, 500, filterAccountType).subscribe({
-          next: (response) => {
-            const trades = response.data || [];
-            this.calculateDisciplineStats(trades);
-            this.cdr.detectChanges();
-          },
-          error: () => {},
-        });
+    // Always fetch trades regardless of getCurrentUser result
+    this.fetchAndCalculateTrades(filterAccountType);
+  }
+
+  /** Fetch trades from API and recalculate all discipline stats */
+  private fetchAndCalculateTrades(accountTypeFilter: string) {
+    this.tradeService.getTrades(1, 500, accountTypeFilter).subscribe({
+      next: (response) => {
+        const trades = response.data || [];
+        this.calculateDisciplineStats(trades);
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        console.warn('[Analytics] Failed to load trade stats:', err);
+        this.cdr.detectChanges();
       },
     });
   }
@@ -441,7 +452,9 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
 
     const tradesWithCloseReason = closedTrades.filter((t) => {
       const reason = getData(t, 'close_reason');
-      return reason !== null && reason !== undefined && reason !== '';
+      // Exclude "Still open" as it's a placeholder for open trades, not actual close reason
+      return reason !== null && reason !== undefined && reason !== '' &&
+             !reason.toLowerCase().includes('still open');
     });
 
     if (tradesWithCloseReason.length > 0) {
@@ -539,6 +552,13 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       next: (response: AgentResponse) => {
         this.handleAgentResponse(response);
         this.isAnalyzing = false;
+
+        // Refresh trade stats after analysis (in case a trade was executed/closed
+        // via the AI Trader while the mentor was analyzing)
+        const accountType = this.authService.getCurrentAccountType();
+        const filterAccountType = accountType === 'all' ? 'all' : accountType;
+        this.fetchAndCalculateTrades(filterAccountType);
+
         this.cdr.detectChanges();
       },
       error: (err) => {

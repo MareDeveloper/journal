@@ -1,3 +1,12 @@
+:host {
+  display: block;
+  box-sizing: border-box;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
 .ai-trader-container {
   min-height: 100vh;
   background: var(--bg-primary, #0f172a);
@@ -12,7 +21,7 @@
   }
 
   @media (max-width: 640px) {
-    padding: 0 10px 10px;
+    padding: 0;
   }
 }
 
@@ -1413,6 +1422,7 @@ select.settings-input {
     order: 2;
     max-height: none;
     overflow: visible;
+    padding: 0;
   }
 
   .right-column {
@@ -1449,6 +1459,32 @@ select.settings-input {
 }
 
 @media (max-width: 640px) {
+  .left-column {
+    padding: 0 12px;
+  }
+
+  .right-column {
+    padding: 0 12px;
+  }
+
+  .card {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+  }
+
+  .chat-container {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+  }
+
+  .chat-input-area {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+  }
+
   .settings-row {
     flex-direction: column;
   }
@@ -1503,6 +1539,17 @@ select.settings-input {
 
   .confirm-dialog {
     max-width: 95vw;
+  }
+
+  .confirm-dialog {
+    border-radius: 16px 16px 0 0;
+    width: 100%;
+    max-width: 100%;
+    margin-top: auto;
+  }
+
+  .confirm-overlay {
+    align-items: flex-end;
   }
 }
 

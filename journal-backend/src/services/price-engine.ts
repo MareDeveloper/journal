@@ -26,7 +26,7 @@ import {
   isCandleCloseInZone,
   formatZonesForLog,
 } from './zone-parser';
-import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth } from '../api/agent/services/capital-auth';
+import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
 
 // ================================================
 // TIPOVI
@@ -293,6 +293,19 @@ export class PriceEngine {
     }
 
     this.strapi.log.info(`[PriceEngine] Refreshed zones for user ${userId}: ${result.zones.length} zones loaded`);
+
+    // ============================================
+    // FAZA 0: AI validacija zona (fire-and-forget)
+    // ============================================
+    // Pokrećemo LLM analizu za svaku strategiju koja ima zone,
+    // da proverimo da li su zone usklađene sa stvarnim tržišnim nivoima.
+    // Ovo se izvršava asinhrono — ne blokira normalan rad Price Engine-a.
+    if (result.zones.length > 0 && user.trading_plan?.strategies) {
+      this.runZoneValidation(strapi, userId, user, result.zones, user.trading_plan.strategies)
+        .catch((err: any) => {
+          this.strapi.log.warn(`[PriceEngine] Phase 0 zone validation failed for user ${userId}: ${err.message}`);
+        });
+    }
   }
 
   /**
@@ -483,6 +496,8 @@ export class PriceEngine {
 
       for (const epic of epics) {
         try {
+          // ⚠️ Rate-limited API call to prevent flooding Capital.com
+          await capitalRateLimiter.acquire(10000);
           const response = await client.get(`/markets/${epic}`);
           const snapshot = response.data.snapshot;
 
@@ -512,6 +527,8 @@ export class PriceEngine {
             client = createClient(auth, 'demo');
             // Ponovi trenutni epic sa novim klijentom
             try {
+              // ⚠️ Rate-limited retry
+              await capitalRateLimiter.acquire(10000);
               const response = await client.get(`/markets/${epic}`);
               const snapshot = response.data.snapshot;
               if (snapshot) {
@@ -825,14 +842,458 @@ export class PriceEngine {
   }
 
   /**
+   * FAZA 0: AI validacija zona — pokreće se nakon učitavanja strategija.
+   *
+   * Za svaku strategiju sa zonama, poziva LLM da:
+   * 1. Detektuje stil trgovanja iz opisa (swing, day, S&D, S&R, combined)
+   * 2. Validira zone protiv realnih tržišnih nivoa (S&D, S/R, EMA)
+   * 3. Oceni zone (A/B/C)
+   * 4. Sačuva analizu u bazi
+   *
+   * Ovo je fire-and-forget — ne blokira normalan rad Price Engine-a.
+   */
+  public async runZoneValidation(
+    strapi: any,
+    userId: number,
+    user: any,
+    zones: ActiveZone[],
+    strategies: any[]
+  ): Promise<void> {
+    // Grupiši zone po strategiji
+    const zonesByStrategy = new Map<string, { strategy: any; zones: ActiveZone[] }>();
+    for (const zone of zones) {
+      if (!zonesByStrategy.has(zone.strategyId)) {
+        const strategy = strategies.find((s: any) => s.id === zone.strategyId || s.id === zone.strategyId);
+        if (!strategy) continue;
+        zonesByStrategy.set(zone.strategyId, { strategy, zones: [] });
+      }
+      zonesByStrategy.get(zone.strategyId)!.zones.push(zone);
+    }
+
+    for (const [sid, { strategy, zones: zonesForStrategy }] of zonesByStrategy) {
+      // Proveri da li je već analizirano (keš — ne analiziraj češće od 6h)
+      const existingAnalysis = strategy.aiZoneAnalysis;
+      if (existingAnalysis && (Date.now() - existingAnalysis.lastAnalyzed) < 6 * 60 * 60 * 1000) {
+        this.strapi.log.info(`[PriceEngine] ⏭️ Phase 0 skipped for strategy "${strategy.title}": already analyzed ${Math.round((Date.now() - existingAnalysis.lastAnalyzed) / 60000)}min ago`);
+        continue;
+      }
+
+      this.strapi.log.info(`[PriceEngine] 🔍 Phase 0: Analyzing zones for strategy "${strategy.title}"`);
+
+      try {
+        const result = await this.callLLMForZoneAnalysis(strapi, userId, strategy, zonesForStrategy);
+
+        if (result) {
+          // Sačuvaj analizu u bazi
+          await this.saveZoneAnalysis(strapi, userId, sid, result);
+
+          // Ažuriraj ActiveZone-ove sa ocenama
+          for (const zone of zonesForStrategy) {
+            const zoneAnalysis = result.zones.find(
+              (z: any) => Math.abs(z.min - zone.entryZoneMin) < 0.01 && Math.abs(z.max - zone.entryZoneMax) < 0.01
+            );
+            if (zoneAnalysis) {
+              zone.aiRating = zoneAnalysis.rating;
+              zone.aiLastAnalyzed = result.lastAnalyzed;
+              zone.confidenceScore = result.overallScore;
+            }
+          }
+
+          // Ako je autoUpdateZones uključen i ima boljih zona — ažuriraj
+          if (strategy.autoUpdateZones && result.zones.some((z: any) => z.suggestedMin !== undefined)) {
+            await this.applySuggestedZoneUpdates(strapi, userId, strategy, result);
+          }
+        }
+      } catch (err: any) {
+        this.strapi.log.warn(`[PriceEngine] Phase 0 failed for strategy "${strategy.title}": ${err.message}`);
+      }
+    }
+  }
+
+  /**
+   * FAZA 0 — Pozovi LLM da validira zone.
+   */
+  private async callLLMForZoneAnalysis(
+    strapi: any,
+    userId: number,
+    strategy: any,
+    strategyZones: ActiveZone[]
+  ): Promise<{
+    lastAnalyzed: number;
+    overallScore: number;
+    zones: { min: number; max: number; rating: 'A' | 'B' | 'C'; aligned: boolean; suggestedMin?: number; suggestedMax?: number; reasoning: string }[];
+    styleDetected: string;
+    summary: string;
+  } | null> {
+    try {
+      const { getUserAiConfig, callLLM } = await import('../api/agent/services/agent.js');
+      const { getMarketContext } = await import('../api/agent/services/market-data.js');
+
+      // Dohvati AI config
+      let aiConfig = this.aiConfigCache.get(userId);
+      if (!aiConfig) {
+        try {
+          aiConfig = await getUserAiConfig(strapi, userId);
+          this.aiConfigCache.set(userId, aiConfig);
+        } catch (dbErr: any) {
+          strapi.log.warn(`[PriceEngine] Phase 0: DB error fetching AI config for user ${userId}: ${dbErr.message}`);
+          return null;
+        }
+      }
+
+      if (!aiConfig.apiKey) {
+        strapi.log.warn(`[PriceEngine] Phase 0: No AI API key for user ${userId}`);
+        return null;
+      }
+
+      // Dohvati market kontekst za prvi par (sve zone su za isti par)
+      const firstZone = strategyZones[0];
+      const pair = firstZone.pair;
+      const timeframe = firstZone.timeframe;
+
+      let marketCtx: any = null;
+      try {
+        marketCtx = await getMarketContext(
+          strapi,
+          userId,
+          pair,
+          (timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
+          firstZone.environment
+        );
+      } catch (err: any) {
+        strapi.log.warn(`[PriceEngine] Phase 0: Could not fetch market context: ${err.message}`);
+        // Nastavi i bez market context-a — LLM će raditi samo sa opisom
+      }
+
+      // Formatiraj zone za prompt
+      const zonesStr = strategyZones.map((z, i) => {
+        return `Zone ${i + 1}: ${z.entryZoneMin} - ${z.entryZoneMax} (${z.zoneDirection})`;
+      }).join('\n');
+
+      // Formatiraj market data
+      let marketDataStr = '(Market data unavailable)';
+      if (marketCtx) {
+        const ema20 = marketCtx.ema20 ? marketCtx.ema20.toFixed(4) : 'N/A';
+        const ema50 = marketCtx.ema50 ? marketCtx.ema50.toFixed(4) : 'N/A';
+        const vwap = marketCtx.vwap ? marketCtx.vwap.toFixed(4) : 'N/A';
+        const rsi = marketCtx.rsi14 ? marketCtx.rsi14.toFixed(1) : 'N/A';
+
+        const supplyStr = marketCtx.supplyZones.length > 0
+          ? marketCtx.supplyZones.map((z: any) => `${z.price.toFixed(4)} (${z.strength})`).join(', ')
+          : 'None detected';
+
+        const demandStr = marketCtx.demandZones.length > 0
+          ? marketCtx.demandZones.map((z: any) => `${z.price.toFixed(4)} (${z.strength})`).join(', ')
+          : 'None detected';
+
+        const supportStr = marketCtx.supportLevels.length > 0
+          ? marketCtx.supportLevels.map((s: number) => s.toFixed(4)).join(', ')
+          : 'None detected';
+
+        const resistanceStr = marketCtx.resistanceLevels.length > 0
+          ? marketCtx.resistanceLevels.map((r: number) => r.toFixed(4)).join(', ')
+          : 'None detected';
+
+        const highVolumeStr = marketCtx.highVolumeCandles.length > 0
+          ? marketCtx.highVolumeCandles.map((c: any) => `${c.direction} @ ${c.price.toFixed(4)} (vol: ${c.volume})`).join('\n    ')
+          : 'None detected';
+
+        marketDataStr = `Trading Pair: ${pair}
+Timeframe: ${timeframe}
+Current Price: ~${marketCtx.price?.mid?.toFixed(4) || 'N/A'}
+
+Trend: ${marketCtx.trend.toUpperCase()}
+EMA20: ${ema20} | EMA50: ${ema50} | VWAP: ${vwap} | RSI(14): ${rsi}
+
+Support Levels: ${supportStr}
+Resistance Levels: ${resistanceStr}
+
+Supply Zones (big sell volume): ${supplyStr}
+Demand Zones (big buy volume): ${demandStr}
+
+High-Volume Candles (institutional candles):
+    ${highVolumeStr}
+
+Previous Candles (last 5):
+    ${(marketCtx.candles || []).slice(-6, -1).reverse().map((c: any, i: number) => {
+      const dir = c.close > c.open ? 'BULLISH' : 'BEARISH';
+      return `[Candle -${i + 1}] O=${c.open.toFixed(4)} H=${c.high.toFixed(4)} L=${c.low.toFixed(4)} C=${c.close.toFixed(4)} ${dir}`;
+    }).join('\n    ')}`;
+      }
+
+      const systemPrompt = `You are a professional trading zone analyst.
+
+You analyze a trader's strategy and their entry zones, then validate those zones against REAL market data from Capital.com.
+
+You ONLY respond with JSON. No markdown, no explanation.
+
+## YOUR TASK
+1. Read the trader's strategy description to understand their trading style
+2. Based on the style, determine which market data is most relevant:
+   - "swing" → focus on EMAs (20, 50), trend direction, VWAP
+   - "day_trading" → focus on Supply/Demand zones, VWAP, RSI
+   - "s_and_r" → focus on Support/Resistance levels, market structure
+   - "s_and_d" → focus on Supply/Demand zones from volume
+   - "combined" → use ALL available data
+3. Validate each user zone against the market data
+4. Rate each zone and suggest improvements if needed
+
+## RATING CRITERIA
+- A (Perfect): Zone aligns precisely with real market levels (S&D, S/R, or EMA)
+- B (Close): Zone is near a real level but slightly off (within 0.3%)
+- C (Misaligned): Zone does not align with any real market level
+
+## SUGGESTING IMPROVEMENTS
+- Only suggest improvements if the zone is clearly misaligned (rating B or C)
+- Suggested zones must be WITHIN 1% of current price
+- Suggested zones must align with actual S&D zones, S/R levels, or EMAs from the data
+- Never suggest zones that are outside the visible market structure`;
+
+      const userPrompt = `## TRADER'S STRATEGY
+Title: ${strategy.title || 'Untitled'}
+Description:
+${strategy.description || 'No description provided'}
+
+## TRADER'S ZONES
+${zonesStr}
+
+## MARKET DATA (${pair})
+${marketDataStr}
+
+## QUESTION
+Based on the trader's strategy description, determine their trading style.
+Then validate EACH zone against the market data.
+
+Respond with this EXACT JSON structure:
+{
+  "styleDetected": "swing" | "day_trading" | "s_and_r" | "s_and_d" | "combined" | "unknown",
+  "overallScore": 0-100,
+  "summary": "brief analysis summary",
+  "zones": [
+    {
+      "min": number (user's zone min),
+      "max": number (user's zone max),
+      "rating": "A" | "B" | "C",
+      "aligned": true/false,
+      "reasoning": "explanation referencing specific market levels",
+      "suggestedMin": null or number (improved min, within 1% of current),
+      "suggestedMax": null or number (improved max, within 1% of current)
+    }
+  ]
+}`;
+
+      const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
+      return this.parseZoneAnalysisResponse(rawResponse);
+
+    } catch (err: any) {
+      strapi.log.error(`[PriceEngine] Phase 0 LLM call failed: ${err.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * Parsiraj LLM odgovor za zone analizu.
+   */
+  private parseZoneAnalysisResponse(rawText: string): {
+    lastAnalyzed: number;
+    overallScore: number;
+    zones: { min: number; max: number; rating: 'A' | 'B' | 'C'; aligned: boolean; suggestedMin?: number; suggestedMax?: number; reasoning: string }[];
+    styleDetected: string;
+    summary: string;
+  } | null {
+    try {
+      let jsonStr = rawText.trim();
+
+      // Ukloni markdown code block
+      const jsonMatch = jsonStr.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+      if (jsonMatch) jsonStr = jsonMatch[1].trim();
+
+      const firstBrace = jsonStr.indexOf('{');
+      const lastBrace = jsonStr.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace !== -1) {
+        jsonStr = jsonStr.substring(firstBrace, lastBrace + 1);
+      }
+
+      const parsed = JSON.parse(jsonStr);
+
+      return {
+        lastAnalyzed: Date.now(),
+        overallScore: typeof parsed.overallScore === 'number' ? Math.min(100, Math.max(0, parsed.overallScore)) : 50,
+        zones: Array.isArray(parsed.zones) ? parsed.zones.map((z: any) => ({
+          min: typeof z.min === 'number' ? z.min : 0,
+          max: typeof z.max === 'number' ? z.max : 0,
+          rating: ['A', 'B', 'C'].includes(z.rating) ? z.rating : 'C',
+          aligned: z.aligned === true,
+          reasoning: z.reasoning || 'No reasoning provided',
+          ...(z.suggestedMin !== null && z.suggestedMin !== undefined ? { suggestedMin: z.suggestedMin } : {}),
+          ...(z.suggestedMax !== null && z.suggestedMax !== undefined ? { suggestedMax: z.suggestedMax } : {}),
+        })) : [],
+        styleDetected: ['swing', 'day_trading', 's_and_r', 's_and_d', 'combined'].includes(parsed.styleDetected)
+          ? parsed.styleDetected : 'unknown',
+        summary: parsed.summary || 'No summary provided',
+      };
+    } catch (err: any) {
+      this.strapi.log.error(`[PriceEngine] Failed to parse zone analysis response: ${err.message}`);
+      return null;
+    }
+  }
+
+  /**
+   * Sačuvaj AI analizu zona u bazi.
+   */
+  private async saveZoneAnalysis(
+    strapi: any,
+    userId: number,
+    strategyId: string,
+    analysis: any
+  ): Promise<void> {
+    try {
+      const user = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: userId },
+      });
+
+      if (!user?.trading_plan?.strategies) return;
+
+      const strategies = [...user.trading_plan.strategies];
+      const strategyIndex = strategies.findIndex(
+        (s: any) => s.id === strategyId
+      );
+
+      if (strategyIndex === -1) return;
+
+      // Dodaj analizu u strategiju (ne prepisuj zone, samo analizu)
+      strategies[strategyIndex] = {
+        ...strategies[strategyIndex],
+        aiZoneAnalysis: {
+          lastAnalyzed: analysis.lastAnalyzed,
+          overallScore: analysis.overallScore,
+          zones: analysis.zones,
+          styleDetected: analysis.styleDetected,
+          summary: analysis.summary,
+        },
+      };
+
+      await strapi.db.query('plugin::users-permissions.user').update({
+        where: { id: userId },
+        data: {
+          trading_plan: {
+            ...user.trading_plan,
+            strategies,
+          },
+        },
+      });
+
+      this.strapi.log.info(`[PriceEngine] ✅ Phase 0 analysis saved for strategy "${strategies[strategyIndex].title}"`);
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Failed to save zone analysis: ${err.message}`);
+    }
+  }
+
+  /**
+   * Primeni predložene izmene zona ako je autoUpdateZones uključen.
+   */
+  private async applySuggestedZoneUpdates(
+    strapi: any,
+    userId: number,
+    strategy: any,
+    analysis: any
+  ): Promise<void> {
+    try {
+      const user = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: userId },
+      });
+
+      if (!user?.trading_plan?.strategies) return;
+
+      let strategies = [...user.trading_plan.strategies];
+      const strategyIndex = strategies.findIndex(
+        (s: any) => s.id === strategy.id
+      );
+
+      if (strategyIndex === -1) return;
+
+      const currentStrategy = strategies[strategyIndex];
+      const currentZones = currentStrategy.zones || [];
+
+      // Proveri koje zone su predložene za ažuriranje
+      let updated = false;
+      for (const zoneAnalysis of analysis.zones) {
+        if (zoneAnalysis.suggestedMin !== undefined && zoneAnalysis.suggestedMax !== undefined) {
+          // Pronađi odgovarajuću zonu u strategiji
+          const zoneIndex = currentZones.findIndex(
+            (z: any) => Math.abs(z.min - zoneAnalysis.min) < 0.01 && Math.abs(z.max - zoneAnalysis.max) < 0.01
+          );
+          if (zoneIndex !== -1) {
+            // Samo ako je predlog značajno drugačiji (>0.1%)
+            const minDiff = Math.abs(currentZones[zoneIndex].min - zoneAnalysis.suggestedMin) / currentZones[zoneIndex].min;
+            const maxDiff = Math.abs(currentZones[zoneIndex].max - zoneAnalysis.suggestedMax) / currentZones[zoneIndex].max;
+            if (minDiff > 0.001 || maxDiff > 0.001) {
+              this.strapi.log.info(
+                `[PriceEngine] 🔄 Auto-updating zone ${zoneIndex + 1} for strategy "${strategy.title}": ` +
+                `${currentZones[zoneIndex].min}-${currentZones[zoneIndex].max} → ` +
+                `${zoneAnalysis.suggestedMin}-${zoneAnalysis.suggestedMax}`
+              );
+              currentZones[zoneIndex] = {
+                min: zoneAnalysis.suggestedMin,
+                max: zoneAnalysis.suggestedMax,
+              };
+              updated = true;
+            }
+          }
+        }
+      }
+
+      if (updated) {
+        strategies[strategyIndex] = {
+          ...currentStrategy,
+          zones: currentZones,
+          aiZoneAnalysis: {
+            lastAnalyzed: analysis.lastAnalyzed,
+            overallScore: analysis.overallScore,
+            zones: analysis.zones,
+            styleDetected: analysis.styleDetected,
+            summary: analysis.summary,
+          },
+        };
+
+        await strapi.db.query('plugin::users-permissions.user').update({
+          where: { id: userId },
+          data: {
+            trading_plan: {
+              ...user.trading_plan,
+              strategies,
+            },
+          },
+        });
+
+        this.strapi.log.info(`[PriceEngine] ✅ Zones auto-updated for strategy "${strategy.title}"`);
+
+        // Osveži zone u memoriji
+        const { parseTradingPlan } = await import('./zone-parser.js');
+        const freshUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: userId },
+        });
+        if (freshUser) {
+          const accountType = freshUser.account_type || 'demo';
+          const freshResult = parseTradingPlan(freshUser, freshUser.trading_plan, accountType as 'demo' | 'real');
+          this.removeUserZones(userId);
+          for (const zone of freshResult.zones) {
+            this.addZone(zone);
+          }
+          this.strapi.log.info(`[PriceEngine] Zones reloaded for user ${userId} after auto-update`);
+        }
+      }
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Failed to apply zone updates: ${err.message}`);
+    }
+  }
+
+  /**
    * FAZA 3: Pozovi LLM da potvrdi price action retest.
    *
    * Šaljemo LLM-u:
    *   - Informacije o zoni (cenovni opseg, par, timeframe)
    *   - Podatke o zatvorenoj sveći (open, high, low, close)
-   *   - Kratak opis price action-a na zatvaranju
-   *
-   * LLM vraća: { setupValid, direction, reasoning, confidence }
    */
   private async callLLMForConfirmation(
     zone: ActiveZone,
@@ -871,17 +1332,84 @@ export class PriceEngine {
       const candleBody = Math.abs(candle.close - candle.open);
       const candleWick = candle.high - Math.max(candle.open, candle.close);
       const candleTail = Math.min(candle.open, candle.close) - candle.low;
+      const candleRange = candle.high - candle.low;
 
       // Proveri da li je korisnik već postavio manualni RR u strategiji
       // Ako jeste — ne pitamo LLM za suggestedRR (ušteda tokena)
       const hasManualRR = !!zone.riskRewardRatio && zone.riskRewardRatio > 0;
+
+      // Uzmi opis strategije (candle patterns, entry rules) i prosledi ga LLM-u
+      // Ako korisnik nema opis, koristi se samo generička analiza
+      const strategyDesc = zone.strategyDescription || '';
+      const hasStrategyDesc = strategyDesc.length > 0;
+
+      // Zone boundary touch detection
+      const touchedUpperBoundary = candle.high >= zone.entryZoneMax;
+      const touchedLowerBoundary = candle.low <= zone.entryZoneMin;
+      const closeToUpper = candle.high >= zone.entryZoneMax * 0.999;
+      const closeToLower = candle.low <= zone.entryZoneMin * 1.001;
+
+      // Dobavi trend kontekst (EMA, RSI, S/R nivoi, poslednjih 20 sveća) iz Capital.com API-ja
+      // Tako LLM može da proceni da li je retest u smeru trenda
+      let marketContextStr = '';
+      let previousCandlesStr = '';
+      let trendInfo = '';
+      try {
+        const { getMarketContext } = await import('../api/agent/services/market-data.js');
+        const marketCtx = await getMarketContext(
+          this.strapi,
+          zone.userId,
+          zone.pair,
+          (zone.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
+          zone.environment
+        );
+
+        if (marketCtx) {
+          // Trend i indikatori
+          const ema20 = marketCtx.ema20 ? marketCtx.ema20.toFixed(4) : 'N/A';
+          const ema50 = marketCtx.ema50 ? marketCtx.ema50.toFixed(4) : 'N/A';
+          const vwap = marketCtx.vwap ? marketCtx.vwap.toFixed(4) : 'N/A';
+          const rsi = marketCtx.rsi14 ? marketCtx.rsi14.toFixed(1) : 'N/A';
+
+          trendInfo = `Trend: ${marketCtx.trend.toUpperCase()}
+EMA20: ${ema20} | EMA50: ${ema50} | VWAP: ${vwap} | RSI(14): ${rsi}
+Support Levels: ${marketCtx.supportLevels.length > 0 ? marketCtx.supportLevels.map(s => s.toFixed(4)).join(', ') : 'N/A'}
+Resistance Levels: ${marketCtx.resistanceLevels.length > 0 ? marketCtx.resistanceLevels.map(r => r.toFixed(4)).join(', ') : 'N/A'}
+Supply Zones (big sell volume): ${marketCtx.supplyZones.length > 0 ? marketCtx.supplyZones.map((z: any) => `${z.price.toFixed(4)} (${z.strength})`).join(', ') : 'N/A'}
+Demand Zones (big buy volume): ${marketCtx.demandZones.length > 0 ? marketCtx.demandZones.map((z: any) => `${z.price.toFixed(4)} (${z.strength})`).join(', ') : 'N/A'}
+High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.length > 0 ? marketCtx.highVolumeCandles.map((c: any) => `${c.direction} @ ${c.price.toFixed(4)} (vol: ${c.volume})`).join(', ') : 'N/A'}`;
+
+          //           Poslednjih 5 sveća pre zatvorene (za trend kontekst)
+          const recentCandles = marketCtx.candles || [];
+          if (recentCandles.length > 1) {
+            // Uzmi poslednjih 5, ali isključi trenutnu (close) candle
+            const prevCandles = recentCandles.slice(-6, -1).reverse();
+            previousCandlesStr = prevCandles.map((c: any, i: number) => {
+              const dir = c.close > c.open ? 'BULLISH' : 'BEARISH';
+              return `    [Candle -${i + 1}] O=${c.open.toFixed(4)} H=${c.high.toFixed(4)} L=${c.low.toFixed(4)} C=${c.close.toFixed(4)} ${dir}`;
+            }).join('\n');
+          }
+        }
+      } catch (err: any) {
+        this.strapi.log.warn(`[PriceEngine] Could not fetch market context for ${zone.pair}: ${err.message}`);
+        // Non-critical — LLM can still evaluate without trend data
+      }
+
+      // Formatiraj AI zonu validaciju (Phase 0) ako postoji
+      let aiZoneContextStr = '';
+      if (zone.aiRating && zone.aiLastAnalyzed) {
+        const hoursSinceAnalysis = Math.round((Date.now() - zone.aiLastAnalyzed) / 3600000);
+        aiZoneContextStr = `\n\n## AI ZONE VALIDATION (Phase 0)
+Zone Rating: ${zone.aiRating}${zone.confidenceScore ? ` (score: ${zone.confidenceScore}/100)` : ''}
+Last Analyzed: ${hoursSinceAnalysis}h ago`;
+      }
 
       const systemPrompt = `You are a professional price action analyst.
 You analyze candle close data to confirm trade setups.
 You ONLY respond with JSON. No markdown, no explanation.
 
 Your job: Given a candle that closed inside an entry zone, determine if:
-1. The candle shows a valid retest of the zone (e.g., rejection wick, strong close)
+1. The candle shows a valid REJECTION from the zone boundary based on the trader's strategy rules
 2. The direction is BUY or SELL based on the candle structure
 3. The confidence level (0-100) of the setup${!hasManualRR ? `
 4. Optionally suggest a Risk:Reward ratio (suggestedRR) based on the candle structure:
@@ -890,11 +1418,32 @@ Your job: Given a candle that closed inside an entry zone, determine if:
    - Weak close, barely inside zone → lower RR (e.g., 1.0-1.5)
    - Leave null if unsure. Values should be between 1.0 and 5.0.` : ''}
 
+## CRITICAL RULE
+The trader has defined their OWN specific candle patterns in the strategy description below.
+You MUST follow these patterns EXACTLY when evaluating the setup.
+If the trader's description says "pinbar" - look for pinbar characteristics (small body, long wick).
+If it says "engulfing" - look for a large body candle with the close beyond the open.
+If it says "doji" - look for a very small body candle showing indecision.
+Whatever patterns the trader describes, use THOSE patterns as your filter.
+Do NOT invent your own patterns. The trader's description is the PRIMARY source of truth.
+
+## TREND RULE
+You will receive market structure data (EMA levels, trend direction, RSI, S/R levels,
+Supply/Demand zones from high-volume candles).
+Use this data to verify the setup is WITH the trend, not against it.
+If the strategy says "do not trade against the trend" — respect that.
+- A rejection candle at a Supply zone (big sell volume) going UP is risky — sellers are there.
+- A rejection candle at a Demand zone (big buy volume) going DOWN is risky — buyers are there.
+- Strong zones (3x+ median volume) carry more weight than moderate ones.${hasStrategyDesc ? `
+
+## TRADER'S STRATEGY RULES (FOLLOW THESE EXACTLY)
+${strategyDesc}` : ''}
+
 Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,
   "direction": "BUY" or "SELL" or null,
-  "reasoning": "brief explanation of price action",
+  "reasoning": "brief explanation referencing the trader's specific pattern rules",
   "confidence": 0-100${!hasManualRR ? `,
   "suggestedRR": 2.5 or null (optional, based on candle strength)` : ''}
 }`;
@@ -903,29 +1452,40 @@ Respond with this EXACT JSON structure:
 Pair: ${pair}
 Entry Zone: ${zone.entryZoneMin} - ${zone.entryZoneMax}
 Timeframe: ${zone.timeframe}
+Zone Direction: ${zone.zoneDirection} (expected trade direction)
 
 ## CLOSED CANDLE DATA
 Open: ${candle.open}
 High: ${candle.high}
 Low: ${candle.low}
 Close: ${candle.close}
-Body: ${candleBody}
-Upper Wick: ${candleWick}
-Lower Tail: ${candleTail}
+Body: ${candleBody.toFixed(2)}
+Upper Wick: ${candleWick.toFixed(2)}
+Lower Tail: ${candleTail.toFixed(2)}
+Range: ${candleRange.toFixed(2)}
 Volume: ${candle.volume} ticks
 Candle Type: ${isBullishCandle ? 'BULLISH (close > open)' : 'BEARISH (close < open)'}
 
+## PREVIOUS CANDLES (Recent price action context)
+${previousCandlesStr || '  (No previous candle data available)'}
+
+## MARKET STRUCTURE & TREND
+${trendInfo || '  (Market structure data unavailable)'}${aiZoneContextStr}
+
 ## PRICE ACTION ANALYSIS
 - Close is ${candle.close >= zone.entryZoneMin && candle.close <= zone.entryZoneMax ? 'INSIDE' : 'OUTSIDE'} the entry zone
-- The candle ${candle.high >= zone.entryZoneMax ? 'TOUCHED' : 'did NOT touch'} the upper zone boundary
-- The candle ${candle.low <= zone.entryZoneMin ? 'TOUCHED' : 'did NOT touch'} the lower zone boundary
-- Upper wick ratio: ${candleWick > 0 ? ((candleWick / (candle.high - candle.low)) * 100).toFixed(1) : '0'}%
-- Lower tail ratio: ${candleTail > 0 ? ((candleTail / (candle.high - candle.low)) * 100).toFixed(1) : '0'}%
+- The candle ${touchedUpperBoundary ? 'TOUCHED' : (closeToUpper ? 'came VERY CLOSE to' : 'did NOT touch')} the upper zone boundary (${zone.entryZoneMax})
+- The candle ${touchedLowerBoundary ? 'TOUCHED' : (closeToLower ? 'came VERY CLOSE to' : 'did NOT touch')} the lower zone boundary (${zone.entryZoneMin})
+- Wick/Body ratio: ${candleBody > 0 ? (Math.max(candleWick, candleTail) / candleBody).toFixed(1) + 'x' : 'N/A'}
+- Upper wick ratio: ${candleRange > 0 ? ((candleWick / candleRange) * 100).toFixed(1) : '0'}%
+- Lower tail ratio: ${candleRange > 0 ? ((candleTail / candleRange) * 100).toFixed(1) : '0'}%
+- Body ratio: ${candleRange > 0 ? ((candleBody / candleRange) * 100).toFixed(1) : '0'}%
 
 ## QUESTION
-Does this candle close inside the entry zone represent a valid price action retest?
-If YES, what is the direction (BUY for bullish, SELL for bearish)?
-If NO, why not?`;
+Does this candle satisfy the trader's strategy rules (described above)?
+Consider the trend direction, market structure, and candle pattern together.
+If YES, confirm the direction.
+If NO, explain which rule is not satisfied.`;
 
       const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
       return this.parseLLMConfirmation(rawResponse);
@@ -1453,6 +2013,8 @@ If NO, why not?`;
         payload.profitLevel = takeProfit;
       }
 
+      // ⚠️ Rate-limited order execution
+      await capitalRateLimiter.acquire(10000);
       const response = await client.post('/positions', payload);
 
       this.strapi.log.info(

@@ -6,6 +6,16 @@
  * - A single auth cache is shared across all services
  * - A single concurrency lock prevents hitting the 1 req/sec rate limit
  * - Credential decryption logic is centralized
+ *
+ * ⚠️ GLOBAL RATE LIMITER
+ * Capital.com's API tokens are shared across REST and WebSocket sessions.
+ * When too many concurrent REST API calls are made (even for different users),
+ * Capital.com can invalidate the session tokens, which kills the WebSocket
+ * stream with "error.invalid.session.token".
+ *
+ * This module enforces a GLOBAL rate limit of ~3 requests/second across
+ * ALL Capital.com REST API calls, regardless of which user or service.
+ * This protects the WebSocket connection stability.
  */
 
 import axios from 'axios';
@@ -23,6 +33,90 @@ interface CachedAuth {
   auth: CapitalAuth;
   expiresAt: number;
 }
+
+// ================================================
+// GLOBAL RATE LIMITER (token bucket)
+// ================================================
+// Capital.com allows ~3 requests/second. Bursting more than that causes
+// token invalidation, which kills the WebSocket stream.
+// This is a PROCESS-LEVEL singleton — all modules share the same bucket.
+
+interface PendingRequest {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+class GlobalRateLimiter {
+  private maxTokens: number;
+  private tokens: number;
+  private refillIntervalMs: number = 1000;
+  private refillTimer: NodeJS.Timeout | null = null;
+  private queue: PendingRequest[] = [];
+  private totalRequests: number = 0;
+
+  constructor(maxPerSecond: number = 3) {
+    this.maxTokens = maxPerSecond;
+    this.tokens = maxPerSecond;
+  }
+
+  /**
+   * Acquire a rate-limit token. Waits if all tokens are used.
+   * Rejects after timeoutMs if still waiting.
+   */
+  async acquire(timeoutMs: number = 30000): Promise<void> {
+    if (this.tokens > 0) {
+      this.tokens--;
+      this.totalRequests++;
+      this.ensureRefillTimer();
+      return;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.queue.findIndex(p => p.timer === timer);
+        if (idx !== -1) this.queue.splice(idx, 1);
+        reject(new Error(`[CapitalRateLimit] Timeout after ${timeoutMs}ms — queue depth: ${this.queue.length}`));
+      }, timeoutMs);
+      this.queue.push({ resolve, reject, timer });
+      this.ensureRefillTimer();
+    });
+  }
+
+  /** Return a token early (e.g. if request failed before hitting API) */
+  release(): void {
+    this.tokens = Math.min(this.tokens + 1, this.maxTokens);
+  }
+
+  getQueueDepth(): number {
+    return this.queue.length;
+  }
+
+  private ensureRefillTimer(): void {
+    if (this.refillTimer) return;
+    this.refillTimer = setInterval(() => {
+      this.tokens = this.maxTokens;
+      while (this.queue.length > 0 && this.tokens > 0) {
+        const next = this.queue.shift()!;
+        clearTimeout(next.timer);
+        this.tokens--;
+        this.totalRequests++;
+        next.resolve();
+      }
+      if (this.queue.length === 0 && this.tokens === this.maxTokens) {
+        clearInterval(this.refillTimer!);
+        this.refillTimer = null;
+      }
+    }, this.refillIntervalMs);
+    if (this.refillTimer) this.refillTimer.unref();
+  }
+}
+
+/** GLOBAL instance — shared across all services */
+export const capitalRateLimiter = new GlobalRateLimiter(3);
+
+// ================================================
+// AUTH CACHE
+// ================================================
 
 // Auth cache — shared across all services importing this module
 const AUTH_CACHE_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
@@ -195,6 +289,10 @@ export function createClient(auth: CapitalAuth, environment: 'demo' | 'real') {
 /**
  * Execute an API call with automatic retry on 401 (stale session).
  * On 401, it refreshes authentication and retries exactly once.
+ * 
+ * ⚠️ RATE LIMITED: acquires a global token before each API call.
+ * This prevents flooding Capital.com with concurrent requests
+ * which would invalidate the WebSocket session tokens.
  */
 export async function executeWithRetry<T>(
   strapi: any,
@@ -206,6 +304,9 @@ export async function executeWithRetry<T>(
 ): Promise<T> {
   const client = await getAuthenticatedClient(strapi, userId, environment);
 
+  // ⚠️ Acquire GLOBAL rate-limit token before hitting the API
+  await capitalRateLimiter.acquire();
+
   try {
     return await fn(client);
   } catch (error: any) {
@@ -213,6 +314,8 @@ export async function executeWithRetry<T>(
       strapi.log.warn(`[Capital] 401 on ${label} — refreshing auth and retrying...`);
       const auth = await refreshAuth(strapi, userId, environment);
       const freshClient = createClient(auth, environment);
+      // Acquire another token for the retry
+      await capitalRateLimiter.acquire();
       return await fn(freshClient);
     }
     throw error;

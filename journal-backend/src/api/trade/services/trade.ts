@@ -6,14 +6,10 @@ import { factories } from '@strapi/strapi';
 import axios from 'axios';
 import 'dotenv/config';
 import { decrypt } from '../../../utils/encryption';
+import { capitalRateLimiter } from '../../agent/services/capital-auth';
 
 const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
-
-/**
- * Import the AI review service for post-trade analysis.
- * This is imported lazily (within the function) to avoid circular dependencies.
- */
 
 /**
  * Authenticate with Capital.com using environment-specific URL.
@@ -141,15 +137,18 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         const auth = await authenticate(strapi, credentials, baseUrl);
         const apiClient = createApiClient(auth, credentials, baseUrl);
 
-        // Look back 7 days initially to catch older manually placed trades.
-        // Once the initial backfill is done, subsequent runs will keep syncing
-        // the last 7 days, so no trade closed within the past week should be missed.
+        // Capital.com API only returns transactions within the last 24 hours.
+        // We look back 24 hours to match the API's actual data window.
+        // Trades are synced every 30 minutes via cron, so no trade closed within
+        // the last 24 hours should be missed (the CRON runs frequently enough).
         const toDate = new Date();
         const fromDate = new Date();
-        fromDate.setDate(fromDate.getDate() - 7);
+        fromDate.setHours(fromDate.getHours() - 24);
 
         const formatDate = (date) => date.toISOString().split('.')[0];
 
+        // ⚠️ Rate-limited API call
+        await capitalRateLimiter.acquire();
         const resTransactions = await apiClient.get('/history/transactions', {
             params: { from: formatDate(fromDate), to: formatDate(toDate), type: 'TRADE' }
         });
@@ -162,6 +161,8 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         // closed by SL, TP, or manual close outside our system.
         let openPositionIds = new Set<string>();
         try {
+            // ⚠️ Rate-limited API call
+            await capitalRateLimiter.acquire();
             const positionsRes = await apiClient.get('/positions');
             const positions = positionsRes.data.positions || [];
             // Capital.com returns position.dealId as the unique identifier
@@ -179,14 +180,25 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         // to skip creating duplicates. We check both by trans.reference (the default
         // external_id used by sync) AND by any trades whose external_id we've updated
         // in a previous sync run (auto-executed trades that were matched and updated).
+        const transactionRefs = transactions.map(t => t.reference);
         const existingTradesByExternalId = await strapi.entityService.findMany('api::trade.trade', {
             filters: { 
-                external_id: { $in: transactions.map(t => t.reference) },
+                external_id: { $in: transactionRefs },
                 owner: { id: user.id },
                 account_type: accountType as 'demo' | 'real'
             }
         });
         const existingIdsByRef = new Set(existingTradesByExternalId.map(t => t.external_id));
+
+        // Build a map from external_id → trade for quick lookup by Strategy A.
+        // Also track which transaction refs are already taken, so Strategy B doesn't
+        // match an open trade to the wrong transaction.
+        const existingTradeByRef = new Map<string, any>();
+        for (const t of existingTradesByExternalId) {
+            if (t.external_id) {
+                existingTradeByRef.set(t.external_id, t);
+            }
+        }
 
         // Also fetch all trades (open AND closed) that match these transaction references
         // via instrument_name, so we can detect trades that were auto-executed, then
@@ -229,7 +241,7 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
             // Strategy A: Match by external_id directly (if it matches the transaction reference)
             if (existingIdsByRef.has(transReference)) {
-                matchedLocalTrade = existingTradesByExternalId.find(t => t.external_id === transReference);
+                matchedLocalTrade = existingTradeByRef.get(transReference) || null;
             }
 
             // Strategy B: Match by instrument_name with any existing trade (open OR closed)
@@ -247,6 +259,11 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     'USDJPY': 'USD/JPY',
                 };
                 const pairName = epicToPair[instrumentName] || instrumentName;
+
+                // Build set of transaction references from the current Capital.com batch.
+                // This prevents Strategy B from matching a trade that was ALREADY matched
+                // to a DIFFERENT transaction in a previous sync run.
+                const allTransactionRefs = new Set(transactions.map(t => t.reference));
                 
                 // First try: match open trades (most common case - trade still open in journal)
                 const openCandidates = openSystemTrades.filter(t => 
@@ -259,12 +276,19 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                         new Date(b.entry_time || b.createdAt).getTime() - new Date(a.entry_time || a.createdAt).getTime()
                     )[0];
                 } else {
-                    // Second try: check ALL trades (including closed) to prevent duplicates
-                    // This catches the case where a previous sync matched this trade
-                    // (via Strategy B) but didn't update external_id properly.
+                    // Second try: check ALL trades (including closed) to prevent duplicates.
+                    // This catches the case where a previous sync matched a trade (via
+                    // Strategy B) but didn't update external_id properly — however, we
+                    // must ensure we don't match the SAME trade to MULTIPLE transactions.
+                    //
+                    // CRITICAL RULE: If a trade already has an external_id that matches
+                    // ANOTHER transaction in this current batch, we skip it. This prevents
+                    // the bug where trade #1549 (GOLD) gets matched to transaction A at 12:10
+                    // and then to transaction B (different GOLD trade) at 12:20.
                     const allCandidates = allUserTrades.filter(t => 
                         (t.instrument_name === pairName || t.instrument_name === instrumentName) &&
-                        t.external_id !== transReference // Only if external_id wasn't already set
+                        t.external_id !== transReference && // Not already matched to THIS transaction
+                        (!t.external_id || !allTransactionRefs.has(t.external_id)) // Not matched to ANY transaction in this batch
                     );
                     
                     if (allCandidates.length > 0) {
@@ -322,6 +346,8 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                         const fromDateWindow = new Date(toDateWindow.getTime() - 24 * 60 * 60 * 1000);
 
                         try {
+                            // ⚠️ Rate-limited API call (acquire token before each activity fetch)
+                            await capitalRateLimiter.acquire();
                             const activityRes = await apiClient.get('/history/activity', {
                                 params: {
                                     from: formatDate(fromDateWindow),
@@ -401,23 +427,6 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 });
                 strapi.log.info(`[Sync] ✅ Updated trade #${matchedLocalTrade.id} (${trans.instrumentName}): status=closed, exit_price=${tradeUpdateData.exit_price}, profit_loss=${tradeUpdateData.profit_loss}, close_reason=${tradeUpdateData.close_reason}, external_id=${transReference}`);
 
-                // ✅ AI REVIEW: Analiziraj zatvoreni trade
-                try {
-                    const { reviewClosedTrade } = require('../../../services/ai-review');
-                    // Fetch the full updated trade record to get all fields
-                    const updatedTrade = await strapi.db.query('api::trade.trade').findOne({
-                        where: { id: matchedLocalTrade.id },
-                    });
-                    if (updatedTrade) {
-                        // Do not await — fire and forget to avoid blocking the sync loop
-                        reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id).catch(
-                            (err: any) => strapi.log.warn(`[AI Review] Background review failed for trade #${updatedTrade.id}: ${err.message}`)
-                        );
-                    }
-                } catch (reviewErr: any) {
-                    strapi.log.warn(`[AI Review] Could not start review for trade #${matchedLocalTrade.id}: ${reviewErr.message}`);
-                }
-
                 // Remove from openSystemTrades so we don't try to match it again
                 const idx = openSystemTrades.findIndex(t => t.id === matchedLocalTrade.id);
                 if (idx >= 0) openSystemTrades.splice(idx, 1);
@@ -474,6 +483,8 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     const fromDateWindow = new Date(toDateWindow.getTime() - 24 * 60 * 60 * 1000);
                     
                     try {
+                        // ⚠️ Rate-limited API call (acquire token before each activity fetch)
+                        await capitalRateLimiter.acquire();
                         const activityRes = await apiClient.get('/history/activity', {
                             params: {
                                 from: formatDate(fromDateWindow),
@@ -542,18 +553,6 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
             strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);
 
-            // ✅ AI REVIEW: Analiziraj novi zatvoreni trade
-            try {
-                const { reviewClosedTrade } = require('../../../services/ai-review');
-                if (newTrade) {
-                    // Do not await — fire and forget
-                    reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id).catch(
-                        (err: any) => strapi.log.warn(`[AI Review] Background review failed for new trade #${newTrade.id}: ${err.message}`)
-                    );
-                }
-            } catch (reviewErr: any) {
-                strapi.log.warn(`[AI Review] Could not start review for new trade #${(newTrade as any)?.id || 'unknown'}: ${reviewErr.message}`);
-            }
         }
     }
 }));

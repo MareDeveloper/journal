@@ -13,6 +13,11 @@ $border-radius-badge: 0.5rem;
   background-color: var(--bg-primary);
   font-family: 'Manrope', 'Noto Sans', sans-serif;
   color: var(--text-primary);
+  box-sizing: border-box;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
 }
 
 .analytics-container {
@@ -53,7 +58,7 @@ $border-radius-badge: 0.5rem;
   }
 
   @media (max-width: 640px) {
-    padding: 10px;
+    padding: 0;
     gap: 1.25rem;
   }
 }
@@ -77,6 +82,11 @@ $border-radius-badge: 0.5rem;
     background: linear-gradient(to right, var(--accent), #ec4899);
     border-radius: 2px;
   }
+
+  @media (max-width: 640px) {
+    padding: 0 12px;
+    font-size: 1.1rem;
+  }
 }
 
 // =============================================
@@ -84,6 +94,10 @@ $border-radius-badge: 0.5rem;
 // =============================================
 .market-strip {
   margin-bottom: 0;
+
+  @media (max-width: 640px) {
+    padding: 0 12px;
+  }
 }
 
 .market-strip-header {
@@ -210,6 +224,9 @@ $border-radius-badge: 0.5rem;
 
   @media (max-width: 640px) {
     padding: 0.875rem;
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
   }
 }
 
@@ -326,6 +343,10 @@ $border-radius-badge: 0.5rem;
   display: flex;
   flex-direction: column;
   min-width: 0;
+
+  @media (max-width: 640px) {
+    padding: 0 12px;
+  }
 }
 
 .section-header-row {
@@ -467,6 +488,12 @@ $border-radius-badge: 0.5rem;
   flex-direction: column;
   flex: 1;
   overflow: hidden;
+
+  @media (max-width: 640px) {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+  }
 }
 
 .chat-messages {
@@ -699,6 +726,10 @@ $border-radius-badge: 0.5rem;
 .setups-section {
   flex: 2;
   min-width: 0;
+
+  @media (max-width: 640px) {
+    padding: 0 12px;
+  }
 }
 
 .setups-list {
@@ -724,6 +755,12 @@ $border-radius-badge: 0.5rem;
   &.expanded {
     border-color: var(--accent);
     box-shadow: 0 2px 12px rgba(79, 70, 229, 0.12);
+  }
+
+  @media (max-width: 640px) {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
   }
 }
 
@@ -963,6 +1000,12 @@ $border-radius-badge: 0.5rem;
   background-color: var(--bg-card);
   border: 1px dashed var(--border-color);
   border-radius: $border-radius-card;
+
+  @media (max-width: 640px) {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+  }
 }
 
 // =============================================
@@ -970,6 +1013,10 @@ $border-radius-badge: 0.5rem;
 // =============================================
 .stats-section {
   margin-top: 0;
+
+  @media (max-width: 640px) {
+    padding: 0 12px;
+  }
 }
 
 .stats-grid {
@@ -1004,6 +1051,9 @@ $border-radius-badge: 0.5rem;
 
   @media (max-width: 640px) {
     padding: 1rem;
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
   }
 }
 
@@ -1086,6 +1136,10 @@ $border-radius-badge: 0.5rem;
 // =============================================
 .mentor-stats-section {
   margin-top: 0;
+
+  @media (max-width: 640px) {
+    padding: 0 12px;
+  }
 }
 
 .mentor-stats-grid {
@@ -1123,6 +1177,9 @@ $border-radius-badge: 0.5rem;
 
   @media (max-width: 640px) {
     padding: 1rem;
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
   }
 }
 
@@ -1162,10 +1219,6 @@ $border-radius-badge: 0.5rem;
 // RESPONSIVE OVERRIDES
 // =============================================
 @media (max-width: 640px) {
-  .section-title {
-    font-size: 1.1rem;
-  }
-
   .quick-prompts {
     gap: 0.35rem;
   }

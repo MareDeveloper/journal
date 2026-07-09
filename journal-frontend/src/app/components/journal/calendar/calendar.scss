@@ -10,6 +10,11 @@
     gap: 16px;
   }
 
+  @media (max-width: 640px) {
+    gap: 12px;
+    padding: 0 12px;
+  }
+
   .calendar-main {
     flex: 1;
     min-width: 0;
@@ -19,9 +24,13 @@
     border-radius: 12px;
     box-shadow: var(--shadow-md);
     padding: 24px;
+    overflow: hidden;
 
     @media (max-width: 640px) {
       padding: 12px;
+      border-radius: 0;
+      border-left: none;
+      border-right: none;
     }
 
     .calendar-navigation {
@@ -95,6 +104,7 @@
       min-width: 0;
       width: 100%;
       box-sizing: border-box;
+      overflow: hidden;
 
       @media (max-width: 640px) {
         gap: 3px;
