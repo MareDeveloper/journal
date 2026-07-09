@@ -3,7 +3,7 @@ import { CommonModule } from '@angular/common';
 import { RouterModule } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Navbar } from '../navbar/navbar';
-import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnalysis } from '../../core/services/trading-plan.service';
+import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnalysis, ZoneAnalysisItem, AiZoneAnalysis } from '../../core/services/trading-plan.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
 
 @Component({
@@ -37,9 +37,8 @@ export class Discipline implements OnInit {
   strategyFormImageUrl: string | null = null;
   strategyFormImageId: number | null = null;
 
-  // Entry zone fields (opciono — ako su prazni, strategija je samo opisna)
-  strategyFormEntryZoneMin: number | null = null;
-  strategyFormEntryZoneMax: number | null = null;
+  // Entry zone fields — multiple zones supported (opciono — ako su prazni, strategija je samo opisna)
+  strategyFormZones: { min: number | null; max: number | null }[] = [];
 
   // Risk:Reward Ratio (opciono — ako je null/0, PE dinamički računa)
   strategyFormRR: number | null = null;
@@ -60,6 +59,9 @@ export class Discipline implements OnInit {
   availablePairs: string[] = [];
   strategyFormPairInput: string = '';
 
+  // Auto-update zone toggle
+  strategyFormAutoUpdate: boolean = false;
+
   // Upload state
   isUploading: boolean = false;
   uploadError: string | null = null;
@@ -74,6 +76,16 @@ export class Discipline implements OnInit {
   isAnalyzing: boolean = false;
   analysisResult: PlanAnalysis | null = null;
   showAnalysis: boolean = false;
+
+  // Zone Validation (Phase 0)
+  isValidatingZones: boolean = false;
+  validationMessage: string = '';
+  validationMessageType: 'success' | 'error' | 'info' = 'info';
+
+  // Zone detail modal
+  showZoneDetail: boolean = false;
+  selectedStrategyForDetail: Strategy | null = null;
+  selectedZoneIndex: number = -1;
 
   constructor(
     private planService: TradingPlanService,
@@ -107,6 +119,14 @@ export class Discipline implements OnInit {
     setTimeout(() => {
       this.saveMessage = '';
     }, 3000);
+  }
+
+  private showValidationMessage(msg: string, type: 'success' | 'error' | 'info' = 'info') {
+    this.validationMessage = msg;
+    this.validationMessageType = type;
+    setTimeout(() => {
+      this.validationMessage = '';
+    }, 5000);
   }
 
   private autoSave() {
@@ -191,12 +211,12 @@ export class Discipline implements OnInit {
     this.strategyFormImagePreview = null;
     this.strategyFormImageUrl = null;
     this.strategyFormImageId = null;
-    this.strategyFormEntryZoneMin = null;
-    this.strategyFormEntryZoneMax = null;
+    this.strategyFormZones = [];
     this.strategyFormRR = null;
     this.strategyFormTimeframe = '15m';
     this.strategyFormPairs = [];
     this.strategyFormPairInput = '';
+    this.strategyFormAutoUpdate = false;
     this.uploadError = null;
     this.showStrategyForm = true;
     this.loadAvailablePairs();
@@ -211,11 +231,18 @@ export class Discipline implements OnInit {
     this.strategyFormImagePreview = null;
     this.strategyFormImageUrl = strategy.imageUrl || null;
     this.strategyFormImageId = strategy.imageId || null;
-    this.strategyFormEntryZoneMin = strategy.entryZoneMin ?? null;
-    this.strategyFormEntryZoneMax = strategy.entryZoneMax ?? null;
+    // Load zones from strategy — if old entryZoneMin/entryZoneMax exist, convert them
+    if (strategy.zones && strategy.zones.length > 0) {
+      this.strategyFormZones = strategy.zones.map(z => ({ min: z.min, max: z.max }));
+    } else if (strategy.entryZoneMin !== undefined && strategy.entryZoneMax !== undefined) {
+      this.strategyFormZones = [{ min: strategy.entryZoneMin, max: strategy.entryZoneMax }];
+    } else {
+      this.strategyFormZones = [];
+    }
     this.strategyFormRR = strategy.riskRewardRatio ?? null;
     this.strategyFormPairs = strategy.pairs ? [...strategy.pairs] : [];
     this.strategyFormTimeframe = strategy.timeframe || '15m';
+    this.strategyFormAutoUpdate = strategy.autoUpdateZones || false;
     this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
@@ -227,12 +254,12 @@ export class Discipline implements OnInit {
     this.editingStrategy = null;
     this.strategyFormFile = null;
     this.strategyFormImagePreview = null;
-    this.strategyFormEntryZoneMin = null;
-    this.strategyFormEntryZoneMax = null;
+    this.strategyFormZones = [];
     this.strategyFormRR = null;
     this.strategyFormTimeframe = '15m';
     this.strategyFormPairs = [];
     this.strategyFormPairInput = '';
+    this.strategyFormAutoUpdate = false;
     this.uploadError = null;
   }
 
@@ -295,9 +322,12 @@ export class Discipline implements OnInit {
               imageId: imageId || this.strategyFormImageId || undefined,
               pairs: this.strategyFormPairs.length > 0 ? this.strategyFormPairs : undefined,
               timeframe: this.strategyFormTimeframe,
-              entryZoneMin: this.strategyFormEntryZoneMin ?? undefined,
-              entryZoneMax: this.strategyFormEntryZoneMax ?? undefined,
+              zones: this.buildZonesArray(),
+              // Clear deprecated fields
+              entryZoneMin: undefined,
+              entryZoneMax: undefined,
               riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
+              autoUpdateZones: this.strategyFormAutoUpdate || undefined,
             };
           }
         } else {
@@ -312,9 +342,9 @@ export class Discipline implements OnInit {
             active: true,
             pairs: this.strategyFormPairs.length > 0 ? this.strategyFormPairs : undefined,
             timeframe: this.strategyFormTimeframe,
-            entryZoneMin: this.strategyFormEntryZoneMin ?? undefined,
-            entryZoneMax: this.strategyFormEntryZoneMax ?? undefined,
+            zones: this.buildZonesArray(),
             riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
+            autoUpdateZones: this.strategyFormAutoUpdate || undefined,
           });
         }
 
@@ -350,6 +380,47 @@ export class Discipline implements OnInit {
     } else {
       saveWithImage();
     }
+  }
+
+  // ============================================================
+  // MULTI-ZONE SUPPORT
+  // ============================================================
+  /** Build clean zones array from form data, filtering out incomplete entries */
+  private buildZonesArray(): { min: number; max: number }[] | undefined {
+    const zones = this.strategyFormZones
+      .filter(z => z.min !== null && z.max !== null)
+      .map(z => ({ min: z.min!, max: z.max! }));
+    return zones.length > 0 ? zones : undefined;
+  }
+
+  addZone() {
+    this.strategyFormZones.push({ min: null, max: null });
+  }
+
+  removeZone(index: number) {
+    this.strategyFormZones.splice(index, 1);
+  }
+
+  // ============================================================
+  // COPY STRATEGY
+  // ============================================================
+  copyStrategy(index: number) {
+    const source = this.plan.strategies[index];
+    if (!source) return;
+
+    const copy: Strategy = {
+      ...source,
+      id: crypto.randomUUID(),
+      title: source.title + ' (Copy)',
+      active: false,
+      tagIds: [...source.tagIds],
+      pairs: source.pairs ? [...source.pairs] : undefined,
+      zones: source.zones ? source.zones.map(z => ({ ...z })) : undefined,
+    };
+
+    // Insert right after the original
+    this.plan.strategies.splice(index + 1, 0, copy);
+    this.autoSave();
   }
 
   toggleStrategyActive(index: number, event: any) {
@@ -456,8 +527,147 @@ export class Discipline implements OnInit {
       .map(t => t!.name);
   }
 
+  /** Get zones for a strategy (handling backward compat with old entryZoneMin/Max) */
+  getZonesForStrategy(strategy: Strategy): { min: number; max: number }[] {
+    if (strategy.zones && strategy.zones.length > 0) {
+      return strategy.zones;
+    }
+    // Backward compatibility: old format with single entryZoneMin/entryZoneMax
+    if (strategy.entryZoneMin !== undefined && strategy.entryZoneMax !== undefined) {
+      return [{ min: strategy.entryZoneMin, max: strategy.entryZoneMax }];
+    }
+    return [];
+  }
+
   /** Check if plan has enough data for meaningful analysis */
   get canAnalyze(): boolean {
     return this.plan.checklistItems.length > 0 || this.plan.strategies.length > 0;
+  }
+
+  /** Check if there are any zones to validate */
+  get canValidateZones(): boolean {
+    return this.plan.strategies.some(s => this.getZonesForStrategy(s).length > 0);
+  }
+
+  // ============================================================
+  // ZONE VALIDATION (Phase 0)
+  // ============================================================
+
+  /** Trigger AI zone validation for all strategies (or a specific one) */
+  triggerZoneValidation(strategyId?: string) {
+    this.isValidatingZones = true;
+    this.validationMessage = '';
+
+    this.planService.validateZones(strategyId).subscribe({
+      next: (response) => {
+        this.isValidatingZones = false;
+        if (response.ok) {
+          // Update the strategies in the local plan with the validated data from backend
+          if (response.data?.strategies) {
+            for (const updated of response.data.strategies) {
+              const idx = this.plan.strategies.findIndex(s => s.id === updated.id);
+              if (idx !== -1) {
+                this.plan.strategies[idx] = {
+                  ...this.plan.strategies[idx],
+                  ...updated,
+                };
+              }
+            }
+          }
+          this.showValidationMessage(response.message || 'Zone validation completed successfully!', 'success');
+          this.cdr.detectChanges();
+        } else {
+          this.showValidationMessage('Validation returned an unexpected response.', 'error');
+        }
+      },
+      error: (err) => {
+        this.isValidatingZones = false;
+        console.error('[Discipline] Zone validation failed:', err);
+        this.showValidationMessage(
+          err.error?.message || err.message || 'Zone validation failed. Check console for details.',
+          'error'
+        );
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /** Get the AI analysis for a strategy */
+  getAiAnalysis(strategy: Strategy): AiZoneAnalysis | undefined {
+    return strategy.aiZoneAnalysis;
+  }
+
+  /** Get AI rating for a specific zone index within a strategy */
+  getAiRatingForZone(strategy: Strategy, zoneIndex: number): 'A' | 'B' | 'C' | undefined {
+    const analysis = strategy.aiZoneAnalysis;
+    if (!analysis?.zones || zoneIndex >= analysis.zones.length) return undefined;
+    return analysis.zones[zoneIndex].rating;
+  }
+
+  /** Get color for score display */
+  getScoreColor(score: number): string {
+    if (score >= 70) return 'var(--green)';
+    if (score >= 40) return 'var(--accent)';
+    return 'var(--red)';
+  }
+
+  /** Get color for rating badge */
+  getRatingColor(rating: 'A' | 'B' | 'C'): string {
+    switch (rating) {
+      case 'A': return '#22c55e';
+      case 'B': return '#f59e0b';
+      case 'C': return '#ef4444';
+    }
+  }
+
+  /** Open the zone analysis detail modal for a strategy */
+  openZoneDetail(strategy: Strategy) {
+    this.selectedStrategyForDetail = strategy;
+    this.showZoneDetail = true;
+  }
+
+  /** Close the zone analysis detail modal */
+  closeZoneDetail() {
+    this.showZoneDetail = false;
+    this.selectedStrategyForDetail = null;
+    this.selectedZoneIndex = -1;
+  }
+
+  /** Apply a suggested zone update from the LLM to a strategy */
+  applyZoneSuggestion(strategy: Strategy, zoneIndex: number, suggestion: ZoneAnalysisItem) {
+    if (!suggestion.suggestedMin && !suggestion.suggestedMax) return;
+
+    const zones = this.getZonesForStrategy(strategy);
+    if (zoneIndex >= zones.length) return;
+
+    // Update the zone
+    if (suggestion.suggestedMin !== undefined) zones[zoneIndex].min = suggestion.suggestedMin;
+    if (suggestion.suggestedMax !== undefined) zones[zoneIndex].max = suggestion.suggestedMax;
+
+    // Update in plan
+    const stratIdx = this.plan.strategies.findIndex(s => s.id === strategy.id);
+    if (stratIdx !== -1) {
+      this.plan.strategies[stratIdx].zones = [...zones];
+    }
+
+    this.showValidationMessage(`Zone ${zoneIndex + 1} updated with suggested values. Saving...`, 'info');
+    this.cdr.detectChanges();
+    this.autoSave();
+
+    // Close the detail modal
+    this.closeZoneDetail();
+  }
+
+  /** Format a timestamp for display */
+  formatLastAnalyzed(ts: number): string {
+    if (!ts) return 'Never';
+    const diff = Date.now() - ts;
+    const mins = Math.floor(diff / 60000);
+    if (mins < 1) return 'Just now';
+    if (mins < 60) return `${mins} min ago`;
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return `${hours}h ago`;
+    const days = Math.floor(hours / 24);
+    return `${days}d ago`;
   }
 }

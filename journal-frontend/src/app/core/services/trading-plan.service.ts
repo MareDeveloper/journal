@@ -13,6 +13,41 @@ export interface Tag {
   name: string;
 }
 
+export interface StrategyZone {
+  min: number;
+  max: number;
+}
+
+/** AI zone analysis for a single zone within a strategy */
+export interface ZoneAnalysisItem {
+  min: number;
+  max: number;
+  /** Ocena: A = savršeno, B = blizu, C = loše */
+  rating: 'A' | 'B' | 'C';
+  /** Da li je zona usklađena sa stvarnim tržišnim nivoima */
+  aligned: boolean;
+  /** Predlog nove donje granice (opciono) */
+  suggestedMin?: number;
+  /** Predlog nove gornje granice (opciono) */
+  suggestedMax?: number;
+  /** Objašnjenje zašto je zona dobra/loša */
+  reasoning: string;
+}
+
+/** Complete AI zone analysis result attached to a strategy */
+export interface AiZoneAnalysis {
+  /** Timestamp (ms) kada je analiza urađena */
+  lastAnalyzed: number;
+  /** Ukupna ocena svih zona (0-100) */
+  overallScore: number;
+  /** Analiza pojedinačnih zona */
+  zones: ZoneAnalysisItem[];
+  /** Detektovani stil trgovanja iz opisa strategije */
+  styleDetected: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined' | 'unknown';
+  /** Kratak sažetak analize */
+  summary: string;
+}
+
 export interface Strategy {
   id: string;
   title: string;
@@ -25,9 +60,17 @@ export interface Strategy {
   pairs?: string[];
   /** Timeframe za candle monitoring: "5m", "15m", "1H", "4H", "1D" */
   timeframe?: string;
-  /** Donja granica entry zone (opciono — ako nije setovana, strategija je samo opisna) */
+  /** Entry zone boundaries (optional). Multiple zones per strategy supported. */
+  zones?: StrategyZone[];
+  /**
+   * @deprecated Use `zones` array instead. Kept for backward compatibility.
+   * Donja granica entry zone (opciono — ako nije setovana, strategija je samo opisna).
+   */
   entryZoneMin?: number;
-  /** Gornja granica entry zone (opciono — ako nije setovana, strategija je samo opisna) */
+  /**
+   * @deprecated Use `zones` array instead. Kept for backward compatibility.
+   * Gornja granica entry zone (opciono — ako nije setovana, strategija je samo opisna).
+   */
   entryZoneMax?: number;
   /**
    * Ručno postavljen Risk:Reward ratio (opciono).
@@ -36,6 +79,16 @@ export interface Strategy {
    * Primeri: 2.0 = 1:2, 3.0 = 1:3, 1.5 = 1:1.5
    */
   riskRewardRatio?: number;
+  /**
+   * Da li AI može automatski da ažurira zone kada pronađe bolje nivoe.
+   * Korisnik mora eksplicitno da uključi (opt-in).
+   */
+  autoUpdateZones?: boolean;
+  /**
+   * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
+   * Popunjava se nakon što LLM validira zone.
+   */
+  aiZoneAnalysis?: AiZoneAnalysis;
 }
 
 export interface TradingPlan {
@@ -83,6 +136,15 @@ export class TradingPlanService {
   analyze(): Observable<PlanAnalysis> {
     return this.http.post<{ data: PlanAnalysis }>(`${this.apiUrl}/trading-plan/analyze`, {}).pipe(
       map(res => res.data)
+    );
+  }
+
+  /** Trigger AI zone validation for all strategies (or a specific one) */
+  validateZones(strategyId?: string): Observable<{ ok: boolean; message: string; data: { strategies: Strategy[] } }> {
+    const body = strategyId ? { strategyId } : {};
+    return this.http.post<{ ok: boolean; message: string; data: { strategies: Strategy[] } }>(
+      `${this.apiUrl}/trading-plan/validate-zones`,
+      body
     );
   }
 

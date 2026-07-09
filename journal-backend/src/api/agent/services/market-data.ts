@@ -51,6 +51,12 @@ interface MarketContext {
   trend: 'bullish' | 'bearish' | 'neutral';
   supportLevels: number[];
   resistanceLevels: number[];
+  /** Supply zones (areas where big bearish volume occurred = resistance) */
+  supplyZones: { price: number; strength: 'strong' | 'moderate' }[];
+  /** Demand zones (areas where big bullish volume occurred = support) */
+  demandZones: { price: number; strength: 'strong' | 'moderate' }[];
+  /** Individual high-volume candles (institutional candles) */
+  highVolumeCandles: { price: number; volume: number; direction: 'BULLISH' | 'BEARISH' }[];
 }
 
 // ===== Instrument EPIC Mapping =====
@@ -257,6 +263,111 @@ function calculateRSI(data: number[], period: number = 14): number | undefined {
 }
 
 /**
+ * Detect massive/candle supply and demand zones from volume clusters.
+ *
+ * Supply Zone = area where a big red candle (bearish) with huge volume occurred.
+ *   Price rejected here and dumped = future resistance.
+ * Demand Zone = area where a big green candle (bullish) with huge volume occurred.
+ *   Price was bought aggressively here = future support.
+ *
+ * We look at the last 200 candles (from Capital.com), find candles with volume
+ * significantly above the average (>= 2x), and cluster them by price proximity.
+ * Each cluster becomes a supply or demand zone.
+ */
+function detectSupplyDemandZones(
+  candles: Candle[]
+): {
+  supplyZones: { price: number; strength: 'strong' | 'moderate' }[];
+  demandZones: { price: number; strength: 'strong' | 'moderate' }[];
+  highVolumeCandles: { price: number; volume: number; direction: 'BULLISH' | 'BEARISH' }[];
+} {
+  const supplyZones: { price: number; strength: 'strong' | 'moderate' }[] = [];
+  const demandZones: { price: number; strength: 'strong' | 'moderate' }[] = [];
+  const highVolumeCandles: { price: number; volume: number; direction: 'BULLISH' | 'BEARISH' }[] = [];
+
+  if (candles.length < 10) return { supplyZones, demandZones, highVolumeCandles };
+
+  // Compute average volume (median is more robust vs outlier candles)
+  const volumes = candles.map(c => c.volume).filter(v => v > 0);
+  if (volumes.length < 5) return { supplyZones, demandZones, highVolumeCandles };
+
+  const sortedVolumes = [...volumes].sort((a, b) => a - b);
+  const mid = Math.floor(sortedVolumes.length / 2);
+  const medianVolume = sortedVolumes.length % 2 === 0
+    ? (sortedVolumes[mid - 1] + sortedVolumes[mid]) / 2
+    : sortedVolumes[mid];
+
+  // Threshold: 2x median volume = institutional interest
+  const volumeThreshold = medianVolume * 2;
+
+  // Find high-volume candles
+  const bigCandles = candles.filter(c => c.volume >= volumeThreshold);
+
+  for (const c of bigCandles) {
+    if (c.volume <= 0) continue;
+
+    const isBearish = c.close < c.open;
+    const midPrice = (c.high + c.low) / 2;
+    const bodyRange = Math.abs(c.close - c.open);
+    const candleRange = c.high - c.low;
+
+    // Determine strength based on how extreme the volume is
+    const volumeRatio = c.volume / medianVolume;
+    const strength: 'strong' | 'moderate' = volumeRatio >= 3 ? 'strong' : 'moderate';
+
+    highVolumeCandles.push({
+      price: midPrice,
+      volume: c.volume,
+      direction: isBearish ? 'BEARISH' : 'BULLISH',
+    });
+
+    // Bearish high-volume candle = Supply zone (big sellers stepped in)
+    if (isBearish) {
+      supplyZones.push({ price: c.high, strength });
+    }
+    // Bullish high-volume candle = Demand zone (big buyers stepped in)
+    else {
+      demandZones.push({ price: c.low, strength });
+    }
+  }
+
+  // Cluster nearby zones (within 0.2% for forex, 0.5% for gold)
+  const clusterPrice = (a: number, b: number, tolerance: number) => Math.abs(a - b) <= tolerance;
+  const avgPrice = candles.reduce((s, c) => s + c.close, 0) / candles.length;
+  const tolerance = avgPrice < 100 ? avgPrice * 0.002 : avgPrice * 0.005; // 0.2% for forex, 0.5% for gold
+
+  const clusterZones = (
+    zones: { price: number; strength: 'strong' | 'moderate' }[]
+  ): { price: number; strength: 'strong' | 'moderate' }[] => {
+    if (zones.length === 0) return [];
+    const sorted = zones.sort((a, b) => a.price - b.price);
+    const clustered: typeof zones = [];
+    let current = sorted[0];
+    let hasStrong = current.strength === 'strong';
+
+    for (let i = 1; i < sorted.length; i++) {
+      if (clusterPrice(current.price, sorted[i].price, tolerance)) {
+        // Merge: keep the stronger strength, average the price
+        if (sorted[i].strength === 'strong') hasStrong = true;
+        current.price = (current.price + sorted[i].price) / 2;
+      } else {
+        clustered.push({ price: current.price, strength: hasStrong ? 'strong' : 'moderate' });
+        current = sorted[i];
+        hasStrong = current.strength === 'strong';
+      }
+    }
+    clustered.push({ price: current.price, strength: hasStrong ? 'strong' : 'moderate' });
+    return clustered.slice(0, 5); // Max 5 zones per side
+  };
+
+  return {
+    supplyZones: clusterZones(supplyZones),
+    demandZones: clusterZones(demandZones),
+    highVolumeCandles: highVolumeCandles.slice(0, 10), // Max 10 individual candles
+  };
+}
+
+/**
  * Detect simple support and resistance levels
  */
 function detectLevels(candles: Candle[]): { support: number[]; resistance: number[] } {
@@ -410,7 +521,6 @@ export async function getMarketContext(
   }
 
   const closes = candles.map(c => c.close);
-  const volumes = candles.map(c => c.volume);
 
   // Calculate technical indicators
   const ema20 = calculateEMA(closes, 20);
@@ -419,6 +529,7 @@ export async function getMarketContext(
   const rsi14 = calculateRSI(closes, 14);
   const { support, resistance } = detectLevels(candles);
   const trend = determineTrend(closes, ema20, ema50);
+  const { supplyZones, demandZones, highVolumeCandles } = detectSupplyDemandZones(candles);
 
   return {
     epic,
@@ -432,6 +543,9 @@ export async function getMarketContext(
     trend,
     supportLevels: support,
     resistanceLevels: resistance,
+    supplyZones,
+    demandZones,
+    highVolumeCandles,
   };
 }
 

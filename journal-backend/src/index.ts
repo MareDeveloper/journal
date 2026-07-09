@@ -207,6 +207,8 @@ export default {
         'api::trading-plan.trading-plan.saveMine',
         'api::trading-plan.trading-plan.save-mine',
         'api::trading-plan.trading-plan.analyze',
+        'api::trading-plan.trading-plan.validateZones',
+        'api::trading-plan.trading-plan.validate-zones',
         // AI Trader
         'api::ai-trader.ai-trader.accountInfo',
         'api::ai-trader.ai-trader.account-info',

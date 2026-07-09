@@ -7,6 +7,11 @@
     font-family: 'Manrope', 'Noto Sans', sans-serif;
     color: var(--text-primary);
     overflow: hidden;
+    box-sizing: border-box;
+}
+
+*, *::before, *::after {
+    box-sizing: border-box;
 }
 
 .discipline-container {
@@ -26,13 +31,15 @@
     max-width: 1200px;
     margin: 0 auto;
     padding: 20px;
+    box-sizing: border-box;
 
     @media (max-width: 1023px) {
         max-width: 100%;
+        padding: 16px;
     }
 
     @media (max-width: 640px) {
-        padding: 10px;
+        padding: 0;
     }
 }
 
@@ -72,6 +79,11 @@
             font-size: 1.5rem;
         }
     }
+
+    @media (max-width: 640px) {
+        padding: 0 12px;
+        margin-bottom: 1rem;
+    }
 }
 
 .section-title {
@@ -80,8 +92,15 @@
     color: var(--text-primary);
     margin-top: 2rem;
     margin-bottom: 1rem;
-    padding: 0 1rem;
+    padding-left: 1rem;
     border-left: 4px solid var(--accent);
+
+    @media (max-width: 640px) {
+        padding-left: 0.75rem;
+        margin-left: 12px;
+        margin-right: 12px;
+        font-size: 1.1rem;
+    }
 }
 
 .checklist-container {
@@ -90,6 +109,12 @@
     border-radius: 1rem;
     padding: 0.5rem 0;
     box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+
+    @media (max-width: 640px) {
+        border-radius: 0;
+        border-left: none;
+        border-right: none;
+    }
 }
 
 .checklist-item {
@@ -131,6 +156,10 @@
             color: var(--text-secondary);
         }
     }
+
+    @media (max-width: 640px) {
+        padding: 0.75rem 12px;
+    }
 }
 
 .btn-remove {
@@ -152,6 +181,11 @@
         color: var(--red);
         background: var(--red-light);
     }
+
+    @media (max-width: 640px) {
+        opacity: 1;
+        color: var(--text-secondary);
+    }
 }
 
 .checklist-add {
@@ -159,6 +193,10 @@
     gap: 0.5rem;
     padding: 0.75rem 1.5rem;
     border-top: 1px solid var(--border-color);
+
+    @media (max-width: 640px) {
+        padding: 0.75rem 12px;
+    }
 }
 
 .add-input {
@@ -184,9 +222,18 @@
 }
 
 textarea.add-input {
-    resize: vertical;
+    resize: both;
     font-family: inherit;
     line-height: 1.5;
+    min-height: 140px;
+    height: 140px;
+    min-width: 350px;
+
+    @media (max-width: 640px) {
+        min-width: 0;
+        width: 100%;
+        resize: vertical;
+    }
 }
 
 .btn-add {
@@ -225,6 +272,10 @@ textarea.add-input {
 .tags-section {
     margin-bottom: 1rem;
     padding: 0 1rem;
+
+    @media (max-width: 640px) {
+        padding: 0 12px;
+    }
 }
 
 .tags-header {
@@ -322,6 +373,11 @@ textarea.add-input {
     color: var(--text-secondary);
     font-size: 0.85rem;
     margin: 0.5rem 0;
+
+    @media (max-width: 640px) {
+        margin-left: 12px;
+        margin-right: 12px;
+    }
 }
 
 .text-error {
@@ -335,6 +391,10 @@ textarea.add-input {
     flex-direction: column;
     gap: 1rem;
     padding: 0 1rem;
+
+    @media (max-width: 640px) {
+        padding: 0 12px;
+    }
 }
 
 .strategy-card {
@@ -355,6 +415,9 @@ textarea.add-input {
     @media (max-width: 640px) {
         flex-direction: column;
         padding: 1rem;
+        border-radius: 0;
+        border-left: none;
+        border-right: none;
     }
 }
 
@@ -461,36 +524,6 @@ textarea.add-input {
     }
 }
 
-.card-delete-btn {
-    position: absolute;
-    top: -0.5rem;
-    right: -0.5rem;
-    background: var(--red);
-    color: white;
-    border: none;
-    border-radius: 50%;
-    width: 28px;
-    height: 28px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    font-size: 0.9rem;
-    opacity: 0;
-    transition: all 0.2s;
-    z-index: 2;
-    box-shadow: 0 2px 6px rgba(0,0,0,0.15);
-
-    .strategy-card:hover & {
-        opacity: 1;
-    }
-
-    &:hover {
-        transform: scale(1.1);
-        background: #dc2626;
-    }
-}
-
 .card-tags {
     display: flex;
     gap: 0.35rem;
@@ -528,6 +561,11 @@ textarea.add-input {
         color: var(--red);
         background: var(--red-light);
     }
+}
+
+/* Strategy card delete button — always visible in the actions row */
+.btn-icon-sm.btn-remove {
+    opacity: 1;
 }
 
 .card-image {
@@ -607,8 +645,9 @@ textarea.add-input {
     }
 
     @media (max-width: 640px) {
-        margin-left: 0;
-        width: 100%;
+        margin-left: 12px;
+        margin-right: 12px;
+        width: calc(100% - 24px);
         justify-content: center;
     }
 }
@@ -850,6 +889,12 @@ textarea.add-input {
     margin-bottom: 1.5rem;
     padding-bottom: 1.5rem;
     border-bottom: 1px solid var(--border-color);
+
+    @media (max-width: 640px) {
+        flex-direction: column;
+        gap: 1rem;
+        text-align: center;
+    }
 }
 
 .score-circle {
@@ -874,6 +919,15 @@ textarea.add-input {
         font-size: 0.65rem;
         color: var(--text-secondary);
         font-weight: 500;
+    }
+
+    @media (max-width: 640px) {
+        width: 60px;
+        height: 60px;
+
+        .score-value {
+            font-size: 1.25rem;
+        }
     }
 }
 
@@ -929,25 +983,65 @@ textarea.add-input {
         border-radius: 12px 12px 0 0;
         max-height: 85vh;
         margin-top: auto;
+        width: 100%;
     }
 
     .modal-overlay {
         align-items: flex-end;
+        padding: 0;
+    }
+
+    .modal-header {
+        padding: 1rem 1rem;
+    }
+
+    .modal-body {
+        padding: 1rem;
+    }
+
+    .modal-footer {
+        padding: 0.75rem 1rem;
     }
 }
 
 /* ===== ZONE INPUTS ===== */
 .zone-group {
-    .zone-inputs {
+    .zone-list {
         display: flex;
         flex-direction: column;
+        gap: 0.75rem;
+        margin-bottom: 0.75rem;
+    }
+
+    .zone-row {
+        display: flex;
         gap: 0.5rem;
+        align-items: flex-end;
+
+        @media (max-width: 640px) {
+            flex-wrap: wrap;
+        }
+    }
+
+    .zone-inputs {
+        display: flex;
+        flex-direction: row;
+        gap: 0.75rem;
+        flex: 0 1 auto;
+        min-width: 0;
+
+        @media (max-width: 640px) {
+            flex: 1;
+        }
     }
 
     .zone-field {
         display: flex;
         flex-direction: column;
         gap: 0.25rem;
+        max-width: 140px;
+        min-width: 0;
+        flex-shrink: 1;
 
         .zone-label {
             font-size: 0.75rem;
@@ -959,11 +1053,70 @@ textarea.add-input {
 
         input {
             width: 100%;
+            min-width: 0;
+            box-sizing: border-box;
+            flex: none;
+        }
+
+        @media (max-width: 640px) {
+            max-width: none;
+            flex: 1;
         }
     }
 }
 
+.btn-remove-zone {
+    background: none;
+    border: 1px solid var(--border-color);
+    color: var(--red);
+    padding: 0.35rem 0.45rem;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.8rem;
+    transition: all 0.2s;
+    height: fit-content;
+    flex-shrink: 0;
+    align-self: flex-end;
+    margin-bottom: 1px;
+    line-height: 1;
+
+    &:hover {
+        border-color: var(--red);
+        background: var(--red-light);
+    }
+}
+
+.btn-add-zone {
+    background: none;
+    border: 1px dashed var(--border-color);
+    color: var(--text-secondary);
+    padding: 0.5rem 1rem;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.8rem;
+    font-weight: 600;
+    transition: all 0.2s;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    width: 100%;
+    justify-content: center;
+
+    &:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+        background: var(--accent-light);
+    }
+}
+
 .card-zone {
+    margin-top: 0.25rem;
+}
+
+.card-zones {
+    display: flex;
+    gap: 0.35rem;
+    flex-wrap: wrap;
     margin-top: 0.25rem;
 }
 
@@ -1075,6 +1228,466 @@ textarea.add-input {
     gap: 0.5rem;
 
     .pair-select {
-        flex: 1;
+        flex: 0;
+        min-width: 200px;
+    }
+
+    @media (max-width: 640px) {
+        flex-direction: column;
+
+        .pair-select {
+            min-width: 0;
+            width: 100%;
+        }
+
+        .btn-add-sm {
+            width: 100%;
+            justify-content: center;
+        }
+    }
+}
+
+/* ===== VALIDATION INDICATOR ===== */
+.validation-indicator {
+    position: fixed;
+    top: 1rem;
+    right: 1rem;
+    border-radius: 8px;
+    padding: 0.5rem 1rem;
+    font-size: 0.8rem;
+    box-shadow: var(--shadow-md);
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+
+    &.validation-success {
+        background: rgba(34, 197, 94, 0.15);
+        border: 1px solid #22c55e;
+        color: #22c55e;
+    }
+
+    &.validation-error {
+        background: rgba(239, 68, 68, 0.15);
+        border: 1px solid #ef4444;
+        color: #ef4444;
+    }
+
+    &.validation-info {
+        background: rgba(59, 130, 246, 0.15);
+        border: 1px solid #3b82f6;
+        color: #3b82f6;
+    }
+}
+
+/* ===== AI ZONE ANALYSIS ON CARDS ===== */
+.ai-rating-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    font-size: 0.6rem;
+    font-weight: 800;
+    margin-left: 0.35rem;
+    line-height: 1;
+    flex-shrink: 0;
+}
+
+.ai-score-bar {
+    margin-top: 0.5rem;
+    padding: 0.6rem 0.75rem;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+}
+
+.ai-score-header {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+.ai-score-label {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.ai-score-value {
+    font-size: 0.85rem;
+    font-weight: 800;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+}
+
+.ai-style-badge {
+    background: rgba(139, 92, 246, 0.12);
+    color: #8b5cf6;
+    padding: 0.15rem 0.4rem;
+    border-radius: 4px;
+    font-size: 0.65rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.ai-analyzed-time {
+    font-size: 0.65rem;
+    color: var(--text-secondary);
+    opacity: 0.7;
+    margin-left: auto;
+    white-space: nowrap;
+}
+
+.ai-summary {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    margin: 0.3rem 0 0 0;
+    line-height: 1.4;
+}
+
+.btn-ai-detail {
+    background: none;
+    border: none;
+    color: var(--accent);
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0.15rem 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    transition: opacity 0.2s;
+
+    &:hover {
+        opacity: 0.8;
+    }
+}
+
+/* ===== AI BUTTONS ROW ===== */
+.ai-buttons-row {
+    display: flex;
+    gap: 1rem;
+    margin-top: 2rem;
+    margin-left: 1rem;
+
+    @media (max-width: 640px) {
+        flex-direction: column;
+        margin-left: 12px;
+        margin-right: 12px;
+        gap: 0.75rem;
+    }
+}
+
+.btn-validate {
+    background: var(--bg-card);
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    padding: 0.75rem 1.5rem;
+    border-radius: 0.5rem;
+    font-weight: 700;
+    font-size: 0.875rem;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    transition: all 0.2s;
+
+    &:hover:not(:disabled) {
+        background: var(--accent-light);
+    }
+
+    &:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+    }
+
+    @media (max-width: 640px) {
+        width: 100%;
+        justify-content: center;
+    }
+}
+
+.btn-verify {
+    margin-top: 0;
+    margin-left: 0;
+
+    @media (max-width: 640px) {
+        width: 100%;
+        justify-content: center;
+    }
+}
+
+/* ===== CHECKBOX LABEL (for auto-update toggle in form) ===== */
+.checkbox-label {
+    display: flex !important;
+    align-items: center;
+    gap: 0.5rem;
+    cursor: pointer;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-primary) !important;
+    margin-bottom: 0.4rem;
+
+    input[type="checkbox"] {
+        width: 1.1rem;
+        height: 1.1rem;
+        accent-color: var(--accent);
+        cursor: pointer;
+        flex-shrink: 0;
+        margin: 0;
+    }
+}
+
+/* ===== ZONE DETAIL MODAL ===== */
+.zone-detail-panel {
+    max-width: 660px;
+}
+
+.zone-detail-body {
+    max-height: 60vh;
+}
+
+.zone-detail-summary {
+    padding-bottom: 1rem;
+    margin-bottom: 1rem;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.zd-score-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.4rem;
+}
+
+.zd-score-label {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.zd-score-value {
+    font-size: 1.1rem;
+    font-weight: 800;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+}
+
+.zd-style-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.4rem;
+}
+
+.zd-style-label {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.zd-style-value {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #8b5cf6;
+    background: rgba(139, 92, 246, 0.1);
+    padding: 0.15rem 0.5rem;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.zd-summary-text {
+    font-size: 0.85rem;
+    color: var(--text-primary);
+    line-height: 1.5;
+    margin: 0.5rem 0;
+}
+
+.zd-analyzed-time {
+    font-size: 0.7rem;
+    color: var(--text-secondary);
+    opacity: 0.7;
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+}
+
+.zone-detail-list {
+    h4 {
+        font-size: 0.9rem;
+        font-weight: 700;
+        color: var(--text-primary);
+        margin: 0 0 0.75rem 0;
+    }
+}
+
+.zone-detail-item {
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 1rem;
+    margin-bottom: 0.75rem;
+}
+
+.zd-zone-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 0.5rem;
+
+    @media (max-width: 640px) {
+        flex-direction: column;
+        gap: 0.5rem;
+    }
+}
+
+.zd-zone-range {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
+.zd-zone-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.zd-zone-values {
+    font-size: 0.9rem;
+    font-weight: 700;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+    color: var(--text-primary);
+}
+
+.zd-zone-badges {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-shrink: 0;
+}
+
+.zd-rating-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    font-size: 0.75rem;
+    font-weight: 800;
+}
+
+.zd-aligned-badge {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: #22c55e;
+    display: flex;
+    align-items: center;
+    gap: 0.2rem;
+
+    i {
+        font-size: 0.75rem;
+    }
+
+    &.zd-misaligned {
+        color: #ef4444;
+    }
+}
+
+.zd-reasoning {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    line-height: 1.5;
+    margin: 0 0 0.75rem 0;
+}
+
+.zd-suggestion {
+    background: rgba(59, 130, 246, 0.06);
+    border: 1px solid rgba(59, 130, 246, 0.2);
+    border-radius: 6px;
+    padding: 0.75rem;
+}
+
+.zd-suggestion-header {
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: #3b82f6;
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    margin-bottom: 0.4rem;
+}
+
+.zd-suggestion-range {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    margin-bottom: 0.5rem;
+}
+
+.zd-old-range {
+    text-decoration: line-through;
+    color: var(--text-secondary);
+    opacity: 0.7;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+}
+
+.zd-new-range {
+    color: #22c55e;
+    font-weight: 700;
+    font-family: 'SF Mono', 'Fira Code', monospace;
+}
+
+.zd-apply-row {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    flex-wrap: wrap;
+}
+
+.btn-apply-suggestion {
+    background: #3b82f6;
+    color: white;
+    border: none;
+    padding: 0.4rem 0.75rem;
+    border-radius: 6px;
+    font-size: 0.75rem;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    transition: background 0.2s;
+
+    &:hover {
+        background: #2563eb;
+    }
+}
+
+.zd-auto-hint {
+    font-size: 0.7rem;
+    color: var(--text-secondary);
+    opacity: 0.7;
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+}
+
+/* Responsive: full width buttons on mobile */
+@media (max-width: 640px) {
+    .btn-apply-suggestion {
+        width: 100%;
+        justify-content: center;
+    }
+
+    .zd-auto-hint {
+        width: 100%;
+        text-align: center;
+        justify-content: center;
     }
 }

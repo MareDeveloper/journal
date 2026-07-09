@@ -27,5 +27,14 @@ export default {
         middlewares: [],
       },
     },
+    {
+      method: 'POST',
+      path: '/trading-plan/validate-zones',
+      handler: 'trading-plan.validateZones',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
   ],
 };

@@ -1,7 +1,7 @@
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 
 /**
- * Helper: validira da li strategija ima validnu zonu.
+ * Helper: validira da li strategija ima validne zone.
  */
 function validateStrategyZones(strategies: any[]): string[] {
   const errors: string[] = [];
@@ -10,8 +10,24 @@ function validateStrategyZones(strategies: any[]): string[] {
   for (const s of strategies) {
     if (!s || s.active === false) continue;
 
-    // Ako strategija ima strukturirana polja, validiraj ih
-    if (s.entryZoneMin !== undefined || s.entryZoneMax !== undefined) {
+    // Validate zones array (new format) or fallback to old entryZoneMin/Max
+    if (s.zones !== undefined) {
+      if (!Array.isArray(s.zones)) {
+        errors.push(`Strategija "${s.title || 'untitled'}": zones mora biti niz`);
+        continue;
+      }
+      if (s.zones.length === 0) {
+        errors.push(`Strategija "${s.title || 'untitled'}": zones ne može biti prazan niz. Izbrišite zones polje ako ne želite zone.`);
+        continue;
+      }
+      for (let zi = 0; zi < s.zones.length; zi++) {
+        const z = s.zones[zi];
+        if (!z || typeof z.min !== 'number' || typeof z.max !== 'number') {
+          errors.push(`Strategija "${s.title || 'untitled'}": zona ${zi + 1} mora imati min i max (brojevi)`);
+        }
+      }
+    } else if (s.entryZoneMin !== undefined || s.entryZoneMax !== undefined) {
+      // Old format backward compat
       if (s.entryZoneMin === undefined || s.entryZoneMax === undefined) {
         errors.push(`Strategija "${s.title || 'untitled'}": morate uneti i entryZoneMin i entryZoneMax`);
         continue;
@@ -20,8 +36,6 @@ function validateStrategyZones(strategies: any[]): string[] {
         errors.push(`Strategija "${s.title || 'untitled'}": entryZoneMin i entryZoneMax moraju biti brojevi`);
         continue;
       }
-      // Dozvoljen bilo koji redosled — backend sam odredjuje support/resistance
-      // i smer zone (BUY ako je min<max, SELL ako je min>max)
     }
 
     // Validiraj pairs
@@ -258,7 +272,17 @@ export default {
             let text = `  ${i + 1}. "${s.title || 'Untitled'}"`;
             if (s.description) text += `\n     Description: ${s.description}`;
             if (s.pairs && s.pairs.length) text += `\n     Pairs: ${s.pairs.join(', ')}`;
-            if (s.entryZoneMin !== undefined) text += `\n     Entry Zone: ${s.entryZoneMin} - ${s.entryZoneMax}`;
+            // Handle zones (new format) and fallback to old entryZoneMin/Max
+            const zones = s.zones && s.zones.length > 0
+              ? s.zones
+              : (s.entryZoneMin !== undefined ? [{ min: s.entryZoneMin, max: s.entryZoneMax }] : []);
+            if (zones.length > 0) {
+              text += `\n     Entry Zones:`;
+              zones.forEach((z, zi) => {
+                const dir = z.min < z.max ? 'BUY' : 'SELL';
+                text += `\n       Zone ${zi + 1} (${dir}): ${z.min} - ${z.max}`;
+              });
+            }
             if (s.timeframe) text += `\n     Timeframe: ${s.timeframe}`;
             if (s.riskPercent) text += `\n     Risk: ${s.riskPercent}%`;
             if (s.autoExecute !== undefined) text += `\n     Auto-execute: ${s.autoExecute ? 'YES' : 'NO'}`;
@@ -335,6 +359,102 @@ The score should be a number from 0-100 indicating the plan's completeness and q
     } catch (error) {
       strapi.log.error('Failed to analyze trading plan:', error);
       return ctx.internalServerError(error.message || 'AI analysis failed');
+    }
+  },
+
+  /**
+   * POST /api/trading-plan/validate-zones
+   * Manually triggers AI zone validation for all strategies.
+   * Body: { strategyId?: string } — optional, validates all if omitted
+   */
+  async validateZones(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in');
+    }
+
+    const { strategyId } = ctx.request.body || {};
+
+    try {
+      let numericId: number;
+      if (typeof user.id === 'number') {
+        numericId = user.id;
+      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
+        numericId = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id }
+        });
+        if (!userByDocId) {
+          return ctx.notFound('User not found');
+        }
+        numericId = userByDocId.id;
+      }
+
+      // Dohvati Price Engine instancu
+      const priceEngine = (strapi as any).priceEngine;
+      if (!priceEngine || typeof priceEngine.runZoneValidation !== 'function') {
+        return ctx.badRequest('Price Engine not initialized or zone validation not available');
+      }
+
+      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: numericId }
+      });
+
+      if (!dbUser?.trading_plan?.strategies) {
+        return ctx.badRequest('No strategies found');
+      }
+
+      // Parsiraj zone da dobijemo ActiveZone objekte
+      const { parseTradingPlan } = await import('../../../services/zone-parser.js');
+      const accountType = dbUser.account_type || 'demo';
+      const parsed = parseTradingPlan(dbUser, dbUser.trading_plan, accountType as 'demo' | 'real');
+
+      if (parsed.zones.length === 0) {
+        return ctx.badRequest('No zones found to validate');
+      }
+
+      // Filtriraj po strategyId ako je prosleđen
+      const strategies = dbUser.trading_plan.strategies.filter((s: any) => {
+        if (strategyId) return s.id === strategyId;
+        return true;
+      });
+
+      if (strategies.length === 0) {
+        return ctx.badRequest('No matching strategies found');
+      }
+
+      // Pokreni validaciju (asinhrono — ne čekamo)
+      const validationPromise = priceEngine.runZoneValidation(
+        strapi,
+        numericId,
+        dbUser,
+        parsed.zones,
+        dbUser.trading_plan.strategies
+      );
+
+      // Čekamo do 30 sekundi za rezultat
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Validation timed out after 30s')), 30000)
+      );
+
+      await Promise.race([validationPromise, timeoutPromise]);
+
+      // Vrati ažuriranu strategiju nakon validacije
+      const updatedUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: numericId }
+      });
+
+      return {
+        ok: true,
+        message: 'Zone validation completed',
+        data: {
+          strategies: updatedUser?.trading_plan?.strategies || [],
+        },
+      };
+    } catch (error: any) {
+      strapi.log.error('Failed to validate zones:', error);
+      return ctx.internalServerError(error.message || 'Zone validation failed');
     }
   },
 };
