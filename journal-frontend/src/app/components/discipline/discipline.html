@@ -1,4 +1,10 @@
 <div class="discipline-container">
+    <!-- Toast notifications -->
+    <toast-container></toast-container>
+
+    <!-- Confirmation dialog (centered, for delete strategy etc.) -->
+    <confirm-dialog #confirmDialog (confirm)="onConfirmDelete()"></confirm-dialog>
+
     <div class="discipline-content">
         <navbar title="Trading Plan & Rules"></navbar>
         <div class="content-wrapper">
@@ -6,17 +12,6 @@
             <!-- ========== SAVE INDICATOR ========== -->
             <div class="save-indicator" *ngIf="isSaving">
                 <i class="fa-solid fa-spinner fa-spin"></i> Saving...
-            </div>
-
-            <!-- ========== VALIDATION MESSAGE ========== -->
-            <div class="validation-indicator" *ngIf="validationMessage"
-                 [class.validation-success]="validationMessageType === 'success'"
-                 [class.validation-error]="validationMessageType === 'error'"
-                 [class.validation-info]="validationMessageType === 'info'">
-                <i class="fa-solid" [class.fa-check-circle]="validationMessageType === 'success'"
-                   [class.fa-exclamation-circle]="validationMessageType === 'error'"
-                   [class.fa-info-circle]="validationMessageType === 'info'"></i>
-                {{ validationMessage }}
             </div>
 
             <!-- ========== PRE-TRADE CHECKLIST ========== -->

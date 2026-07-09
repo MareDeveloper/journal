@@ -1247,39 +1247,6 @@ textarea.add-input {
     }
 }
 
-/* ===== VALIDATION INDICATOR ===== */
-.validation-indicator {
-    position: fixed;
-    top: 1rem;
-    right: 1rem;
-    border-radius: 8px;
-    padding: 0.5rem 1rem;
-    font-size: 0.8rem;
-    box-shadow: var(--shadow-md);
-    z-index: 100;
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-
-    &.validation-success {
-        background: rgba(34, 197, 94, 0.15);
-        border: 1px solid #22c55e;
-        color: #22c55e;
-    }
-
-    &.validation-error {
-        background: rgba(239, 68, 68, 0.15);
-        border: 1px solid #ef4444;
-        color: #ef4444;
-    }
-
-    &.validation-info {
-        background: rgba(59, 130, 246, 0.15);
-        border: 1px solid #3b82f6;
-        color: #3b82f6;
-    }
-}
-
 /* ===== AI ZONE ANALYSIS ON CARDS ===== */
 .ai-rating-badge {
     display: inline-flex;

@@ -508,7 +508,15 @@ export class CapitalStream {
           this.log('debug', 'Ignored benign error: ' + errorCode);
           return;
         }
-        this.log('error', 'WS error: ' + errorCode);
+        // error.invalid.session.token je očekivan kada Capital.com token istekne
+        // (otprilike svakih 24h). Ovo nije kritično jer reconnect logika
+        // automatski refresuje tokene. Logovati kao warn umesto error da
+        // ne zatrpava terminal.
+        if (errorCode === 'error.invalid.session.token') {
+          this.log('warn', 'Session token expired, reconnect will refresh it: ' + errorCode);
+        } else {
+          this.log('error', 'WS error: ' + errorCode);
+        }
         if (this.pendingReject) {
           this.pendingReject(new Error('WS error: ' + (msg.payload?.errorCode || 'unknown')));
           this.pendingResolve = null;

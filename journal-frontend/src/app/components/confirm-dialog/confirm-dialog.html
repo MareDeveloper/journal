@@ -1,0 +1,16 @@
+<div class="confirm-overlay" *ngIf="visible" (click)="onCancel()">
+    <div class="confirm-panel" (click)="$event.stopPropagation()">
+        <div class="confirm-header">
+            <h3>{{ title }}</h3>
+        </div>
+        <div class="confirm-body">
+            <p>{{ message }}</p>
+        </div>
+        <div class="confirm-footer">
+            <button class="btn-cancel-dialog" (click)="onCancel()">{{ cancelText }}</button>
+            <button class="btn-confirm-dialog" [class.btn-danger]="confirmClass === 'danger'" [class.btn-primary]="confirmClass === 'primary'" (click)="onConfirm()">
+                {{ confirmText }}
+            </button>
+        </div>
+    </div>
+</div>

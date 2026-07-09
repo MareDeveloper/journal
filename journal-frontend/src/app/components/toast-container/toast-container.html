@@ -1,0 +1,41 @@
+<!-- TOP-RIGHT TOASTS (covers navbar, disappears after 5s) -->
+<div class="toast-top-right" *ngIf="topRightToasts.length > 0">
+    <div
+        *ngFor="let toast of topRightToasts; let i = index"
+        class="toast-item toast-top-right-item"
+        [class.toast-success]="toast.type === 'success'"
+        [class.toast-error]="toast.type === 'error'"
+        [class.toast-info]="toast.type === 'info'"
+        [style.animation-delay]="getDelay(i)"
+        (click)="remove(toast.id)"
+    >
+        <i class="fa-solid" [class.fa-check-circle]="toast.type === 'success'"
+           [class.fa-exclamation-circle]="toast.type === 'error'"
+           [class.fa-info-circle]="toast.type === 'info'"></i>
+        <span class="toast-text">{{ toast.text }}</span>
+        <button class="toast-close" (click)="remove(toast.id); $event.stopPropagation()">
+            <i class="fa-solid fa-xmark"></i>
+        </button>
+    </div>
+</div>
+
+<!-- BOTTOM-CENTER TOASTS (zone validation, 5s timeout) -->
+<div class="toast-bottom-center" *ngIf="bottomCenterToasts.length > 0">
+    <div
+        *ngFor="let toast of bottomCenterToasts; let i = index"
+        class="toast-item toast-bottom-center-item"
+        [class.toast-success]="toast.type === 'success'"
+        [class.toast-error]="toast.type === 'error'"
+        [class.toast-info]="toast.type === 'info'"
+        [style.animation-delay]="getDelay(i)"
+        (click)="remove(toast.id)"
+    >
+        <i class="fa-solid" [class.fa-check-circle]="toast.type === 'success'"
+           [class.fa-exclamation-circle]="toast.type === 'error'"
+           [class.fa-info-circle]="toast.type === 'info'"></i>
+        <span class="toast-text">{{ toast.text }}</span>
+        <button class="toast-close" (click)="remove(toast.id); $event.stopPropagation()">
+            <i class="fa-solid fa-xmark"></i>
+        </button>
+    </div>
+</div>

@@ -1,19 +1,24 @@
-import { Component, OnInit, ChangeDetectorRef } from '@angular/core';
+import { Component, OnInit, ChangeDetectorRef, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Navbar } from '../navbar/navbar';
 import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnalysis, ZoneAnalysisItem, AiZoneAnalysis } from '../../core/services/trading-plan.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
+import { ToastService } from '../../core/services/toast.service';
+import { ConfirmDialog } from '../confirm-dialog/confirm-dialog';
+import { ToastContainer } from '../toast-container/toast-container';
 
 @Component({
   selector: 'app-discipline',
   standalone: true,
-  imports: [CommonModule, RouterModule, Navbar, FormsModule],
+  imports: [CommonModule, RouterModule, Navbar, FormsModule, ConfirmDialog, ToastContainer],
   templateUrl: './discipline.html',
   styleUrl: './discipline.scss',
 })
 export class Discipline implements OnInit {
+  @ViewChild('confirmDialog') confirmDialog!: ConfirmDialog;
+
   // Plan data
   plan: TradingPlan = {
     checklistItems: [],
@@ -69,8 +74,6 @@ export class Discipline implements OnInit {
 
   // Save state
   isSaving: boolean = false;
-  saveMessage: string = '';
-  saveMessageType: 'success' | 'error' = 'success';
 
   // AI Analysis
   isAnalyzing: boolean = false;
@@ -79,17 +82,19 @@ export class Discipline implements OnInit {
 
   // Zone Validation (Phase 0)
   isValidatingZones: boolean = false;
-  validationMessage: string = '';
-  validationMessageType: 'success' | 'error' | 'info' = 'info';
 
   // Zone detail modal
   showZoneDetail: boolean = false;
   selectedStrategyForDetail: Strategy | null = null;
   selectedZoneIndex: number = -1;
 
+  // Store pending callback for confirmation dialog
+  private pendingConfirmCallback: (() => void) | null = null;
+
   constructor(
     private planService: TradingPlanService,
     private aiMonitorService: AiMonitorService,
+    private toastService: ToastService,
     private cdr: ChangeDetectorRef
   ) {}
 
@@ -108,25 +113,9 @@ export class Discipline implements OnInit {
       },
       error: (err) => {
         console.error('[Discipline] Failed to load trading plan:', err);
-        alert('Failed to load trading plan. Check console for details.');
+        this.toastService.error('Failed to load trading plan. Please refresh the page.');
       },
     });
-  }
-
-  private showSaveMessage(msg: string, type: 'success' | 'error' = 'success') {
-    this.saveMessage = msg;
-    this.saveMessageType = type;
-    setTimeout(() => {
-      this.saveMessage = '';
-    }, 3000);
-  }
-
-  private showValidationMessage(msg: string, type: 'success' | 'error' | 'info' = 'info') {
-    this.validationMessage = msg;
-    this.validationMessageType = type;
-    setTimeout(() => {
-      this.validationMessage = '';
-    }, 5000);
   }
 
   private autoSave() {
@@ -145,7 +134,7 @@ export class Discipline implements OnInit {
         error: (err) => {
           console.error('[Discipline] Auto-save failed:', err);
           this.isSaving = false;
-          alert('Auto-save failed. Check console for details.');
+          this.toastService.error('Auto-save failed. Your changes may not have been saved.');
         },
       });
     });
@@ -180,7 +169,7 @@ export class Discipline implements OnInit {
     if (!name) return;
     // Avoid duplicates
     if (this.plan.tags.some(t => t.name.toLowerCase() === name.toLowerCase())) {
-      this.showSaveMessage('Tag already exists', 'error');
+      this.toastService.error('Tag already exists');
       return;
     }
     this.plan.tags.push({ id: crypto.randomUUID(), name });
@@ -352,6 +341,7 @@ export class Discipline implements OnInit {
         this.closeStrategyForm();
         this.cdr.detectChanges();
         this.autoSave();
+        this.toastService.success(this.editingStrategy ? 'Strategy updated successfully!' : 'Strategy added successfully!');
       } catch (e) {
         console.error('[Discipline] Error saving strategy:', e);
         this.isUploading = false;
@@ -421,6 +411,7 @@ export class Discipline implements OnInit {
     // Insert right after the original
     this.plan.strategies.splice(index + 1, 0, copy);
     this.autoSave();
+    this.toastService.success('Strategy copied successfully!');
   }
 
   toggleStrategyActive(index: number, event: any) {
@@ -430,9 +421,29 @@ export class Discipline implements OnInit {
   }
 
   deleteStrategy(index: number) {
-    if (confirm('Delete this strategy?')) {
+    const strategy = this.plan.strategies[index];
+    if (!strategy) return;
+
+    this.confirmDialog.open({
+      title: 'Delete Strategy',
+      message: `Are you sure you want to delete "${strategy.title}"? This action cannot be undone.`,
+      confirmText: 'Delete',
+      cancelText: 'Cancel',
+      confirmClass: 'danger',
+    });
+
+    // Store the index so we can delete after confirmation
+    this.pendingConfirmCallback = () => {
       this.plan.strategies.splice(index, 1);
       this.autoSave();
+      this.toastService.success(`Strategy "${strategy.title}" deleted successfully.`);
+    };
+  }
+
+  onConfirmDelete() {
+    if (this.pendingConfirmCallback) {
+      this.pendingConfirmCallback();
+      this.pendingConfirmCallback = null;
     }
   }
 
@@ -498,8 +509,9 @@ export class Discipline implements OnInit {
       },
       error: (err) => {
         console.error('AI analysis failed:', err);
+        const errorMsg = err.error?.message || err.message || 'AI API key not configured';
         this.analysisResult = {
-          overallAssessment: 'AI analysis failed. Please make sure the AI API key is configured.',
+          overallAssessment: `AI analysis failed: ${errorMsg}`,
           strengths: [],
           weaknesses: [],
           checklistSuggestions: [],
@@ -544,9 +556,11 @@ export class Discipline implements OnInit {
     return this.plan.checklistItems.length > 0 || this.plan.strategies.length > 0;
   }
 
-  /** Check if there are any zones to validate */
+  /** Check if there are any active strategies with zones to validate */
   get canValidateZones(): boolean {
-    return this.plan.strategies.some(s => this.getZonesForStrategy(s).length > 0);
+    return this.plan.strategies.some(
+      s => s.active !== false && this.getZonesForStrategy(s).length > 0
+    );
   }
 
   // ============================================================
@@ -556,7 +570,6 @@ export class Discipline implements OnInit {
   /** Trigger AI zone validation for all strategies (or a specific one) */
   triggerZoneValidation(strategyId?: string) {
     this.isValidatingZones = true;
-    this.validationMessage = '';
 
     this.planService.validateZones(strategyId).subscribe({
       next: (response) => {
@@ -574,19 +587,26 @@ export class Discipline implements OnInit {
               }
             }
           }
-          this.showValidationMessage(response.message || 'Zone validation completed successfully!', 'success');
+          this.toastService.success(
+            response.message || 'Zone validation completed successfully!',
+            { position: 'bottom-center', duration: 5000 }
+          );
           this.cdr.detectChanges();
         } else {
-          this.showValidationMessage('Validation returned an unexpected response.', 'error');
+          this.toastService.error('Validation returned an unexpected response.', { position: 'bottom-center', duration: 5000 });
         }
       },
       error: (err) => {
         this.isValidatingZones = false;
         console.error('[Discipline] Zone validation failed:', err);
-        this.showValidationMessage(
-          err.error?.message || err.message || 'Zone validation failed. Check console for details.',
-          'error'
-        );
+        // Strapi wraps errors in { error: { message: '...' } } format
+        // Angular HttpErrorResponse stores response body in err.error
+        const errorMsg =
+          err.error?.error?.message ||   // Strapi format: { error: { message } }
+          err.error?.message ||           // Some direct error format
+          err.message ||                  // Generic HTTP error
+          'Zone validation failed';
+        this.toastService.error(errorMsg, { position: 'bottom-center', duration: 5000 });
         this.cdr.detectChanges();
       },
     });
@@ -635,10 +655,16 @@ export class Discipline implements OnInit {
 
   /** Apply a suggested zone update from the LLM to a strategy */
   applyZoneSuggestion(strategy: Strategy, zoneIndex: number, suggestion: ZoneAnalysisItem) {
-    if (!suggestion.suggestedMin && !suggestion.suggestedMax) return;
+    if (!suggestion.suggestedMin && !suggestion.suggestedMax) {
+      this.toastService.info('No suggestion available for this zone.', { position: 'bottom-center' });
+      return;
+    }
 
     const zones = this.getZonesForStrategy(strategy);
-    if (zoneIndex >= zones.length) return;
+    if (zoneIndex >= zones.length) {
+      this.toastService.error('Could not find the zone to update.', { position: 'bottom-center' });
+      return;
+    }
 
     // Update the zone
     if (suggestion.suggestedMin !== undefined) zones[zoneIndex].min = suggestion.suggestedMin;
@@ -648,11 +674,12 @@ export class Discipline implements OnInit {
     const stratIdx = this.plan.strategies.findIndex(s => s.id === strategy.id);
     if (stratIdx !== -1) {
       this.plan.strategies[stratIdx].zones = [...zones];
+      this.cdr.detectChanges();
+      this.autoSave();
+      this.toastService.success(`Zone ${zoneIndex + 1} updated with suggested values.`, { position: 'bottom-center' });
+    } else {
+      this.toastService.error('Could not save zone update. Strategy not found in plan.', { position: 'bottom-center' });
     }
-
-    this.showValidationMessage(`Zone ${zoneIndex + 1} updated with suggested values. Saving...`, 'info');
-    this.cdr.detectChanges();
-    this.autoSave();
 
     // Close the detail modal
     this.closeZoneDetail();
