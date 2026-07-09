@@ -402,7 +402,7 @@ The score should be a number from 0-100 indicating the plan's completeness and q
       });
 
       if (!dbUser?.trading_plan?.strategies) {
-        return ctx.badRequest('No strategies found');
+        return ctx.badRequest('No strategies found in your trading plan. Add a strategy with entry zones first.');
       }
 
       // Parsiraj zone da dobijemo ActiveZone objekte
@@ -411,7 +411,12 @@ The score should be a number from 0-100 indicating the plan's completeness and q
       const parsed = parseTradingPlan(dbUser, dbUser.trading_plan, accountType as 'demo' | 'real');
 
       if (parsed.zones.length === 0) {
-        return ctx.badRequest('No zones found to validate');
+        // Check if strategies exist but are all inactive or have no zones
+        const activeStrategies = dbUser.trading_plan.strategies.filter((s: any) => s.active !== false);
+        if (activeStrategies.length === 0) {
+          return ctx.badRequest('All your strategies are inactive. Activate at least one strategy with entry zones to validate.');
+        }
+        return ctx.badRequest('No valid entry zones found to validate. Add entry zones to your active strategies first.');
       }
 
       // Filtriraj po strategyId ako je prosleđen
@@ -421,7 +426,7 @@ The score should be a number from 0-100 indicating the plan's completeness and q
       });
 
       if (strategies.length === 0) {
-        return ctx.badRequest('No matching strategies found');
+        return ctx.badRequest('No matching strategies found for the given strategy ID.');
       }
 
       // Pokreni validaciju (asinhrono — ne čekamo)
@@ -443,6 +448,19 @@ The score should be a number from 0-100 indicating the plan's completeness and q
       // Vrati ažuriranu strategiju nakon validacije
       const updatedUser = await strapi.db.query('plugin::users-permissions.user').findOne({
         where: { id: numericId }
+      });
+
+      // ============================================
+      // OSVEŽI ZONE U PRICE ENGINE-U (fire-and-forget)
+      // ============================================
+      // LLM je možda ažurirao zone u bazi (autoUpdateZones)
+      // ili dodao aiZoneAnalysis. Bez ovoga, PriceEngine
+      // ne zna za nove zone i ne prati ih na WebSocket-u.
+      // Radi se fire-and-forget da ne blokiramo HTTP response
+      // i da izbegnemo WebSocket reconnect delay koji bi mogao
+      // da izazove timeout na front-endu.
+      refreshZonesAfterSave(strapi, numericId).catch((err: any) => {
+        strapi.log.warn(`[TradingPlan] Zone refresh after validation failed: ${err.message}`);
       });
 
       return {

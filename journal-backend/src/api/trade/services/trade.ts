@@ -16,6 +16,9 @@ const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
  */
 async function authenticate(strapi, credentials, baseUrl) {
     try {
+        // Acquire rate limit token before auth call
+        await capitalRateLimiter.acquire(15000);
+        
         const response = await axios.post(`${baseUrl}/session`, {
             identifier: credentials.identifier,
             password: credentials.password
@@ -23,7 +26,8 @@ async function authenticate(strapi, credentials, baseUrl) {
             headers: {
                 'X-CAP-API-KEY': credentials.apiKey,
                 'Content-Type': 'application/json'
-            }
+            },
+            timeout: 10000 // 10s timeout to prevent hanging
         });
 
         return {
@@ -31,8 +35,9 @@ async function authenticate(strapi, credentials, baseUrl) {
             cstToken: response.headers['cst']
         };
     } catch (error) {
-        strapi.log.error('Authentication failed:', error.response?.data || error.message);
-        throw new Error('Authentication failed');
+        const errorDetail = error.response?.data?.errorCode || error.message || 'Unknown error';
+        strapi.log.warn(`Authentication failed for ${baseUrl}: ${errorDetail}`);
+        throw new Error('Authentication failed for this environment');
     }
 }
 
@@ -128,7 +133,7 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             try {
                 await this.syncFromEnvironment(user, credentials, env.type, env.baseUrl);
             } catch (envError) {
-                strapi.log.error(`Failed to sync ${env.type} trades for ${user.username}: ${envError.message}`);
+                strapi.log.warn(`Could not sync ${env.type} trades for ${user.username}: ${envError.message}. This is normal if the account is not registered on the ${env.type} environment.`);
             }
         }
     },
@@ -156,16 +161,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         const transactions = resTransactions.data.transactions || [];
         strapi.log.info(`Fetched ${transactions.length} ${accountType} transactions for ${user.username}`);
 
-        // Important: Also fetch open positions to check which AI Monitor/AI Trader trades
-        // are still open on Capital.com. We'll use this to detect if a position has been
-        // closed by SL, TP, or manual close outside our system.
+        // Fetch open positions (rate-limited separately)
         let openPositionIds = new Set<string>();
         try {
-            // ⚠️ Rate-limited API call
-            await capitalRateLimiter.acquire();
+            await capitalRateLimiter.acquire(15000);
             const positionsRes = await apiClient.get('/positions');
             const positions = positionsRes.data.positions || [];
-            // Capital.com returns position.dealId as the unique identifier
             for (const p of positions) {
                 if (p.position?.dealId) {
                     openPositionIds.add(p.position.dealId);
@@ -340,14 +341,13 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 try {
                     let allActivities = [];
                     let toDateWindow = new Date((transDate || new Date()).getTime() + 1 * 60 * 60 * 1000);
-                    const maxDaysBack = 30;
+                    const maxDaysBack = 14; // Reduced from 30 to limit API calls
 
                     for (let i = 0; i < maxDaysBack; i++) {
                         const fromDateWindow = new Date(toDateWindow.getTime() - 24 * 60 * 60 * 1000);
 
                         try {
-                            // ⚠️ Rate-limited API call (acquire token before each activity fetch)
-                            await capitalRateLimiter.acquire();
+                            await capitalRateLimiter.acquire(15000);
                             const activityRes = await apiClient.get('/history/activity', {
                                 params: {
                                     from: formatDate(fromDateWindow),
@@ -477,14 +477,13 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             try {
                 let allActivities = [];
                 let toDateWindow = new Date(transDate.getTime() + 1 * 60 * 60 * 1000); 
-                const maxDaysBack = 30;
+                const maxDaysBack = 14; // Reduced from 30
 
                 for (let i = 0; i < maxDaysBack; i++) {
                     const fromDateWindow = new Date(toDateWindow.getTime() - 24 * 60 * 60 * 1000);
                     
                     try {
-                        // ⚠️ Rate-limited API call (acquire token before each activity fetch)
-                        await capitalRateLimiter.acquire();
+                        await capitalRateLimiter.acquire(15000);
                         const activityRes = await apiClient.get('/history/activity', {
                             params: {
                                 from: formatDate(fromDateWindow),
