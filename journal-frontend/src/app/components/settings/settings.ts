@@ -22,6 +22,8 @@ export class Settings implements OnInit {
   
   // Super admin / owner check
   isOwner: boolean = false;
+  /** Whether user has AI Trader page access (owner always has it) */
+  hasAiTraderAccess: boolean = false;
 
   // Broker Settings
   trading_provider: string = 'None';
@@ -56,6 +58,7 @@ export class Settings implements OnInit {
     pairs: [],
     timeframe: '15m',
     soundEnabled: true,
+    autoExecute: true,
   };
 
   // Pair management
@@ -108,11 +111,18 @@ export class Settings implements OnInit {
 
   ngOnInit() {
     this.isOwner = this.authService.isOwner();
+    this.hasAiTraderAccess = this.authService.hasAiTraderAccess();
     this.loadUserProfile();
     this.loadMonitorSettings();
     this.loadAvailablePairs();
     this.themeMode = this.themeService.currentMode;
     this.updateIsDark();
+
+    // Listen for AI Trader access changes (e.g., when owner toggles it)
+    this.authService.aiTraderAccess$.subscribe(hasAccess => {
+      this.hasAiTraderAccess = hasAccess;
+      this.cdr.detectChanges();
+    });
 
     // Debounced search for pair picker
     this.pairSearchSubject.pipe(
@@ -164,6 +174,7 @@ export class Settings implements OnInit {
           next: (config) => {
             // Update owner flag from ai-config response
             this.isOwner = this.authService.isOwner();
+            this.hasAiTraderAccess = this.authService.hasAiTraderAccess();
             this.hasAiApiKey = config.hasApiKey;
             this.ai_provider = config.provider || this.ai_provider;
             // Update placeholder to show if key is already stored
@@ -203,7 +214,23 @@ export class Settings implements OnInit {
   loadMonitorSettings() {
     this.aiMonitorService.getSettings().subscribe({
       next: (response: { data: MonitorSettings }) => {
-        this.monitorSettings = response.data;
+        this.monitorSettings = {
+          ...response.data,
+          autoExecute: this.monitorSettings.autoExecute, // keep existing until user profile loads
+        };
+      },
+      error: () => {
+        // Use defaults
+      },
+    });
+
+    // Also load autoExecute from user profile
+    this.authService.getCurrentUser().subscribe({
+      next: (user) => {
+        if (user.ai_monitor_auto_execute !== undefined) {
+          this.monitorSettings.autoExecute = user.ai_monitor_auto_execute;
+        }
+        this.cdr.detectChanges();
       },
       error: () => {
         // Use defaults
@@ -380,17 +407,18 @@ export class Settings implements OnInit {
     this.saveTradingStatus = 'saving';
     this.cdr.detectChanges();
 
-    // Save AI Trader settings via user profile
+    // Save AI Trader settings + autoExecute via user profile
     const updateData: any = {
       ai_trader_risk_percent: this.traderRiskPercent,
       ai_trader_max_daily_trades: this.traderMaxDailyTrades,
       ai_trader_environment: this.traderEnvironment,
+      ai_monitor_auto_execute: this.monitorSettings.autoExecute,
     };
 
     // Save monitor settings via monitor API
     this.aiMonitorService.updateSettings(this.monitorSettings).subscribe({
       next: () => {
-        // Also save AI Trader settings
+        // Also save AI Trader settings + autoExecute
         this.authService.updateProfile(updateData).subscribe({
           next: () => {
             this.saveTradingStatus = 'success';

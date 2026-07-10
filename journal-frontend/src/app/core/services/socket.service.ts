@@ -42,7 +42,7 @@ export interface TradeAlertEvent {
 
 export interface PriceEngineLogEvent {
   userId: number;
-  phase: 'phase1' | 'phase2' | 'phase3' | 'phase4' | 'session' | 'cooldown';
+  phase: 'phase1' | 'phase2' | 'phase3' | 'phase4' | 'session' | 'cooldown' | 'circuit_breaker';
   status: string;
   pair: string;
   timeframe?: string;

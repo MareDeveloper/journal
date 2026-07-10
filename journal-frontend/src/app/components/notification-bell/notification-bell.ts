@@ -19,6 +19,16 @@ export class NotificationBell implements OnInit, OnDestroy {
   panelOpen = false;
   private subs: Subscription[] = [];
 
+  /** Whether there are any non-auto-executed alerts that can be dismissed */
+  get hasDismissableAlerts(): boolean {
+    return this.pendingAlerts.some(a => !a.isAutoExecuted);
+  }
+
+  /** Count of auto-executed (informational) alerts */
+  get autoExecutedCount(): number {
+    return this.pendingAlerts.filter(a => a.isAutoExecuted).length;
+  }
+
   constructor(
     private monitorService: AiMonitorService,
     private alertService: AiTraderAlertService,
@@ -97,9 +107,12 @@ export class NotificationBell implements OnInit, OnDestroy {
 
   dismissAll() {
     if (this.pendingAlerts.length === 0) return;
-    this.pendingAlerts.forEach(a => {
-      this.monitorService.updateAlert(a.id, 'dismiss').subscribe();
-    });
+    // Only dismiss non-auto-executed alerts — auto-executed are informational
+    this.pendingAlerts
+      .filter(a => !a.isAutoExecuted)
+      .forEach(a => {
+        this.monitorService.updateAlert(a.id, 'dismiss').subscribe();
+      });
     this.monitorService.refreshAlerts();
   }
 

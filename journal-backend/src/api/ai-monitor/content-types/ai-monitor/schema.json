@@ -35,6 +35,8 @@
     "suggestedSize": { "type": "float", "default": 1.0 },
     "riskAmount": { "type": "float", "default": 0 },
     "accountBalance": { "type": "float", "default": 0 },
-    "riskPercent": { "type": "float", "default": 1.0 }
+    "riskPercent": { "type": "float", "default": 1.0 },
+    "isAutoExecuted": { "type": "boolean", "default": false },
+    "executedAt": { "type": "datetime" }
   }
 }

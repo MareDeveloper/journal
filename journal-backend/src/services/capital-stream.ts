@@ -19,6 +19,7 @@ import WebSocket from 'ws';
 import axios from 'axios';
 import { CandleBuilderManager } from './candle-builder';
 import { PriceTick } from './price-engine';
+import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-breaker';
 
 // ================================================
 // TIPOVI
@@ -75,6 +76,12 @@ export class CapitalStream {
     lastConnectionTime: 0,
     lastTickTime: 0,
   };
+
+  /** Spread Circuit Breaker — detektuje abnormalni spread (news events) */
+  private circuitBreaker: SpreadCircuitBreaker | null = null;
+
+  /** Da li je spread breaker upravo aktivirao (za logovanje bez dupliranja) */
+  private lastBrokenLogged: Map<string, number> = new Map();
 
   private candleManager: CandleBuilderManager | null = null;
 
@@ -191,6 +198,15 @@ export class CapitalStream {
 
   setCandleManager(manager: CandleBuilderManager): void {
     this.candleManager = manager;
+  }
+
+  /**
+   * Poveži SpreadCircuitBreaker sa stream-om.
+   * Ako nije pozvano, breaker se ne primenjuje (fallback behavior).
+   */
+  setCircuitBreaker(breaker: SpreadCircuitBreaker): void {
+    this.circuitBreaker = breaker;
+    this.log('info', 'SpreadCircuitBreaker attached to CapitalStream');
   }
 
   // ================================================
@@ -547,6 +563,11 @@ export class CapitalStream {
   /**
    * Handle quote (price tick) updates.
    * Format: { "status": "OK", "destination": "quote", "payload": { "epic": "...", "bid": ..., "ofr": ..., "timestamp": ... } }
+   *
+   * Spread Circuit Breaker integracija:
+   *   Pre nego što tick stigne do PriceEngine-a, proveravamo da li je spread
+   *   abnormalan (news event). Ako jeste, tick se tiho ispušta — nikad ne stiže
+   *   do processTick(), Phase 1-4, LLM-a ili trade execution-a.
    */
   private handlePriceUpdateMessage(msg: any): void {
     const payload = msg.payload || {};
@@ -564,6 +585,36 @@ export class CapitalStream {
       this.log('warn', 'Price update for ' + epic + ' missing bid/offer');
       return;
     }
+
+    // ================================================
+    // SPREAD CIRCUIT BREAKER — prva linija odbrane
+    // ================================================
+    // Ažuriramo breaker sa svakim tick-om. Ako je breaker aktivan,
+    // ovaj tick se tiho ispušta — nikad ne stiže do PriceEngine-a.
+    if (this.circuitBreaker) {
+      const status = this.circuitBreaker.update(epic, bid, offer);
+
+      if (status.isBroken) {
+        // Loguj samo jednom u 5 sekundi da ne zatrpamo log
+        const lastLog = this.lastBrokenLogged.get(epic) || 0;
+        if (Date.now() - lastLog > 5000) {
+          this.log('warn',
+            `🔒 SpreadBreaker ACTIVE for ${epic}: ` +
+            `spread=${status.currentSpread.toFixed(5)} ` +
+            `baseline=${status.baselineSpread.toFixed(5)} ` +
+            `(${status.ratio.toFixed(1)}×). Tick DROPPED. ` +
+            `Auto-reset in ${Math.max(1, Math.round((status.autoResetAt - Date.now()) / 60000))}min`
+          );
+          this.lastBrokenLogged.set(epic, Date.now());
+        }
+
+        // Tick se tiho ispušta — ne šaljemo ga dalje
+        return;
+      }
+    }
+    // ================================================
+    // KRAJ CIRCUIT BREAKER
+    // ================================================
 
     const timestamp = payload.timestamp || Date.now();
 

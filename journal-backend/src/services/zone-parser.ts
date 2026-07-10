@@ -201,7 +201,10 @@ export function parseTradingPlan(
   const globalPairs: string[] = userObj?.ai_monitor_pairs || [];
   const globalTimeframe: string = userObj?.ai_monitor_timeframe || '15m';
   const globalRiskPercent: number = userObj?.risk_percent || 1.0;
-  const globalAutoExecute: boolean = userObj?.ai_monitor_enabled !== false;
+  // autoExecute se sada kontroliše preko posebnog toggle-a u Trading Settings:
+  // userObj?.ai_monitor_auto_execute — ako true, PE izvršava odmah bez čekanja
+  // ako false, PE samo šalje notifikaciju, korisnik mora ručno da izvrši
+  const globalAutoExecute: boolean = userObj?.ai_monitor_auto_execute !== false;
 
   if (!tradingPlan || !tradingPlan.strategies || tradingPlan.strategies.length === 0) {
     // User has no strategies — no zones to monitor.
@@ -236,7 +239,7 @@ export function parseTradingPlan(
  *   - ai_monitor_pairs (parovi za monitoring)
  *   - ai_monitor_timeframe (vremenski okvir)
  *   - risk_percent (procenat rizika)
- *   - ai_monitor_enabled (auto execute)
+ *   - ai_monitor_auto_execute (auto execute toggle)
  */
 interface GlobalSettings {
   globalPairs: string[];

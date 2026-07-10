@@ -10,6 +10,7 @@ export interface MonitorSettings {
   pairs: string[];
   timeframe: string;
   soundEnabled: boolean;
+  autoExecute: boolean;
 }
 
 export interface MonitorAlert {
@@ -29,6 +30,8 @@ export interface MonitorAlert {
   riskAmount?: number;
   accountBalance?: number;
   riskPercent?: number;
+  /** True when the trade was auto-executed by the Price Engine — notification is informational only */
+  isAutoExecuted?: boolean;
 }
 
 export interface AlertsResponse {

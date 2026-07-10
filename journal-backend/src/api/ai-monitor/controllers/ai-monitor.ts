@@ -66,19 +66,39 @@ export default ({ strapi }: { strapi: any }) => ({
       orderBy: { createdAt: 'desc' },
     });
 
+    // Also include recently auto-executed alerts (last 5 minutes) so they show
+    // as informational notifications in the bell without action buttons.
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const recentAutoExecuted = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
+      where: {
+        user: userId,
+        status: 'executed',
+        isAutoExecuted: true,
+        executedAt: { $gte: fiveMinAgo },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
     const history = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
       where: { user: userId, status: { $in: ['executed', 'dismissed', 'expired'] } },
       orderBy: { createdAt: 'desc' },
       limit: 50,
     });
 
-    const pendingAlerts = (pending || []).map(formatAlert);
+    // Merge pending + recent auto-executed — auto-executed are informational only
+    const allActiveAlerts = [
+      ...(pending || []).map(formatAlert),
+      ...(recentAutoExecuted || []).map(formatAlert),
+    ];
+
+    // Count only non-auto-executed as "unread" (actionable)
+    const actionableCount = allActiveAlerts.filter(a => !a.isAutoExecuted).length;
 
     return {
       data: {
-        pending: pendingAlerts,
+        pending: allActiveAlerts,
         history: (history || []).map(formatAlert),
-        unreadCount: pendingAlerts.length,
+        unreadCount: actionableCount,
       },
     };
   },
@@ -227,5 +247,6 @@ function formatAlert(alert: any) {
     riskAmount: alert.riskAmount || 0,
     accountBalance: alert.accountBalance || 0,
     riskPercent: alert.riskPercent || 1.0,
+    isAutoExecuted: alert.isAutoExecuted || false,
   };
 }

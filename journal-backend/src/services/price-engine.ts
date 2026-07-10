@@ -27,6 +27,7 @@ import {
   formatZonesForLog,
 } from './zone-parser';
 import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
+import { SpreadCircuitBreaker, getSpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
 
 // ================================================
 // TIPOVI
@@ -108,6 +109,9 @@ export class PriceEngine {
   private lastLLMCheck: Map<string, number> = new Map();
   private readonly LLM_COOLDOWN_MS = 15 * 60 * 1000; // 15 minuta
 
+  /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
+  public circuitBreaker: SpreadCircuitBreaker | null = null;
+
   /** Da li je poll ciklus trenutno u toku — sprečava preklapanje */
   private isPollingInProgress: boolean = false;
 
@@ -167,6 +171,46 @@ export class PriceEngine {
       // jer se svi DB query-ji za AI config obave odmah na startupu, a ne u toku poll ciklusa
       await this.preloadAiConfigCache();
 
+      // ============================================
+      // INICIJALIZUJ SPREAD CIRCUIT BREAKER
+      // ============================================
+      // Ovo je prva linija odbrane protiv news eventa (NFP, CPI).
+      // Breaker detektuje abnormalni spread (3x+ od normalnog) i tiho ispušta
+      // sve tick-ove dok se spread ne normalizuje.
+      //
+      // Konfiguracija:
+      //   - triggerRatio: 3.0  (aktivira se na 3x normal spread)
+      //   - recoveryRatio: 1.5 (resetuje se tek kada spread padne ispod 1.5x)
+      //   - autoResetMs: 10min (maksimalno trajanje blokade)
+      const circuitBreaker = initializeSpreadCircuitBreaker({
+        triggerRatio: 3.0,
+        recoveryRatio: 1.5,
+        autoResetMs: 10 * 60 * 1000,
+        minTicksForBaseline: 20,
+        stableTicksRequired: 10,
+      });
+      circuitBreaker.setLogger((level, msg) => {
+        switch (level) {
+          case 'error': this.strapi.log.error(msg); break;
+          case 'warn':  this.strapi.log.warn(msg); break;
+          case 'info':  this.strapi.log.info(msg); break;
+          case 'debug': this.strapi.log.debug(msg); break;
+        }
+      });
+      circuitBreaker.setOnBreakerChange((epic, status) => {
+        this.emitSocketEvent('price-engine:log', {
+          userId: 0,
+          phase: 'circuit_breaker',
+          status: status.isBroken ? 'activated' : 'reset',
+          pair: epic,
+          message: status.isBroken
+            ? `🔒 Circuit Breaker ACTIVE for ${epic}: spread ${status.ratio.toFixed(1)}x normal. Trading frozen.`
+            : `🔓 Circuit Breaker RESET for ${epic}: spread returned to normal.`,
+          timestamp: Date.now(),
+        });
+      });
+      this.circuitBreaker = circuitBreaker;
+
       // Initialize CapitalStream WebSocket for real-time price feeds
       try {
         const { initializeCapitalStream } = require('./capital-stream');
@@ -178,6 +222,12 @@ export class PriceEngine {
 
         if (stream) {
           this.wsStream = stream; // sačuvaj referencu za provere u pollingu
+
+          // Poveži SpreadCircuitBreaker sa CapitalStream-om
+          // Ovo je PRVA linija odbrane: tick se ispušta već u stream-u
+          // pre nego što stigne do PriceEngine.processTick().
+          stream.setCircuitBreaker(circuitBreaker);
+
           this.strapi.log.info('[PriceEngine] ✅ WebSocket connection established');
           // Subscribe to all tracked EPICs
           const epics = Array.from(this.activeZones.keys());
@@ -571,6 +621,24 @@ export class PriceEngine {
    */
   private async processTick(tick: PriceTick): Promise<void> {
     this.stats.totalTicks++;
+
+    // ============================================
+    // SPREAD CIRCUIT BREAKER — druga linija odbrane
+    // ============================================
+    // Ovo je redundantna zaštita za slučajeve gde tick stigne u PriceEngine
+    // mimo CapitalStream filtera (npr. REST polling).
+    //
+    // Ako je breaker aktivan za ovaj epic, tick se tiho ispušta.
+    // Breaker ažuriramo sa svakim tick-om da baseline ne bi stagnirao.
+    if (this.circuitBreaker) {
+      this.circuitBreaker.update(tick.epic, tick.bid, tick.ask);
+      if (this.circuitBreaker.isCircuitBroken(tick.epic)) {
+        return; // Tick se tiho ispušta
+      }
+    }
+    // ================================================
+    // KRAJ CIRCUIT BREAKER
+    // ================================================
 
     // Pronađi zone koje odgovaraju ovom epic-u
     const zones = this.activeZones.get(tick.epic);
@@ -1631,6 +1699,8 @@ If NO, explain which rule is not satisfied.`;
       riskRewardRatio: rrMultiplier,
       rrSource: rrSource,
       publishedAt: new Date(),
+      // Mark as auto-executed so the frontend shows it as informational (no buttons)
+      isAutoExecuted: zone.autoExecute === true,
     };
 
     let alertId: number | null = null;
@@ -1666,7 +1736,8 @@ If NO, explain which rule is not satisfied.`;
 
     // ============================================
     // 3. Ako je autoExecute=true, odmah izvrši trade
-    //    (bez čekanja 60s — PE odmah aktivira trejd)
+    //    (bez čekanja — PE odmah aktivira trejd)
+    //    autoExecute se kontroliše preko Trading Settings → Auto Execute Toggle
     // ============================================
     if (zone.autoExecute && alertId) {
       this.strapi.log.info(
@@ -1737,7 +1808,7 @@ If NO, explain which rule is not satisfied.`;
         });
       }
     } else if (alertId) {
-      // Samo emit event — korisnik će ručno odlučiti
+      // Samo emit event — korisnik će ručno odlučiti (autoExecute je false)
       this.emitSocketEvent('trade:alert', {
         type: 'pending_review',
         alertId,
@@ -2172,6 +2243,7 @@ If NO, explain which rule is not satisfied.`;
       activeUsers: this.countUsers(),
       trackedEpics: Array.from(this.activeZones.keys()),
       candleBuilders: this.candleManager.getStats(),
+      circuitBreaker: this.circuitBreaker ? this.circuitBreaker.getStats() : null,
       isActive: this.isActive,
       config: this.config,
     };

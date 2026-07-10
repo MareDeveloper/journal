@@ -136,6 +136,44 @@
   }
 }
 
+.alert-auto-badge {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 0.6rem;
+  font-weight: 700;
+  color: var(--accent, #6366f1);
+  background: var(--accent-light, #eef2ff);
+  padding: 2px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  margin-top: 2px;
+  text-transform: uppercase;
+
+  i {
+    font-size: 0.55rem;
+  }
+}
+
+.alert-status-badge {
+  font-size: 0.6rem;
+  font-weight: 700;
+  color: var(--green, #059669);
+  background: var(--green-light, #d1fae5);
+  padding: 1px 5px;
+  border-radius: 4px;
+  margin-left: auto;
+  text-transform: uppercase;
+}
+
+.auto-info-text {
+  display: block;
+  text-align: center;
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+  opacity: 0.7;
+}
+
 .alert-direction {
   font-size: 0.65rem;
   font-weight: 800;

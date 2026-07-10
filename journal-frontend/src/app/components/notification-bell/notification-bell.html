@@ -22,7 +22,15 @@
     </div>
 
     <div class="alerts-list" *ngIf="pendingAlerts.length > 0; else noAlerts">
-      <div class="alert-item clickable" *ngFor="let alert of pendingAlerts" (click)="openAlert(alert)">
+      <div class="alert-item" [class.clickable]="!alert.isAutoExecuted" *ngFor="let alert of pendingAlerts"
+           (click)="!alert.isAutoExecuted && openAlert(alert)">
+        
+        <!-- Auto-executed badge -->
+        <div class="alert-auto-badge" *ngIf="alert.isAutoExecuted" title="Trade was automatically executed">
+          <i class="fa-solid fa-robot"></i>
+          <span>Auto</span>
+        </div>
+
         <div class="alert-direction" [class.buy]="alert.direction === 'BUY'" [class.sell]="alert.direction === 'SELL'">
           {{ alert.direction }}
         </div>
@@ -30,6 +38,7 @@
           <div class="alert-header">
             <span class="alert-pair">{{ alert.pair }}</span>
             <span class="alert-timeframe">{{ alert.timeframe }}</span>
+            <span class="alert-status-badge" *ngIf="alert.isAutoExecuted">Executed</span>
           </div>
           <div class="alert-details">
             <span *ngIf="alert.entryZone">Entry: {{ alert.entryZone }}</span>
@@ -38,7 +47,8 @@
           </div>
           <p class="alert-reasoning">{{ alert.reasoning }}</p>
         </div>
-        <button class="dismiss-btn" (click)="dismiss($event, alert)" title="Dismiss">&times;</button>
+        <!-- Only show dismiss button for non-auto-executed alerts -->
+        <button class="dismiss-btn" *ngIf="!alert.isAutoExecuted" (click)="dismiss($event, alert)" title="Dismiss">&times;</button>
       </div>
     </div>
 
@@ -52,7 +62,11 @@
     </ng-template>
 
     <div class="panel-footer" *ngIf="pendingAlerts.length > 0">
-      <button class="dismiss-all-btn" (click)="dismissAll()">Dismiss All</button>
+      <!-- Only show Dismiss All if there are non-auto-executed alerts to dismiss -->
+      <button class="dismiss-all-btn" *ngIf="hasDismissableAlerts" (click)="dismissAll()">Dismiss All</button>
+      <span class="auto-info-text" *ngIf="autoExecutedCount > 0">
+        {{ autoExecutedCount }} auto-executed — informational only
+      </span>
     </div>
   </div>
 </div>

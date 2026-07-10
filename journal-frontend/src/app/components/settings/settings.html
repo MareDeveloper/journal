@@ -128,7 +128,7 @@
                 <div class="setting-divider"></div>
 
                 <h2 class="section-title">User Permissions</h2>
-                <p class="section-desc">Manage which users have AI Monitor auto-execute and AI Trader page access. Auto-execute will automatically execute a trade if the user doesn't respond to an alert within 1 minute. AI Trader access grants the user the ability to use the AI Trader page.</p>
+                <p class="section-desc">Manage which users have AI Trader page access. Granting access allows users to use the AI Trader page for manual trade execution and analysis.</p>
 
                 <div class="setting-group">
                     <div class="input-row">
@@ -148,7 +148,6 @@
                                 <tr>
                                     <th>User</th>
                                     <th>Email</th>
-                                    <th>Auto-Execute</th>
                                     <th>AI Trader Access</th>
                                 </tr>
                             </thead>
@@ -156,14 +155,6 @@
                                 <tr *ngFor="let user of paginatedUsers">
                                     <td class="user-cell-username">{{ user.username || 'N/A' }}</td>
                                     <td class="user-cell-email">{{ user.email }}</td>
-                                    <td class="user-cell-toggle">
-                                        <label class="toggle-switch">
-                                            <input type="checkbox" 
-                                                   [checked]="isAutoExecuteEnabled(user)"
-                                                   (change)="toggleUserAutoExecute(user, $event)">
-                                            <span class="slider"></span>
-                                        </label>
-                                    </td>
                                     <td class="user-cell-toggle">
                                         <label class="toggle-switch">
                                             <input type="checkbox" 
@@ -221,6 +212,24 @@
                             <option value="real">Real</option>
                         </select>
                         <p class="input-hint">Choose which Capital.com account to use for AI Trader execution.</p>
+                    </div>
+                </div>
+
+                <div class="setting-divider"></div>
+
+                <h3 class="subsection-title" *ngIf="hasAiTraderAccess">Price Engine Auto-Execute</h3>
+                <p class="section-desc" *ngIf="hasAiTraderAccess">Control how the Price Engine handles confirmed trade setups. When enabled, the engine executes the trade immediately without waiting for your confirmation. When disabled, you'll receive a notification and must click "Execute" to place the trade.</p>
+
+                <div class="setting-group" *ngIf="hasAiTraderAccess">
+                    <div class="setting-row">
+                        <div class="setting-info">
+                            <p class="setting-label">Auto Execute Trades</p>
+                            <p class="setting-desc">When ON: PE executes trades instantly on LLM confirmation.<br>When OFF: PE sends notification, you click Execute to trade.</p>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" [(ngModel)]="monitorSettings.autoExecute">
+                            <span class="slider"></span>
+                        </label>
                     </div>
                 </div>
 
