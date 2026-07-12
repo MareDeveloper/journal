@@ -88,13 +88,12 @@ async function fetchCandles(
  * Map a pair string (e.g. "EUR/USD", "XAU/USD") to Capital.com epic (e.g. "EURUSD", "GOLD")
  */
 function mapPairToEpic(pair: string): string {
-  const pairToEpic: Record<string, string> = {
-    'EUR/USD': 'EURUSD',
-    'GBP/USD': 'GBPUSD',
-    'XAU/USD': 'GOLD',
-    'USD/JPY': 'USDJPY',
-  };
-  return pairToEpic[pair] || pair.replace('/', '');
+  // Specijalni slucajevi: XAU/USD -> GOLD, XAG/USD -> SILVER
+  const normalized = pair.trim().toUpperCase().replace(' ', '');
+  if (normalized === 'XAU/USD' || normalized === 'XAUUSD' || normalized === 'GOLD') return 'GOLD';
+  if (normalized === 'XAG/USD' || normalized === 'XAGUSD' || normalized === 'SILVER') return 'SILVER';
+  // Za sve ostale: ukloni slash (npr. "EUR/USD" -> "EURUSD")
+  return normalized.replace('/', '');
 }
 
 /**

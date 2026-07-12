@@ -514,6 +514,9 @@ export interface ApiAiMonitorAiMonitor extends Struct.CollectionTypeSchema {
     direction: Schema.Attribute.Enumeration<['BUY', 'SELL']> &
       Schema.Attribute.Required;
     entryZone: Schema.Attribute.String & Schema.Attribute.DefaultTo<''>;
+    executedAt: Schema.Attribute.DateTime;
+    isAutoExecuted: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<false>;
     locale: Schema.Attribute.String & Schema.Attribute.Private;
     localizations: Schema.Attribute.Relation<
       'oneToMany',
@@ -1170,6 +1173,8 @@ export interface PluginUsersPermissionsUser
     account_type: Schema.Attribute.Enumeration<['demo', 'real', 'all']> &
       Schema.Attribute.DefaultTo<'all'>;
     ai_api_key: Schema.Attribute.String & Schema.Attribute.Private;
+    ai_monitor_auto_execute: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<true>;
     ai_monitor_auto_execute_users: Schema.Attribute.JSON &
       Schema.Attribute.DefaultTo<[]>;
     ai_monitor_enabled: Schema.Attribute.Boolean &

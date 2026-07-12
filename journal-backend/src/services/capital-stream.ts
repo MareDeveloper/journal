@@ -428,21 +428,37 @@ export class CapitalStream {
   }
 
   /**
-   * Heartbeat - šaljemo JSON ping svakih 60 sekundi.
-   * Capital.com ima 10-minutni idle timeout, ali je 60s safer
-   * da sesija ne istekne usled network fluktuacija.
+   * Heartbeat - šaljemo JSON ping svakih 15 sekundi.
+   * Capital.com ima ~20-30 sekundi idle timeout za WebSocket konekcije koje
+   * ne primaju aktivne cene (kada nema open positions ili subscribed EPICs).
+   * Ako je heartbeat prespor (npr. 60s), server zatvara konekciju sa code 1006
+   * (Abnormal Closure) što dovodi do reconnect loop-a.
+   * 15s interval osigurava da uvek pošaljemo pre nego što server istekne.
    */
   private startHeartbeat(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
     }
+    // Send every 15 seconds — shorter than Capital.com's idle timeout (~20-30s)
     this.heartbeatTimer = setInterval(() => {
       this.sendHeartbeat();
-    }, 60 * 1000); // ping every 60 seconds to prevent idle disconnect
+    }, 15 * 1000);
   }
 
   private sendHeartbeat(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+    // Skip heartbeat if we're actively receiving price data for subscribed EPICs
+    // Capital.com keeps the connection alive when prices are streaming.
+    // Only send heartbeat when there are no active subscriptions (idle connection).
+    if (this.subscribedEpics.size > 0 && this.stats.lastTickTime > 0) {
+      const timeSinceLastTick = Date.now() - this.stats.lastTickTime;
+      // If we received a tick in the last 30 seconds, skip heartbeat
+      if (timeSinceLastTick < 30000) {
+        return;
+      }
+    }
+
     try {
       // Capital.com NE podržava { type: 'ping' } poruke — čak ni sa cst/securityToken.
       // To uzrokuje BAD_REQUEST i može dovesti do prekida sesije od strane servera.

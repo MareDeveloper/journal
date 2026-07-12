@@ -293,6 +293,12 @@ export function createClient(auth: CapitalAuth, environment: 'demo' | 'real') {
  * ⚠️ RATE LIMITED: acquires a global token before each API call.
  * This prevents flooding Capital.com with concurrent requests
  * which would invalidate the WebSocket session tokens.
+ * 
+ * NOTE: When Capital.com returns 401 due to rate limiting (too many concurrent
+ * requests), refreshing auth doesn't help directly — the session is invalidated
+ * server-side. The retry with fresh auth gives us a new session, but the root
+ * cause (concurrent requests) must be addressed by callers (e.g., avoid Promise.all
+ * with multiple executeWithRetry calls).
  */
 export async function executeWithRetry<T>(
   strapi: any,
@@ -310,8 +316,11 @@ export async function executeWithRetry<T>(
   try {
     return await fn(client);
   } catch (error: any) {
+    // If it's a 401 and we haven't retried yet, refresh auth and try once more
     if (error?.response?.status === 401 && !retried) {
       strapi.log.warn(`[Capital] 401 on ${label} — refreshing auth and retrying...`);
+      // Small delay to let the rate limiter settle and avoid immediate re-collision
+      await new Promise(resolve => setTimeout(resolve, 500));
       const auth = await refreshAuth(strapi, userId, environment);
       const freshClient = createClient(auth, environment);
       // Acquire another token for the retry

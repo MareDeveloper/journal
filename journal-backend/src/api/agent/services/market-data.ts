@@ -59,9 +59,11 @@ interface MarketContext {
   highVolumeCandles: { price: number; volume: number; direction: 'BULLISH' | 'BEARISH' }[];
 }
 
-// ===== Instrument EPIC Mapping =====
-// EPIC codes discovered via GET /markets?searchTerm=
-// Capital.com uses short EPIC codes (not CS.D.* format for demo accounts)
+// ===== Instrument EPIC Cache =====
+// This is a runtime cache — NOT a hardcoded whitelist or filter.
+// EPICs are discovered at runtime via resolveEpic() which searches Capital.com.
+// When found, they are cached here to avoid redundant API lookups.
+// The initial entries below are just commonly used pairs to skip the first lookup.
 const INSTRUMENT_EPICS: Record<string, string> = {
   'EUR/USD': 'EURUSD',
   'GBP/USD': 'GBPUSD',
@@ -118,6 +120,20 @@ export async function resolveEpic(
     // Fallback: try removing slash
     return pairName.replace('/', '');
   }
+}
+
+/**
+ * Reverse lookup: given an EPIC (e.g. "EURUSD"), return the pair name (e.g. "EUR/USD").
+ * Searches the runtime INSTRUMENT_EPICS cache — returns undefined if not found.
+ * This cache grows dynamically as resolveEpic() discovers new pairs at runtime.
+ */
+export function resolveEpicByPairName(epic: string): string | undefined {
+  for (const [pairName, cachedEpic] of Object.entries(INSTRUMENT_EPICS)) {
+    if (cachedEpic.toUpperCase() === epic.toUpperCase()) {
+      return pairName;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -511,10 +527,12 @@ export async function getMarketContext(
   else candleCount = 168; // 7 days of hourly data
 
   // Fetch price and candles with 401 retry
-  const [price, candles] = await Promise.all([
-    executeWithRetry(strapi, userId, environment, `price/${epic}`, (client) => fetchPrice(client, epic)),
-    executeWithRetry(strapi, userId, environment, `candles/${epic}`, (client) => fetchCandles(client, epic, resolution, candleCount)),
-  ]);
+  // NOTE: Sequentially, not parallel — Capital.com invalidates session tokens
+  // when too many concurrent REST API calls are made (>3 req/s), causing 401 errors.
+  // Running them sequentially ensures we stay within the rate limit and protects
+  // the WebSocket stream from being disconnected.
+  const price = await executeWithRetry(strapi, userId, environment, `price/${epic}`, (client) => fetchPrice(client, epic));
+  const candles = await executeWithRetry(strapi, userId, environment, `candles/${epic}`, (client) => fetchCandles(client, epic, resolution, candleCount));
 
   if (candles.length === 0) {
     throw new Error(`No candle data available for ${pair}`);

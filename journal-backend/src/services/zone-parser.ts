@@ -159,15 +159,13 @@ export interface ZoneParseResult {
 /**
  * Mapa epica — konvertuje pair name u Capital.com epic.
  */
-const PAIR_TO_EPIC: Record<string, string> = {
-  'EUR/USD': 'EURUSD',
-  'GBP/USD': 'GBPUSD',
+// Mapa za posebne slucajeve gde se epic NE dobija prostim uklanjanjem slash-a
+// (npr. XAU/USD -> GOLD, XAG/USD -> SILVER)
+const SPECIAL_PAIR_TO_EPIC: Record<string, string> = {
   'XAU/USD': 'GOLD',
-  'USD/JPY': 'USDJPY',
-  'EURUSD': 'EURUSD',
-  'GBPUSD': 'GBPUSD',
+  'XAG/USD': 'SILVER',
   'GOLD': 'GOLD',
-  'USDJPY': 'USDJPY',
+  'SILVER': 'SILVER',
 };
 
 // ================================================
@@ -446,12 +444,22 @@ function parseZoneFromDescription(description: string): { rawMin: number; rawMax
  *   "XAU/USD" / "GOLD"
  */
 function parsePairFromDescription(description: string): string | null {
-  const knownPairs = ['EUR/USD', 'GBP/USD', 'XAU/USD', 'USD/JPY', 'EURUSD', 'GBPUSD', 'GOLD', 'USDJPY'];
+  // Prvo probaj da nadjes standardni "XXX/YYY" format
+  const pairRegex = /\b([A-Z]{3})\/([A-Z]{3})\b/i;
+  const match = description.match(pairRegex);
+  if (match) {
+    return match[0].toUpperCase();
+  }
 
-  for (const pair of knownPairs) {
-    if (description.toUpperCase().includes(pair.toUpperCase())) {
-      return pair;
-    }
+  // Onda probaj epic format (6 karaktera, npr. EURUSD)
+  const epicRegex = /\b([A-Z]{3}[A-Z]{3})\b/i;
+  const epicMatch = description.match(epicRegex);
+  if (epicMatch) {
+    const epic = epicMatch[0].toUpperCase();
+    // Konvertuj u pair format
+    if (epic === 'GOLD') return 'XAU/USD';
+    if (epic === 'SILVER') return 'XAG/USD';
+    return epic.substring(0, 3) + '/' + epic.substring(3);
   }
 
   return null;
@@ -507,25 +515,20 @@ function resolveEpic(pair: string): string | null {
   // Ukloni razmake, pretvori u uppercase
   const normalized = pair.trim().toUpperCase();
 
-  // Direktan lookup
-  if (PAIR_TO_EPIC[normalized]) {
-    return PAIR_TO_EPIC[normalized];
+  // Proveri posebne slucajeve (XAU/USD -> GOLD, XAG/USD -> SILVER)
+  if (SPECIAL_PAIR_TO_EPIC[normalized]) {
+    return SPECIAL_PAIR_TO_EPIC[normalized];
   }
 
-  // Probaj bez slash-a (npr. "EUR/USD" → "EURUSD")
-  const withoutSlash = normalized.replace('/', '');
-  if (PAIR_TO_EPIC[withoutSlash]) {
-    return PAIR_TO_EPIC[withoutSlash];
-  }
-
-  // Ako je već u epic formatu (npr. "EURUSD"), vrati ga
-  const knownEpics = ['EURUSD', 'GBPUSD', 'GOLD', 'USDJPY', 'BTCUSD', 'ETHUSD', 'SILVER'];
-  if (knownEpics.includes(withoutSlash)) {
+  // Za sve ostale: ukloni slash da dobijes epic (npr. "EUR/USD" -> "EURUSD")
+  const withoutSlash = normalized.replace(/\//g, '');
+  if (withoutSlash) {
     return withoutSlash;
   }
 
   return null;
 }
+
 
 /**
  * Normalizuj pair name u format "XXX/YYY".
@@ -539,17 +542,17 @@ function normalizePairName(pair: string): string {
   }
 
   // Konvertuj epic u pair format
-  const epicToPair: Record<string, string> = {
-    'EURUSD': 'EUR/USD',
-    'GBPUSD': 'GBP/USD',
-    'GOLD': 'XAU/USD',
-    'USDJPY': 'USD/JPY',
-    'BTCUSD': 'BTC/USD',
-    'ETHUSD': 'ETH/USD',
-    'SILVER': 'XAG/USD',
-  };
+  // Ako epic nije standardan (npr. GOLD, SILVER), vrati ga kako jeste
+  if (normalized === 'GOLD') return 'XAU/USD';
+  if (normalized === 'SILVER') return 'XAG/USD';
 
-  return epicToPair[normalized] || normalized;
+  // Za sve ostale: pokusaj da umetnes slash pre poslednja 3 karaktera
+  // (npr. "EURUSD" -> "EUR/USD", "BTCUSD" -> "BTC/USD")
+  if (normalized.length >= 6) {
+    return normalized.substring(0, normalized.length - 3) + '/' + normalized.substring(normalized.length - 3);
+  }
+
+  return normalized;
 }
 
 /**

@@ -43,7 +43,7 @@ export class Discipline implements OnInit {
   strategyFormImageId: number | null = null;
 
   // Entry zone fields — multiple zones supported (opciono — ako su prazni, strategija je samo opisna)
-  strategyFormZones: { min: number | null; max: number | null }[] = [];
+  strategyFormZones: { min: string; max: string }[] = [];
 
   // Risk:Reward Ratio (opciono — ako je null/0, PE dinamički računa)
   strategyFormRR: number | null = null;
@@ -222,9 +222,15 @@ export class Discipline implements OnInit {
     this.strategyFormImageId = strategy.imageId || null;
     // Load zones from strategy — if old entryZoneMin/entryZoneMax exist, convert them
     if (strategy.zones && strategy.zones.length > 0) {
-      this.strategyFormZones = strategy.zones.map(z => ({ min: z.min, max: z.max }));
+      this.strategyFormZones = strategy.zones.map(z => ({ 
+        min: z.min !== undefined ? String(z.min) : '', 
+        max: z.max !== undefined ? String(z.max) : '' 
+      }));
     } else if (strategy.entryZoneMin !== undefined && strategy.entryZoneMax !== undefined) {
-      this.strategyFormZones = [{ min: strategy.entryZoneMin, max: strategy.entryZoneMax }];
+      this.strategyFormZones = [{ 
+        min: String(strategy.entryZoneMin), 
+        max: String(strategy.entryZoneMax) 
+      }];
     } else {
       this.strategyFormZones = [];
     }
@@ -375,16 +381,17 @@ export class Discipline implements OnInit {
   // ============================================================
   // MULTI-ZONE SUPPORT
   // ============================================================
-  /** Build clean zones array from form data, filtering out incomplete entries */
   private buildZonesArray(): { min: number; max: number }[] | undefined {
     const zones = this.strategyFormZones
-      .filter(z => z.min !== null && z.max !== null)
-      .map(z => ({ min: z.min!, max: z.max! }));
-    return zones.length > 0 ? zones : undefined;
-  }
+      .filter(z => z.min && z.min.trim() !== '' && z.max && z.max.trim() !== '')
+      .map(z => ({ min: parseFloat(z.min!), max: parseFloat(z.max!) }));
 
+    return zones.length > 0 ? zones : undefined;
+
+  }
+  
   addZone() {
-    this.strategyFormZones.push({ min: null, max: null });
+    this.strategyFormZones.push({ min: "", max: "" });
   }
 
   removeZone(index: number) {

@@ -645,9 +645,46 @@ export class PriceEngine {
     if (!zones || zones.length === 0) return;
 
     // ============================================
+    // DAILY TRADE LIMIT CHECK — pre svih faza
+    // ============================================
+    // Za svaku zonu proveri da li je korisnik već iskoristio dnevni limit
+    // auto-executed trade-ova. Ako jeste, preskačemo sve faze za tog korisnika.
+    // Limit je podešen u Trading Settings (ai_trader_max_daily_trades).
+    // U obzir se uzimaju samo trade-ovi koje je PE auto-executirao danas.
+    const usersToSkip = new Set<number>();
+    for (const zone of zones) {
+      if (usersToSkip.has(zone.userId)) continue;
+      if (zone.autoExecute) {
+        const hasReachedLimit = await this.hasReachedDailyTradeLimit(zone.userId);
+        if (hasReachedLimit) {
+          usersToSkip.add(zone.userId);
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'daily_limit',
+            status: 'reached',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            message: `⏸️ Daily trade limit reached — monitoring paused for today`,
+            timestamp: Date.now(),
+          });
+          this.strapi.log.debug(
+            `[PriceEngine] ⏸️ User ${zone.userId} reached daily trade limit — skipping all zones`
+          );
+        }
+      }
+    }
+    // ================================================
+    // KRAJ DAILY TRADE LIMIT CHECK
+    // ================================================
+
+    // ============================================
     // FAZA 1: Da li je cena u aktivnoj zoni?
     // ============================================
     for (const zone of zones) {
+      // Skip if user reached daily limit
+      if (usersToSkip.has(zone.userId)) continue;
+
+
       const { inZone, midPrice } = isPriceInZone(tick.bid, tick.ask, zone);
 
       if (!inZone) {
@@ -2130,6 +2167,63 @@ If NO, explain which rule is not satisfied.`;
   // ================================================
   // POMOĆNE FUNKCIJE
   // ================================================
+
+  /**
+   * Proveri da li je korisnik već iskoristio dnevni limit auto-executed trade-ova.
+   *
+   * Računa sve auto-executed trade-ove (ai-monitor alerti sa statusom 'executed'
+   * i isAutoExecuted=true) kreirane danas (od ponoći u lokalnoj vremenskoj zoni).
+   *
+   * Limit se čuva u user polju `ai_trader_max_daily_trades` (Trading Settings).
+   * Ako limit nije postavljen ili je 0, smatra se da nema ograničenja.
+   */
+  private async hasReachedDailyTradeLimit(userId: number): Promise<boolean> {
+    try {
+      // Dobavi korisnika i njegov dnevni limit
+      const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: userId },
+      });
+
+      if (!user) return false;
+
+      const maxDailyTrades = user.ai_trader_max_daily_trades;
+      // Ako limit nije postavljen ili je 0 → nema ograničenja
+      if (!maxDailyTrades || maxDailyTrades <= 0) return false;
+
+      // Izračunaj početak dana (ponoć) u lokalnoj vremenskoj zoni
+      const now = new Date();
+      const startOfDay = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+        0, 0, 0, 0
+      );
+
+      // Prebroji auto-executed trade-ove od ponoći
+      const todayTrades = await this.strapi.db.query('api::ai-monitor.ai-monitor').count({
+        where: {
+          user: userId,
+          status: 'executed',
+          isAutoExecuted: true,
+          executedAt: { $gte: startOfDay.toISOString() },
+        },
+      });
+
+      if (todayTrades >= maxDailyTrades) {
+        if (todayTrades === maxDailyTrades) {
+          this.strapi.log.info(
+            `[PriceEngine] ⏸️ User ${userId}: daily trade limit reached (${todayTrades}/${maxDailyTrades}). Monitoring paused.`
+          );
+        }
+        return true;
+      }
+
+      return false;
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Failed to check daily trade limit for user ${userId}: ${err.message}`);
+      return false; // Fail safe — dozvoli nastavak monitoringa
+    }
+  }
 
   /**
    * Pronađi owner (app owner) korisnika — kešira se posle prvog dohvatanja

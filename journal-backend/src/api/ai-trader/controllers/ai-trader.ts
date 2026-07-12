@@ -1,5 +1,6 @@
 import { getAccountInfo, executeTrade, getOpenPositions, closePosition, modifyPosition, resolveUserId } from '../services/ai-trader';
 import { getAuthenticatedClient } from '../../agent/services/capital-auth';
+import { resolveEpic } from '../../agent/services/market-data';
 
 // Default instrument pairs (shown as fallback if Capital API is unreachable)
 const DEFAULT_PAIRS = [
@@ -131,13 +132,8 @@ export default ({ strapi }) => ({
       // Save the executed trade to the local journal
       // ==========================================
       try {
-        const INSTRUMENT_EPICS: Record<string, string> = {
-          'EUR/USD': 'EURUSD',
-          'GBP/USD': 'GBPUSD',
-          'XAU/USD': 'GOLD',
-          'USD/JPY': 'USDJPY',
-        };
-        const epic = INSTRUMENT_EPICS[pair] || pair;
+        // Resolve EPIC dynamically — same approach as executeTrade()
+        const epic = await resolveEpic(strapi, userId, pair);
 
         // Store positionId in external_id for matching on close.
         // Capital.com's close API returns a different dealReference than
@@ -275,16 +271,19 @@ export default ({ strapi }) => ({
         }
 
         // Strategy 3: Fallback – match by instrument_name + most recent open trade
+        // Capital.com returns instrumentName as the EPIC (e.g. "EURUSD"),
+        // but the journal stores instrument_name as the pair name (e.g. "EUR/USD").
+        // Use the shared reverse-lookup to convert EPIC → pair name.
         if (!matchedTrade && result.instrumentName) {
-          const instrumentName = result.instrumentName;
-          // Map EPIC back to pair name if needed
-          const epicToPair: Record<string, string> = {
-            'EURUSD': 'EUR/USD',
-            'GBPUSD': 'GBP/USD',
-            'GOLD': 'XAU/USD',
-            'USDJPY': 'USD/JPY',
-          };
-          const pairName = epicToPair[instrumentName] || instrumentName;
+          const epic = result.instrumentName;
+          let pairName = epic;
+          try {
+            const { resolveEpicByPairName } = await import('../../agent/services/market-data.js');
+            const resolved = resolveEpicByPairName(epic);
+            if (resolved) pairName = resolved;
+          } catch {
+            // Use EPIC directly as fallback
+          }
           const tradesOnInstrument = await q.findMany({
             where: { owner: userId, status_type: 'open', instrument_name: pairName },
             limit: 1,

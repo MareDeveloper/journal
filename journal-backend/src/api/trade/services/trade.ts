@@ -12,51 +12,6 @@ const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
 
 /**
- * Authenticate with Capital.com using environment-specific URL.
- */
-async function authenticate(strapi, credentials, baseUrl) {
-    try {
-        // Acquire rate limit token before auth call
-        await capitalRateLimiter.acquire(15000);
-        
-        const response = await axios.post(`${baseUrl}/session`, {
-            identifier: credentials.identifier,
-            password: credentials.password
-        }, {
-            headers: {
-                'X-CAP-API-KEY': credentials.apiKey,
-                'Content-Type': 'application/json'
-            },
-            timeout: 10000 // 10s timeout to prevent hanging
-        });
-
-        return {
-            securityToken: response.headers['x-security-token'],
-            cstToken: response.headers['cst']
-        };
-    } catch (error) {
-        const errorDetail = error.response?.data?.errorCode || error.message || 'Unknown error';
-        strapi.log.warn(`Authentication failed for ${baseUrl}: ${errorDetail}`);
-        throw new Error('Authentication failed for this environment');
-    }
-}
-
-/**
- * Create an API client bound to the specific environment URL.
- */
-function createApiClient(auth, credentials, baseUrl) {
-    return axios.create({
-        baseURL: baseUrl,
-        headers: {
-            'X-CAP-API-KEY': credentials.apiKey,
-            'Content-Type': 'application/json',
-            'X-SECURITY-TOKEN': auth.securityToken,
-            'CST': auth.cstToken
-        }
-    });
-}
-
-/**
  * Map Capital API "source" field to human-readable close reason.
  */
 function mapCloseSource(source: string): string {
@@ -67,6 +22,22 @@ function mapCloseSource(source: string): string {
     };
     
     return sourceMap[source] || source;
+}
+
+/**
+ * Get an authenticated API client using the shared auth module.
+ * This reuses the existing auth cache (8h TTL) instead of authenticating
+ * fresh on every sync cycle, reducing API calls and avoiding rate limits.
+ */
+async function getApiClient(strapi: any, user: any, accountType: string, baseUrl: string) {
+    // Use the shared authentication from capital-auth which caches tokens for 8 hours
+    const { getAuthenticatedClient } = await import('../../agent/services/capital-auth.js');
+    const client = await getAuthenticatedClient(strapi, user.id, accountType as 'demo' | 'real');
+    
+    // Override the baseURL to match the sync environment (shared auth works for both)
+    client.defaults.baseURL = baseUrl;
+    
+    return client;
 }
 
 export default factories.createCoreService('api::trade.trade', ({ strapi }) => ({
@@ -131,16 +102,15 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         for (const env of environments) {
             strapi.log.info(`Syncing ${env.type} trades for user: ${user.username}`);
             try {
-                await this.syncFromEnvironment(user, credentials, env.type, env.baseUrl);
+                await this.syncFromEnvironment(user, env.type, env.baseUrl);
             } catch (envError) {
                 strapi.log.warn(`Could not sync ${env.type} trades for ${user.username}: ${envError.message}. This is normal if the account is not registered on the ${env.type} environment.`);
             }
         }
     },
 
-    async syncFromEnvironment(user, credentials, accountType: string, baseUrl: string) {
-        const auth = await authenticate(strapi, credentials, baseUrl);
-        const apiClient = createApiClient(auth, credentials, baseUrl);
+    async syncFromEnvironment(user, accountType: string, baseUrl: string) {
+        const apiClient = await getApiClient(this.strapi, user, accountType, baseUrl);
 
         // Capital.com API only returns transactions within the last 24 hours.
         // We look back 24 hours to match the API's actual data window.

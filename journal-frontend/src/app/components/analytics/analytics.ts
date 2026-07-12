@@ -375,6 +375,20 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
 
     const getData = (trade: any, field: string) => trade[field] ?? trade.attributes?.[field];
 
+    /**
+     * Safely extract numeric P&L from a trade, handling:
+     * - String values with commas (e.g. "1,234.56")
+     * - null/undefined/missing fields
+     * - NaN edge cases
+     */
+    const getPnL = (trade: any): number => {
+      const raw = getData(trade, 'profit_loss');
+      if (raw === null || raw === undefined || raw === '') return NaN;
+      const cleaned = typeof raw === 'string' ? raw.replace(/,/g, '') : String(raw);
+      const num = Number(cleaned);
+      return isNaN(num) ? NaN : num;
+    };
+
     // All trades
     this.totalTradesCount = trades.length;
 
@@ -388,17 +402,17 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     });
     this.dailyTrades = todayTrades.length;
 
-    // Closed trades with profit_loss
+    // Closed trades with a valid numeric profit_loss
     const closedTrades = trades.filter((t) => {
-      const pnl = getData(t, 'profit_loss');
-      return pnl !== null && pnl !== undefined && pnl !== '';
+      const pnl = getPnL(t);
+      return !isNaN(pnl);
     });
 
     // Win rate
     let wins = 0;
     let totalPnL = 0;
     closedTrades.forEach((t) => {
-      const pnl = Number(getData(t, 'profit_loss') || 0);
+      const pnl = getPnL(t);
       totalPnL += pnl;
       if (pnl > 0) wins++;
     });
@@ -419,12 +433,16 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     let trackingCurrent = true;
 
     sortedTrades.forEach((t) => {
-      const pnl = Number(getData(t, 'profit_loss') || 0);
+      const pnl = getPnL(t);
+
+      // Breakeven (pnl === 0) breaks the streak: it's not a win, and
+      // from a discipline perspective it stops the winning run.
       if (pnl > 0) {
         tempWinStreak++;
         if (tempWinStreak > bestWinStreak) bestWinStreak = tempWinStreak;
         if (trackingCurrent) currentWinStreak = tempWinStreak;
-      } else if (pnl < 0) {
+      } else {
+        // Loss (pnl < 0) or breakeven (pnl === 0) — both break the streak
         if (trackingCurrent) {
           currentWinStreak = 0;
           trackingCurrent = false;
@@ -489,19 +507,20 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     const tradeCountBonus = Math.min(this.totalTradesCount * 2, 20); // up to +20 for having many trades
     this.disciplineScore = Math.min(Math.round(winRateScore * 0.4 + adherenceScore * 0.4 + tradeCountBonus), 100);
 
-    // Mentor stats
+    // Mentor stats (uses same sortedTrades and getPnL)
     let currentStreak = 0;
     let bestStreak = 0;
     let tempStreak = 0;
     let trackingCurrentStreak = true;
 
     sortedTrades.forEach((t) => {
-      const pnl = Number(getData(t, 'profit_loss') || 0);
+      const pnl = getPnL(t);
       if (pnl > 0) {
         tempStreak++;
         if (tempStreak > bestStreak) bestStreak = tempStreak;
         if (trackingCurrentStreak) currentStreak = tempStreak;
-      } else if (pnl < 0) {
+      } else {
+        // Loss (pnl < 0) or breakeven (pnl === 0) — both break the streak
         if (trackingCurrentStreak) {
           currentStreak = 0;
           trackingCurrentStreak = false;

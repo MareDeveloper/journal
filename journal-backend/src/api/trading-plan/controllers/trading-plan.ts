@@ -13,39 +13,36 @@ function validateStrategyZones(strategies: any[]): string[] {
     // Validate zones array (new format) or fallback to old entryZoneMin/Max
     if (s.zones !== undefined) {
       if (!Array.isArray(s.zones)) {
-        errors.push(`Strategija "${s.title || 'untitled'}": zones mora biti niz`);
+        errors.push(`Strategy "${s.title || 'untitled'}": zones must be an array`);
         continue;
       }
       if (s.zones.length === 0) {
-        errors.push(`Strategija "${s.title || 'untitled'}": zones ne može biti prazan niz. Izbrišite zones polje ako ne želite zone.`);
+        errors.push(`Strategy "${s.title || 'untitled'}": zones cannot be an empty array. Remove the zones field if you don't want zones.`);
         continue;
       }
       for (let zi = 0; zi < s.zones.length; zi++) {
         const z = s.zones[zi];
         if (!z || typeof z.min !== 'number' || typeof z.max !== 'number') {
-          errors.push(`Strategija "${s.title || 'untitled'}": zona ${zi + 1} mora imati min i max (brojevi)`);
+          errors.push(`Strategy "${s.title || 'untitled'}": zone ${zi + 1} must have min and max (numbers)`);
         }
       }
     } else if (s.entryZoneMin !== undefined || s.entryZoneMax !== undefined) {
       // Old format backward compat
       if (s.entryZoneMin === undefined || s.entryZoneMax === undefined) {
-        errors.push(`Strategija "${s.title || 'untitled'}": morate uneti i entryZoneMin i entryZoneMax`);
+        errors.push(`Strategy "${s.title || 'untitled'}": you must provide both entryZoneMin and entryZoneMax`);
         continue;
       }
       if (typeof s.entryZoneMin !== 'number' || typeof s.entryZoneMax !== 'number') {
-        errors.push(`Strategija "${s.title || 'untitled'}": entryZoneMin i entryZoneMax moraju biti brojevi`);
+        errors.push(`Strategy "${s.title || 'untitled'}": entryZoneMin and entryZoneMax must be numbers`);
         continue;
       }
     }
 
-    // Validiraj pairs
+    // Validate pairs — allow any pairs the user added in Settings
     if (s.pairs && Array.isArray(s.pairs)) {
-      const validPairs = ['EUR/USD', 'GBP/USD', 'XAU/USD', 'USD/JPY'];
       for (const pair of s.pairs) {
-        const normalized = pair.trim().toUpperCase().replace('/', '');
-        const valid = validPairs.some(vp => vp.replace('/', '') === normalized);
-        if (!valid) {
-          errors.push(`Strategija "${s.title || 'untitled'}": nepoznat pair "${pair}". Podržani: ${validPairs.join(', ')}`);
+        if (typeof pair !== 'string' || !pair.trim()) {
+          errors.push(`Strategy "${s.title || 'untitled'}": pair must be a string`);
         }
       }
     }
@@ -54,14 +51,15 @@ function validateStrategyZones(strategies: any[]): string[] {
     if (s.timeframe) {
       const validTimeframes = ['5m', '15m', '1H', '4H', '1D'];
       if (!validTimeframes.includes(s.timeframe)) {
-        errors.push(`Strategija "${s.title || 'untitled'}": nevalidan timeframe "${s.timeframe}". Podržani: ${validTimeframes.join(', ')}`);
+        errors.push(`Strategy "${s.title || 'untitled'}": invalid timeframe "${s.timeframe}". Supported: ${validTimeframes.join(', ')}`);
       }
     }
+
 
     // Validiraj riskPercent
     if (s.riskPercent !== undefined) {
       if (typeof s.riskPercent !== 'number' || s.riskPercent <= 0 || s.riskPercent > 100) {
-        errors.push(`Strategija "${s.title || 'untitled'}": riskPercent mora biti broj između 0.1 i 100`);
+        errors.push(`Strategy "${s.title || 'untitled'}": riskPercent must be a number between 0.1 and 100`);
       }
     }
   }
@@ -169,7 +167,7 @@ export default {
         const validationErrors = validateStrategyZones(strategies);
         if (validationErrors.length > 0) {
           return ctx.badRequest({
-            message: 'Greške u validaciji strategija',
+            message: 'Strategy validation errors',
             errors: validationErrors,
           });
         }

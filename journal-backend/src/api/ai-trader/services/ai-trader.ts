@@ -12,13 +12,11 @@ import {
   getAuthenticatedClient,
 } from '../../agent/services/capital-auth';
 
-// EPIC mapping (shared with market-data service)
-const INSTRUMENT_EPICS: Record<string, string> = {
-  'EUR/USD': 'EURUSD',
-  'GBP/USD': 'GBPUSD',
-  'XAU/USD': 'GOLD',
-  'USD/JPY': 'USDJPY',
-};
+// Use the shared EPIC resolution from market-data service.
+// resolveEpic() dynamically resolves ANY pair name (e.g. "ETH/USD" → "ETHUSD")
+// by checking a runtime cache first, then falling back to Capital.com's API.
+// EPICs discovered at runtime are cached for the lifetime of the process.
+import { resolveEpic } from '../../agent/services/market-data';
 
 // In-memory cache for dealing rules per epic (survives the session lifetime)
 const dealingRulesCache = new Map<string, { minDealSize: number; increment: number }>();
@@ -198,9 +196,11 @@ export async function executeTrade(
   reason?: string;
   actualSize?: number;
 }> {
-  const epic = INSTRUMENT_EPICS[params.pair];
+  // Resolve EPIC dynamically — supports ANY pair from Capital.com
+  // Uses the shared runtime cache from market-data.ts, with API fallback
+  const epic = await resolveEpic(strapi, userId, params.pair);
   if (!epic) {
-    throw new Error(`Unsupported pair: ${params.pair}. Supported: ${Object.keys(INSTRUMENT_EPICS).join(', ')}`);
+    throw new Error(`Could not resolve EPIC for pair: ${params.pair}`);
   }
 
   // ---------------------------------------------------------------
@@ -403,3 +403,5 @@ export async function modifyPosition(
 }
 
 export { isOwner, resolveUserId };
+
+

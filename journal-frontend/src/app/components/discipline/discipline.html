@@ -225,11 +225,11 @@
                             <div class="zone-inputs">
                                 <div class="zone-field">
                                     <span class="zone-label">From</span>
-                                    <input type="number" [(ngModel)]="zone.min" placeholder="e.g. 1.1050" step="any" class="add-input">
+                                    <input type="text" [(ngModel)]="zone.min" placeholder="e.g. 1.1050" inputmode="decimal" class="add-input">
                                 </div>
                                 <div class="zone-field">
                                     <span class="zone-label">To</span>
-                                    <input type="number" [(ngModel)]="zone.max" placeholder="e.g. 1.1060" step="any" class="add-input">
+                                    <input type="text" [(ngModel)]="zone.max" placeholder="e.g. 1.1060" inputmode="decimal" class="add-input">
                                 </div>
                             </div>
                             <button class="btn-remove-zone" (click)="removeZone(z)" title="Remove this zone">
