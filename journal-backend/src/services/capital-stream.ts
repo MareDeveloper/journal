@@ -542,10 +542,25 @@ export class CapitalStream {
         }
         // error.invalid.session.token je očekivan kada Capital.com token istekne
         // (otprilike svakih 24h). Ovo nije kritično jer reconnect logika
-        // automatski refresuje tokene. Logovati kao warn umesto error da
-        // ne zatrpava terminal.
+        // automatski refresuje tokene.
+        //
+        // Kada primimo ovaj error, ZATVARAMO WebSocket da bi reconnect logika
+        // odmah pokrenula autentikaciju sa svežim tokenima. Ako ne zatvorimo WS,
+        // Capital.com nastavlja da odbacuje svaku poruku (heartbeat, subscription)
+        // sa istim error-om, što stvara beskonačan ciklus upozorenja svakih 15s.
         if (errorCode === 'error.invalid.session.token') {
-          this.log('warn', 'Session token expired, reconnect will refresh it: ' + errorCode);
+          this.log('info', 'Session token expired, closing WS to trigger reconnect with fresh tokens');
+          // Close the WebSocket — this triggers the 'close' event handler which
+          // calls scheduleReconnect() → authenticate() → openWebSocket() with new tokens.
+          // We do this in a setImmediate to avoid issues with calling ws.close()
+          // from within the message handler (potential race condition with the 'close' event).
+          setImmediate(() => {
+            try {
+              this.ws?.close();
+            } catch (e) {
+              // Ignore — if close throws, the error handler will catch it
+            }
+          });
         } else {
           this.log('error', 'WS error: ' + errorCode);
         }

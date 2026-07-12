@@ -356,14 +356,21 @@ export class Settings implements OnInit {
     const updateData: any = {
       trading_provider: this.trading_provider,
       account_type: this.account_type,
-      ai_provider: this.ai_provider
     };
 
-    // Only send if not empty (to avoid overwriting with empty string)
+    // Only send broker credentials if not empty (to avoid overwriting with empty string)
     if (this.api_key) updateData.api_key = this.api_key;
     if (this.api_identifier) updateData.api_identifier = this.api_identifier;
     if (this.api_password) updateData.api_password = this.api_password;
-    if (this.ai_api_key) updateData.ai_api_key = this.ai_api_key;
+
+    // AI fields are ONLY sent when the AI Settings section is active (owner only).
+    // When saving from Broker Settings (profile section), they are intentionally excluded
+    // to prevent non-owner users from hitting the "Only the app owner can update
+    // AI settings" error.
+    if (this.activeSection === 'ai') {
+      if (this.ai_provider !== undefined) updateData.ai_provider = this.ai_provider;
+      if (this.ai_api_key) updateData.ai_api_key = this.ai_api_key;
+    }
 
     this.authService.updateProfile(updateData).subscribe({
       next: () => {
