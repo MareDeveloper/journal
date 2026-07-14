@@ -75,6 +75,48 @@ const INSTRUMENT_EPICS: Record<string, string> = {
  * Get the EPIC for a given pair name.
  * Checks the static map first, then falls back to a Capital.com API lookup.
  */
+// Mapa full names (npr. "BITCOIN/USD", "ETHEREUM/USD") u standardne ticker formate.
+// Ovo pokriva slučaj kada korisnik u Settings ručno ukuca "Bitcoin/USD" umesto "BTC/USD".
+const FULLNAME_TO_TICKER: Record<string, string> = {
+  'BITCOIN/USD': 'BTC/USD',
+  'BITCOIN/EUR': 'BTC/EUR',
+  'BITCOIN/GBP': 'BTC/GBP',
+  'ETHEREUM/USD': 'ETH/USD',
+  'ETHEREUM/EUR': 'ETH/EUR',
+  'ETHEREUM/GBP': 'ETH/GBP',
+  'LITECOIN/USD': 'LTC/USD',
+  'RIPPLE/USD': 'XRP/USD',
+  'CARDANO/USD': 'ADA/USD',
+  'SOLANA/USD': 'SOL/USD',
+  'POLKADOT/USD': 'DOT/USD',
+  'CHAINLINK/USD': 'LINK/USD',
+  'DOGECOIN/USD': 'DOGE/USD',
+  'AVALANCHE/USD': 'AVAX/USD',
+  'POLYGON/USD': 'MATIC/USD',
+  'STELLAR/USD': 'XLM/USD',
+  'TRON/USD': 'TRX/USD',
+  'MONERO/USD': 'XMR/USD',
+  'EOS/USD': 'EOS/USD',
+  'DASH/USD': 'DASH/USD',
+  'TEZOS/USD': 'XTZ/USD',
+  'NEO/USD': 'NEO/USD',
+  'IOTA/USD': 'IOTA/USD',
+  'VECHAIN/USD': 'VET/USD',
+  'ALGORAND/USD': 'ALGO/USD',
+  'UNISWAP/USD': 'UNI/USD',
+  'PEPE/USD': 'PEPE/USD',
+  'APT/USD': 'APT/USD',
+  'SUI/USD': 'SUI/USD',
+  'ARB/USD': 'ARB/USD',
+  'OP/USD': 'OP/USD',
+  'NEAR/USD': 'NEAR/USD',
+  'ATOM/USD': 'ATOM/USD',
+  'FIL/USD': 'FIL/USD',
+  'AAVE/USD': 'AAVE/USD',
+  'CRV/USD': 'CRV/USD',
+  'SHIB/USD': 'SHIB/USD',
+};
+
 export async function resolveEpic(
   strapi: any,
   userId: number,
@@ -86,34 +128,143 @@ export async function resolveEpic(
     return INSTRUMENT_EPICS[pairName];
   }
 
+  // 1b. Check full name map (npr. "BITCOIN/USD" -> "BTC/USD")
+  const upperPair = pairName.trim().toUpperCase();
+  if (FULLNAME_TO_TICKER[upperPair]) {
+    const tickerPair = FULLNAME_TO_TICKER[upperPair];
+    
+    // Guard against identity mapping (key === value) to prevent infinite recursion
+    if (tickerPair.toUpperCase() === upperPair) {
+      strapi.log.warn(`[MarketData] Full name map has identity entry: "${upperPair}" -> "${tickerPair}", skipping`);
+    } else {
+      strapi.log.info(`[MarketData] Resolved full name "${pairName}" to ticker "${tickerPair}"`);
+      
+      // Check if the ticker is already in the static map
+      if (INSTRUMENT_EPICS[tickerPair]) {
+        INSTRUMENT_EPICS[pairName] = INSTRUMENT_EPICS[tickerPair];
+        return INSTRUMENT_EPICS[tickerPair];
+      }
+      
+      // Recurse with the ticker version
+      return resolveEpic(strapi, userId, tickerPair, environment);
+    }
+  }
+
   // 2. Try to look up via Capital.com markets API
   try {
     const { getAuthenticatedClient } = await import('./capital-auth.js');
     const client = await getAuthenticatedClient(strapi, userId, environment);
 
-    // Search for the instrument by name
+    // ---- 2a. Try direct epic format first (Capital.com's API accepts both) ----
+    // Some Capital.com endpoints accept the raw epic without spaces
+    const epicGuess = pairName.replace('/', '');
+    try {
+      const directCheck = await client.get(`/markets/${epicGuess}`);
+      if (directCheck?.data?.snapshot) {
+        // It worked! This is a valid epic
+        INSTRUMENT_EPICS[pairName] = epicGuess;
+        strapi.log.info(`[MarketData] Resolved EPIC for ${pairName} via direct check: ${epicGuess}`);
+        return epicGuess;
+      }
+    } catch {
+      // Direct epic didn't work, fall through to search
+    }
+
+    // ---- 2b. Search for the instrument ----
+    // Capital.com stores instrument names like "Bitcoin / US Dollar" (with spaces around slash)
+    // while our ticker format is "BTC/USD" (no spaces). To find a match, we need to:
+    //   - Search by the base currency only (e.g., "Bitcoin" or "BTC")
+    //   - Compare both the raw name and a normalized version (with/without spaces)
+    const baseCurrency = pairName.split('/')[0] || pairName;
+    const quoteCurrency = pairName.split('/')[1] || '';
+    
     const response = await client.get('/markets', {
-      params: { searchTerm: pairName, size: 5 },
+      params: { searchTerm: baseCurrency, size: 10 },
     });
 
     const markets = response.data.markets || response.data.instruments || [];
-    // Find the closest match
-    const match = markets.find((m: any) =>
-      m.instrumentName?.toLowerCase() === pairName.toLowerCase() ||
-      m.name?.toLowerCase() === pairName.toLowerCase() ||
-      m.epic?.toLowerCase() === pairName.replace('/', '').toLowerCase()
-    );
+    
+    // Helper: normalize Capital.com's display names for comparison
+    // "Bitcoin / US Dollar" -> "BITCOIN/USD", "BTC/USD" -> "BTC/USD"
+    const normalizeName = (name: string): string => {
+      return name.toUpperCase()
+        .replace(/\s*\/\s*/g, '/')   // "Bitcoin / USD" -> "BITCOIN/USD"
+        .replace(/\s+/g, '');         // remove any remaining spaces
+    };
+    
+    // Helper: normalize epic for comparison (remove CS.D. prefix etc.)
+    const normalizeEpic = (epic: string): string => {
+      return epic.toUpperCase().replace(/^CS\.D\./, '').replace(/\.(?:TODAY|SPOT|WEEKLY|MONTHLY)\..+$/, '');
+    };
+
+    // Try multiple matching strategies, in order of specificity
+    const upperPair = pairName.trim().toUpperCase();
+    const normalizedNoSlash = upperPair.replace('/', '');
+    
+    const match = markets.find((m: any) => {
+      const rawName = (m.instrumentName || m.name || '').toLowerCase();
+      const normName = normalizeName(m.instrumentName || m.name || '');
+      const normEpic = normalizeEpic(m.epic || '');
+      
+      // Strategy A: Normalized name matches (handles "Bitcoin / US Dollar" vs "BTC/USD")
+      // This checks if "BITCOIN/USD" === "BITCOIN/USD" OR if "BTC/USD" === "BTC/USD"
+      if (normName === upperPair) return true;
+      
+      // Strategy B: Epic equals our ticker without slash (e.g., "BTCUSD" === "BTCUSD")
+      if (normEpic === normalizedNoSlash) return true;
+      
+      // Strategy C: Name contains our base currency in a meaningful way
+      // e.g., searching "BTC" finds "Bitcoin / US Dollar" because it contains "bitcoin"
+      if (baseCurrency && quoteCurrency) {
+        const nameContainsBase = normName.includes(baseCurrency) || rawName.includes(baseCurrency.toLowerCase());
+        const nameContainsQuote = normName.includes(quoteCurrency) || rawName.includes(quoteCurrency.toLowerCase());
+        if (nameContainsBase && nameContainsQuote) return true;
+      }
+      
+      // Strategy D: Raw name (with spaces) matches our normalized input
+      // This handles edge cases where Capital uses different naming
+      if (rawName === upperPair.toLowerCase()) return true;
+      if (rawName === normalizedNoSlash.toLowerCase()) return true;
+      
+      return false;
+    });
 
     if (match?.epic) {
       // Cache it for next time
-      INSTRUMENT_EPICS[pairName] = match.epic;
-      strapi.log.info(`[MarketData] Resolved EPIC for ${pairName}: ${match.epic}`);
-      return match.epic;
+      const resolvedEpic = normalizeEpic(match.epic);
+      INSTRUMENT_EPICS[pairName] = resolvedEpic;
+      strapi.log.info(`[MarketData] Resolved EPIC for ${pairName}: ${resolvedEpic} (Capital name: "${match.instrumentName || match.name}")`);
+      return resolvedEpic;
     }
 
-    // Fallback: try a direct EPIC format (remove slash)
-    const epicGuess = pairName.replace('/', '');
-    strapi.log.warn(`[MarketData] Could not resolve EPIC for ${pairName}, guessing: ${epicGuess}`);
+    // ---- 2c. If no match found with base currency, try searching by full pair name ----
+    // Some Capital.com instruments use non-standard naming
+    if (pairName.includes('/')) {
+      try {
+        const searchByFull = await client.get('/markets', {
+          params: { searchTerm: pairName, size: 5 },
+        });
+        const fullResults = searchByFull.data.markets || searchByFull.data.instruments || [];
+        
+        const fullMatch = fullResults.find((m: any) => {
+          const normName = normalizeName(m.instrumentName || m.name || '');
+          const normEpic = normalizeEpic(m.epic || '');
+          return normName === upperPair || normEpic === normalizedNoSlash;
+        });
+        
+        if (fullMatch?.epic) {
+          const resolvedEpic = normalizeEpic(fullMatch.epic);
+          INSTRUMENT_EPICS[pairName] = resolvedEpic;
+          strapi.log.info(`[MarketData] Resolved EPIC for ${pairName} (full search): ${resolvedEpic}`);
+          return resolvedEpic;
+        }
+      } catch {
+        // Ignore — fall through to guess
+      }
+    }
+
+    // ---- 2d. Fallback: try a direct EPIC format (remove slash) ----
+    strapi.log.warn(`[MarketData] Could not resolve EPIC for ${pairName} via Capital API, guessing: ${epicGuess}`);
     return epicGuess;
   } catch (err: any) {
     strapi.log.warn(`[MarketData] EPIC lookup failed for ${pairName}: ${err.message}`);
@@ -134,6 +285,15 @@ export function resolveEpicByPairName(epic: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * Get the ticker pair name for a given full name.
+ * E.g., "BITCOIN/USD" -> "BTC/USD", "ETHEREUM/EUR" -> "ETH/EUR"
+ */
+export function resolveFullNameToTicker(pairName: string): string | undefined {
+  const upper = pairName.trim().toUpperCase();
+  return FULLNAME_TO_TICKER[upper];
 }
 
 /**

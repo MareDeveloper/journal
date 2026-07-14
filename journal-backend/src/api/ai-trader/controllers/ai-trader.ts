@@ -455,13 +455,148 @@ export default ({ strapi }) => ({
           nextPage++;
         }
 
-        // Map Capital.com markets to our format
-        const mapped = allMarkets.map((m: any) => ({
-          epic: m.epic || m.instrumentId,
-          name: m.instrumentName || m.name || m.epic,
-          category: (m.instrumentType || m.marketType || 'other').toLowerCase(),
-          currency: m.currency,
-        }));
+        // Map Capital.com markets to our format.
+        // Normalize Capital.com's display names (e.g., "Bitcoin / US Dollar")
+        // into our ticker format (e.g., "BTC/USD") so they match what users
+        // type in the Discipline strategy pair selector and Settings custom pair input.
+        const TICKER_MAP: Record<string, string> = {
+          'BITCOIN / US DOLLAR': 'BTC/USD',
+          'BITCOIN / US DOLLAR (WALLET)': 'BTC/USD',
+          'BITCOIN / EURO': 'BTC/EUR',
+          'BITCOIN / BRITISH POUND': 'BTC/GBP',
+          'ETHEREUM / US DOLLAR': 'ETH/USD',
+          'ETHEREUM / US DOLLAR (WALLET)': 'ETH/USD',
+          'ETHEREUM / EURO': 'ETH/EUR',
+          'ETHEREUM / BRITISH POUND': 'ETH/GBP',
+          'LITECOIN / US DOLLAR': 'LTC/USD',
+          'RIPPLE / US DOLLAR': 'XRP/USD',
+          'CARDANO / US DOLLAR': 'ADA/USD',
+          'SOLANA / US DOLLAR': 'SOL/USD',
+          'POLKADOT / US DOLLAR': 'DOT/USD',
+          'CHAINLINK / US DOLLAR': 'LINK/USD',
+          'DOGECOIN / US DOLLAR': 'DOGE/USD',
+          'AVALANCHE / US DOLLAR': 'AVAX/USD',
+          'POLYGON / US DOLLAR': 'MATIC/USD',
+          'STELLAR / US DOLLAR': 'XLM/USD',
+          'TRON / US DOLLAR': 'TRX/USD',
+          'MONERO / US DOLLAR': 'XMR/USD',
+          'EOS / US DOLLAR': 'EOS/USD',
+          'DASH / US DOLLAR': 'DASH/USD',
+          'TEZOS / US DOLLAR': 'XTZ/USD',
+          'NEO / US DOLLAR': 'NEO/USD',
+          'IOTA / US DOLLAR': 'IOTA/USD',
+          'VECHAIN / US DOLLAR': 'VET/USD',
+          'ALGORAND / US DOLLAR': 'ALGO/USD',
+          'UNISWAP / US DOLLAR': 'UNI/USD',
+          'PEPE / US DOLLAR': 'PEPE/USD',
+          'APT / US DOLLAR': 'APT/USD',
+          'SUI / US DOLLAR': 'SUI/USD',
+          'ARBITRUM / US DOLLAR': 'ARB/USD',
+          'OPTIMISM / US DOLLAR': 'OP/USD',
+          'NEAR PROTOCOL / US DOLLAR': 'NEAR/USD',
+          'COSMOS / US DOLLAR': 'ATOM/USD',
+          'FILECOIN / US DOLLAR': 'FIL/USD',
+          'AAVE / US DOLLAR': 'AAVE/USD',
+          'CRV / US DOLLAR': 'CRV/USD',
+          'SHIBA INU / US DOLLAR': 'SHIB/USD',
+          'WBTC / US DOLLAR': 'WBTC/USD',
+          'WRAPPED BITCOIN / US DOLLAR': 'WBTC/USD',
+        };
+
+        const normalizeDisplayName = (rawName: string): string => {
+          const upper = rawName.trim().toUpperCase();
+          
+          // Check if we have a direct ticker mapping for this display name
+          if (TICKER_MAP[upper]) return TICKER_MAP[upper];
+          
+          // Check if name is already in ticker format (e.g., "EUR/USD", "BTC/USD")
+          if (/^[A-Z0-9]{2,6}\/[A-Z0-9]{2,6}$/.test(upper)) return upper;
+          
+          // Check if name is in "BASE / QUOTE" format with spaces (Capital.com default)
+          const spacedMatch = upper.match(/^([A-Z0-9\s]{2,20})\s*\/\s*([A-Z0-9\s]{2,20})$/);
+          if (spacedMatch) {
+            const base = spacedMatch[1].trim();
+            const quote = spacedMatch[2].trim();
+            
+            // Map quote currency names
+            const quoteMap: Record<string, string> = {
+              'US DOLLAR': 'USD',
+              'DOLLAR': 'USD',
+              'EURO': 'EUR',
+              'BRITISH POUND': 'GBP',
+              'POUND': 'GBP',
+              'JAPANESE YEN': 'JPY',
+              'YEN': 'JPY',
+              'AUSTRALIAN DOLLAR': 'AUD',
+              'CANADIAN DOLLAR': 'CAD',
+              'SWISS FRANC': 'CHF',
+              'NEW ZEALAND DOLLAR': 'NZD',
+            };
+            
+            const quoteCurrency = quoteMap[quote] || quote.substring(0, 3);
+            
+            // For base, try to map common crypto names
+            const baseMap: Record<string, string> = {
+              'BITCOIN': 'BTC',
+              'ETHEREUM': 'ETH',
+              'LITECOIN': 'LTC',
+              'RIPPLE': 'XRP',
+              'CARDANO': 'ADA',
+              'SOLANA': 'SOL',
+              'POLKADOT': 'DOT',
+              'CHAINLINK': 'LINK',
+              'DOGECOIN': 'DOGE',
+              'AVALANCHE': 'AVAX',
+              'POLYGON': 'MATIC',
+              'STELLAR': 'XLM',
+              'TRON': 'TRX',
+              'MONERO': 'XMR',
+              'TEZOS': 'XTZ',
+              'VECHAIN': 'VET',
+              'ALGORAND': 'ALGO',
+              'UNISWAP': 'UNI',
+              'NEAR PROTOCOL': 'NEAR',
+              'COSMOS': 'ATOM',
+              'FILE COIN': 'FIL',
+              'FILECOIN': 'FIL',
+              'WRAPPED BITCOIN': 'WBTC',
+              'SHIBA INU': 'SHIB',
+              'ARBITRUM': 'ARB',
+              'OPTIMISM': 'OP',
+              'POLYGON MATIC': 'MATIC',
+            };
+            
+            const baseCurrency = baseMap[base] || base;
+            
+            return `${baseCurrency}/${quoteCurrency}`;
+          }
+          
+          // Try to extract from EPIC (e.g., "CS.D.BTCUSD.TODAY.IP" -> "BTC/USD")
+          const epicMatch = upper.match(/CS\.D\.([A-Z0-9]{6})/);
+          if (epicMatch) {
+            const epic = epicMatch[1];
+            if (epic === 'GOLD' || epic === 'SILVER') return `XAU/USD`;
+            return epic.substring(0, 3) + '/' + epic.substring(3);
+          }
+          
+          // If we can't normalize, return the original
+          // The frontend will still display it, but users should search by ticker
+          return upper;
+        };
+
+        const mapped = allMarkets.map((m: any) => {
+          const rawName = m.instrumentName || m.name || m.epic;
+          const normalizedName = normalizeDisplayName(rawName);
+          
+          return {
+            epic: m.epic || m.instrumentId,
+            name: normalizedName,  // Use normalized ticker format!
+            // Also store the original display name for searchability
+            displayName: rawName,
+            category: (m.instrumentType || m.marketType || 'other').toLowerCase(),
+            currency: m.currency,
+          };
+        });
 
         // Merge: keep defaults + add any new ones from Capital
         const existingEpics = new Set(pairs.map(p => p.epic));
@@ -499,11 +634,13 @@ export default ({ strapi }) => ({
 
       // Apply filters
       if (search) {
-        pairs = pairs.filter(p =>
-          p.name.toLowerCase().includes(search) ||
-          p.epic.toLowerCase().includes(search) ||
-          p.category.toLowerCase().includes(search)
-        );
+        pairs = pairs.filter(p => {
+          const pAny = p as any; // displayName may not be in the type
+          return p.name.toLowerCase().includes(search) ||
+            p.epic.toLowerCase().includes(search) ||
+            p.category.toLowerCase().includes(search) ||
+            (pAny.displayName && pAny.displayName.toLowerCase().includes(search));
+        });
       }
 
       if (category) {

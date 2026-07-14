@@ -168,6 +168,50 @@ const SPECIAL_PAIR_TO_EPIC: Record<string, string> = {
   'SILVER': 'SILVER',
 };
 
+// Mapa full names (npr. "BITCOIN/USD", "ETHEREUM/USD") u standardne ticker formate.
+// Ovo pokriva slučaj kada korisnik u Settings ručno ukuca "Bitcoin/USD" umesto "BTC/USD".
+// Samo standardni ticker formati (BTC/USD, ETH/USD, itd.) se prosleđuju dalje;
+// Capital.com API i WebSocket prepoznaju samo ticker formate, ne full names.
+const FULLNAME_TO_TICKER: Record<string, string> = {
+  'BITCOIN/USD': 'BTC/USD',
+  'BITCOIN/EUR': 'BTC/EUR',
+  'BITCOIN/GBP': 'BTC/GBP',
+  'ETHEREUM/USD': 'ETH/USD',
+  'ETHEREUM/EUR': 'ETH/EUR',
+  'ETHEREUM/GBP': 'ETH/GBP',
+  'LITECOIN/USD': 'LTC/USD',
+  'RIPPLE/USD': 'XRP/USD',
+  'CARDANO/USD': 'ADA/USD',
+  'SOLANA/USD': 'SOL/USD',
+  'POLKADOT/USD': 'DOT/USD',
+  'CHAINLINK/USD': 'LINK/USD',
+  'DOGECOIN/USD': 'DOGE/USD',
+  'AVALANCHE/USD': 'AVAX/USD',
+  'POLYGON/USD': 'MATIC/USD',
+  'STELLAR/USD': 'XLM/USD',
+  'TRON/USD': 'TRX/USD',
+  'MONERO/USD': 'XMR/USD',
+  'EOS/USD': 'EOS/USD',
+  'DASH/USD': 'DASH/USD',
+  'TEZOS/USD': 'XTZ/USD',
+  'NEO/USD': 'NEO/USD',
+  'IOTA/USD': 'IOTA/USD',
+  'VECHAIN/USD': 'VET/USD',
+  'ALGORAND/USD': 'ALGO/USD',
+  'UNISWAP/USD': 'UNI/USD',
+  'PEPE/USD': 'PEPE/USD',
+  'APT/USD': 'APT/USD',
+  'SUI/USD': 'SUI/USD',
+  'ARB/USD': 'ARB/USD',
+  'OP/USD': 'OP/USD',
+  'NEAR/USD': 'NEAR/USD',
+  'ATOM/USD': 'ATOM/USD',
+  'FIL/USD': 'FIL/USD',
+  'AAVE/USD': 'AAVE/USD',
+  'CRV/USD': 'CRV/USD',
+  'SHIB/USD': 'SHIB/USD',
+};
+
 // ================================================
 // GLAVNI PARSER
 // ================================================
@@ -510,18 +554,57 @@ function parseTimeframeFromDescription(description: string): string | null {
 
 /**
  * Konvertuj pair name u Capital.com epic.
+ * Ovo je sinhrona (offline) verzija koja radi bez Capital API poziva.
+ * Za preciznu EPIC rezoluciju, Price Engine koristi market-data.ts resolveEpic().
+ *
+ * Podržane konverzije:
+ *   - Full names: "BITCOIN/USD" -> "BTCUSD" (preko FULLNAME_TO_TICKER mape)
+ *   - Specijalni: "XAU/USD" -> "GOLD", "XAG/USD" -> "SILVER"
+ *   - Standardni: "EUR/USD" -> "EURUSD", "BTC/USD" -> "BTCUSD"
+ *   - Capital.com display names: "BITCOIN / US DOLLAR" -> "BTCUSD"
  */
 function resolveEpic(pair: string): string | null {
-  // Ukloni razmake, pretvori u uppercase
-  const normalized = pair.trim().toUpperCase();
+  // Ukloni višestruke razmake, normalizuj
+  const normalized = pair.trim().toUpperCase().replace(/\s+/g, ' ');
 
   // Proveri posebne slucajeve (XAU/USD -> GOLD, XAG/USD -> SILVER)
   if (SPECIAL_PAIR_TO_EPIC[normalized]) {
     return SPECIAL_PAIR_TO_EPIC[normalized];
   }
 
+  // Proveri da li je korisnik uneo full name (npr. "BITCOIN/USD" -> "BTC/USD" -> "BTCUSD")
+  // Ovo je važno jer Capital.com API prepoznaje samo ticker formate, ne full names
+  if (FULLNAME_TO_TICKER[normalized]) {
+    const ticker = FULLNAME_TO_TICKER[normalized];
+    const epic = ticker.replace(/\//g, '');
+    return epic;
+  }
+
+  // Capital.com display names sometimes have spaces around the slash:
+  // "BITCOIN / US DOLLAR" -> split by " / " -> ["BITCOIN", "US DOLLAR"]
+  // Check if it has " / " (with spaces) and try to match base currency
+  if (normalized.includes(' / ')) {
+    const parts = normalized.split(' / ');
+    const basePart = parts[0];
+    const quotePart = parts[1] || '';
+    
+    // Try to match base currency against known names
+    // e.g., "BITCOIN" -> "BTC", "ETHEREUM" -> "ETH", "US DOLLAR" -> "USD"
+    const baseCurrency = FULLNAME_TO_TICKER[`${basePart}/USD`] 
+      ? FULLNAME_TO_TICKER[`${basePart}/USD`].split('/')[0]
+      : basePart.substring(0, 3);
+    
+    const quoteCurrency = quotePart.includes('DOLLAR') || quotePart.includes('USD') ? 'USD'
+      : quotePart.includes('EURO') || quotePart.includes('EUR') ? 'EUR'
+      : quotePart.includes('POUND') || quotePart.includes('GBP') ? 'GBP'
+      : quotePart.includes('YEN') || quotePart.includes('JPY') ? 'JPY'
+      : quotePart.substring(0, 3);
+    
+    return `${baseCurrency}${quoteCurrency}`;
+  }
+
   // Za sve ostale: ukloni slash da dobijes epic (npr. "EUR/USD" -> "EURUSD")
-  const withoutSlash = normalized.replace(/\//g, '');
+  const withoutSlash = normalized.replace(/\s+/g, '').replace(/\//g, '');
   if (withoutSlash) {
     return withoutSlash;
   }
@@ -535,6 +618,11 @@ function resolveEpic(pair: string): string | null {
  */
 function normalizePairName(pair: string): string {
   const normalized = pair.trim().toUpperCase();
+
+  // Ako je full name (npr. "BITCOIN/USD"), konvertuj u ticker (npr. "BTC/USD")
+  if (FULLNAME_TO_TICKER[normalized]) {
+    return FULLNAME_TO_TICKER[normalized];
+  }
 
   // Ako već sadrži slash, vrati kako jeste
   if (normalized.includes('/')) {

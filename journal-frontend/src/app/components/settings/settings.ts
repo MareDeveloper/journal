@@ -282,7 +282,8 @@ export class Settings implements OnInit {
       this.filteredAvailablePairs = this.availablePairs.filter(p =>
         p.name.toLowerCase().includes(q) ||
         p.epic.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q)
+        p.category.toLowerCase().includes(q) ||
+        (p.displayName && p.displayName.toLowerCase().includes(q))
       );
     }
     this.cdr.detectChanges();
@@ -313,23 +314,113 @@ export class Settings implements OnInit {
   }
 
   /**
-   * Add a custom pair that is not in the dropdown
+   * Add a custom pair that is not in the dropdown.
+   * Searches Capital.com for the correct ticker name before saving.
+   * For example, if user types "Bitcoin/USD", it tries to find "BTC/USD".
+   * 
+   * Now with backwards-compatible display name mapping:
+   * - "BTC/USD" -> already in normalized ticker format, but may not be in dropdown
+   *   because the dropdown uses Capital.com names like "Bitcoin / US Dollar"
+   *   (but now the backend normalizes them to "BTC/USD"! So it should work.)
+   * - "BITCOIN/USD" -> full name, search Capital.com -> "BTC/USD"
+   * - "Bitcoin / US Dollar" -> Capital.com display name, search Capital.com -> "BTC/USD"
    */
   addCustomPair(customName: string) {
-    const name = customName.trim().toUpperCase();
-    if (!name || this.monitorSettings.pairs.includes(name)) return;
+    const raw = customName.trim().toUpperCase();
+    if (!raw || this.monitorSettings.pairs.includes(raw)) return;
 
-    // Add to monitor pairs
-    this.monitorSettings.pairs = [...this.monitorSettings.pairs, name];
-
-    // Add to allPairs for display
-    if (!this.allPairs.includes(name)) {
-      this.allPairs = [...this.allPairs, name];
-      this.allPairs.sort();
+    // Normalize the input first: try to match against already-loaded availablePairs
+    // This handles the case where the user types "BTC/USD" and it already exists
+    // in our pairs list (because the backend now normalizes names)
+    const cleanInput = raw.replace(/\s*\/\s*/g, '/');
+    
+    // Check if we already have this pair in our loaded available pairs
+    const existingMatch = this.availablePairs.find(p => 
+      p.name === cleanInput || 
+      p.name.replace('/', '') === cleanInput.replace('/', '') ||
+      p.epic.toLowerCase() === cleanInput.replace('/', '').toLowerCase()
+    );
+    
+    if (existingMatch) {
+      // Already in the list — just add it
+      const pairName = existingMatch.name;
+      if (!this.monitorSettings.pairs.includes(pairName)) {
+        this.monitorSettings.pairs = [...this.monitorSettings.pairs, pairName];
+        if (!this.allPairs.includes(pairName)) {
+          this.allPairs = [...this.allPairs, pairName];
+          this.allPairs.sort();
+        }
+      }
+      this.pairSearchText = '';
+      this.closePairPicker();
+      return;
     }
 
-    this.pairSearchText = '';
-    this.closePairPicker();
+    // Check if this looks like a "full name" pair (e.g., "BITCOIN/USD", "GOLD/USD")
+    // vs a ticker pair (e.g., "BTC/USD", "ETH/USD", "WBTC/USD").
+    const parts = cleanInput.split('/');
+    const baseName = parts[0];
+    
+    const isFullName = baseName.length > 5 || 
+      ['BITCOIN', 'ETHEREUM', 'LITECOIN', 'RIPPLE', 'CARDANO', 'POLKADOT', 'CHAINLINK', 
+       'SOLANA', 'AVALANCHE', 'POLYGON', 'STELLAR', 'TRON', 'MONERO', 'EOS', 'DASH',
+       'TEZOS', 'NEO', 'IOTA', 'VECHAIN', 'ALGORAND', 'FTX', 'UNISWAP', 'PEPE',
+       'DOGECOIN', 'SHIBA', 'LIDO', 'APECOIN', 'NEAR', 'ARBITRUM', 'OPTIMISM',
+       'BITCOIN CASH', 'BITCOIN SV', 'GOLD', 'SILVER', 'PLATINUM', 'PALLADIUM',
+       'S&P', 'NASDAQ', 'DOW', 'RUSSELL', 'DAX', 'FTSE', 'NIKKEI', 'HANG SENG',
+       'EURO', 'BRITISH', 'JAPANESE', 'AUSTRALIAN', 'CANADIAN', 'SWISS', 'NEW ZEALAND',
+       'APPLE', 'TESLA', 'MICROSOFT', 'AMAZON', 'GOOGLE', 'META', 'NETFLIX',
+       'DXY', 'VIX'].some(name => baseName.includes(name) || name.includes(baseName));
+
+    if (isFullName) {
+      // Try to find the correct ticker on Capital.com
+      this.aiTraderService.getAvailablePairs(this.traderEnvironment, raw, '').subscribe({
+        next: (response) => {
+          const found = response.data;
+          if (found && found.length > 0) {
+            const bestMatch = found[0];
+            const matchName = bestMatch.name;
+            
+            if (!this.monitorSettings.pairs.includes(matchName)) {
+              this.monitorSettings.pairs = [...this.monitorSettings.pairs, matchName];
+              if (!this.allPairs.includes(matchName)) {
+                this.allPairs = [...this.allPairs, matchName];
+                this.allPairs.sort();
+              }
+            }
+          } else {
+            // No match found — save as-is (user may be adding an exotic pair)
+            this.monitorSettings.pairs = [...this.monitorSettings.pairs, cleanInput];
+            if (!this.allPairs.includes(cleanInput)) {
+              this.allPairs = [...this.allPairs, cleanInput];
+              this.allPairs.sort();
+            }
+          }
+          this.pairSearchText = '';
+          this.closePairPicker();
+        },
+        error: () => {
+          // Fallback: save as-is if API fails
+          this.monitorSettings.pairs = [...this.monitorSettings.pairs, cleanInput];
+          if (!this.allPairs.includes(cleanInput)) {
+            this.allPairs = [...this.allPairs, cleanInput];
+            this.allPairs.sort();
+          }
+          this.pairSearchText = '';
+          this.closePairPicker();
+        },
+      });
+    } else {
+      // Looks like a valid ticker (e.g., "BTC/USD", "ETH/USD")
+      // Save directly — the backend's improved resolveEpic() will find it
+      this.monitorSettings.pairs = [...this.monitorSettings.pairs, cleanInput];
+      if (!this.allPairs.includes(cleanInput)) {
+        this.allPairs = [...this.allPairs, cleanInput];
+        this.allPairs.sort();
+      }
+      this.pairSearchText = '';
+      this.closePairPicker();
+    }
   }
 
   /**

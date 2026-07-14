@@ -59,6 +59,7 @@ export interface AvailablePair {
   name: string;
   category: string;
   currency?: string;
+  displayName?: string;
 }
 
 export interface ApiResponse<T> {

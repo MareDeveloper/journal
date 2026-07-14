@@ -467,15 +467,31 @@ export class Discipline implements OnInit {
   // PAIR SELECTION ZA STRATEGIJU
   // ============================================================
   addPair() {
-    const pair = this.strategyFormPairInput.trim().toUpperCase();
+    const pair = this.strategyFormPairInput?.trim().toUpperCase() || '';
+    if (!pair) return;
+
     const clean = pair.replace(/\//g, '');
-    if (!pair || !this.availablePairs.some(p => p.replace(/\//g, '') === clean)) return;
+    
+    // Check if the pair exists in our available pairs
+    // (which come from the user's Settings -> monitored pairs)
+    const match = this.availablePairs.find(p => p.replace(/\//g, '') === clean);
+    
+    if (!match) {
+      this.toastService.error(
+        `Pair "${pair}" not found in your monitored pairs. Add it in Settings → Trading Settings first.`,
+        { position: 'bottom-center', duration: 4000 }
+      );
+      return;
+    }
 
-    const normalized = this.availablePairs.find(p => p.replace(/\//g, '') === clean);
-    if (!normalized || this.strategyFormPairs.includes(normalized)) return;
+    if (this.strategyFormPairs.includes(match)) {
+      this.toastService.info(`Pair "${match}" is already added.`, { position: 'bottom-center', duration: 2000 });
+      return;
+    }
 
-    this.strategyFormPairs.push(normalized);
+    this.strategyFormPairs.push(match);
     this.strategyFormPairInput = '';
+    this.toastService.success(`Added "${match}" to strategy.`, { position: 'bottom-center', duration: 2000 });
   }
 
   removePair(pair: string) {
