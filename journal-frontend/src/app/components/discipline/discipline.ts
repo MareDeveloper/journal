@@ -45,6 +45,16 @@ export class Discipline implements OnInit {
   // Entry zone fields — multiple zones supported (opciono — ako su prazni, strategija je samo opisna)
   strategyFormZones: { min: string; max: string }[] = [];
 
+  // Trading style
+  strategyFormStyle: string = 'combined';
+  readonly styleOptions: { value: string; label: string }[] = [
+    { value: 'swing', label: 'Swing Trading (EMAs, trend, VWAP)' },
+    { value: 'day_trading', label: 'Day Trading (S&D zones, VWAP, RSI)' },
+    { value: 's_and_r', label: 'Support & Resistance (structural levels)' },
+    { value: 's_and_d', label: 'Supply & Demand (volume zones only)' },
+    { value: 'combined', label: 'Combined (all levels equally)' },
+  ];
+
   // Risk:Reward Ratio (opciono — ako je null/0, PE dinamički računa)
   strategyFormRR: number | null = null;
 
@@ -201,6 +211,7 @@ export class Discipline implements OnInit {
     this.strategyFormImageUrl = null;
     this.strategyFormImageId = null;
     this.strategyFormZones = [];
+    this.strategyFormStyle = 'combined';
     this.strategyFormRR = null;
     this.strategyFormTimeframe = '15m';
     this.strategyFormPairs = [];
@@ -216,6 +227,7 @@ export class Discipline implements OnInit {
     this.strategyFormTitle = strategy.title;
     this.strategyFormDesc = strategy.description;
     this.strategyFormTagIds = [...strategy.tagIds];
+    this.strategyFormStyle = strategy.style || 'combined';
     this.strategyFormFile = null;
     this.strategyFormImagePreview = null;
     this.strategyFormImageUrl = strategy.imageUrl || null;
@@ -250,6 +262,7 @@ export class Discipline implements OnInit {
     this.strategyFormFile = null;
     this.strategyFormImagePreview = null;
     this.strategyFormZones = [];
+    this.strategyFormStyle = 'combined';
     this.strategyFormRR = null;
     this.strategyFormTimeframe = '15m';
     this.strategyFormPairs = [];
@@ -313,6 +326,7 @@ export class Discipline implements OnInit {
               title,
               description,
               tagIds: this.strategyFormTagIds,
+              style: this.strategyFormStyle as any || undefined,
               imageUrl: imageUrl || this.strategyFormImageUrl || undefined,
               imageId: imageId || this.strategyFormImageId || undefined,
               pairs: this.strategyFormPairs.length > 0 ? this.strategyFormPairs : undefined,
@@ -332,6 +346,7 @@ export class Discipline implements OnInit {
             title,
             description,
             tagIds: this.strategyFormTagIds,
+            style: this.strategyFormStyle as any || undefined,
             imageUrl: imageUrl || undefined,
             imageId: imageId || undefined,
             active: true,
@@ -629,7 +644,13 @@ export class Discipline implements OnInit {
           err.error?.message ||           // Some direct error format
           err.message ||                  // Generic HTTP error
           'Zone validation failed';
-        this.toastService.error(errorMsg, { position: 'bottom-center', duration: 5000 });
+        
+        // Ako je poruka o čekanju (1h cooldown), prikaži kao info, ne error
+        if (errorMsg.includes('Please wait') || errorMsg.includes('validated recently')) {
+          this.toastService.info(errorMsg, { position: 'bottom-center', duration: 6000 });
+        } else {
+          this.toastService.error(errorMsg, { position: 'bottom-center', duration: 5000 });
+        }
         this.cdr.detectChanges();
       },
     });

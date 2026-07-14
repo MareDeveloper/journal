@@ -7,6 +7,7 @@ import axios from 'axios';
 import 'dotenv/config';
 import { decrypt } from '../../../utils/encryption';
 import { capitalRateLimiter } from '../../agent/services/capital-auth';
+import { reviewClosedTrade } from '../../../services/ai-review';
 
 const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
@@ -102,15 +103,15 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         for (const env of environments) {
             strapi.log.info(`Syncing ${env.type} trades for user: ${user.username}`);
             try {
-                await this.syncFromEnvironment(user, env.type, env.baseUrl);
+                await this.syncFromEnvironment(user, env.type, env.baseUrl, credentials);
             } catch (envError) {
                 strapi.log.warn(`Could not sync ${env.type} trades for ${user.username}: ${envError.message}. This is normal if the account is not registered on the ${env.type} environment.`);
             }
         }
     },
 
-    async syncFromEnvironment(user, accountType: string, baseUrl: string) {
-        const apiClient = await getApiClient(this.strapi, user, accountType, baseUrl);
+    async syncFromEnvironment(user, accountType: string, baseUrl: string, credentials: { apiKey: string; identifier: string; password: string }) {
+        const apiClient = await getApiClient(strapi, user, accountType, baseUrl);
 
         // Capital.com API only returns transactions within the last 24 hours.
         // We look back 24 hours to match the API's actual data window.
@@ -236,7 +237,8 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 // to a DIFFERENT transaction in a previous sync run.
                 const allTransactionRefs = new Set(transactions.map(t => t.reference));
                 
-                // First try: match open trades (most common case - trade still open in journal)
+                // First try: match open trades only (most common case - trade still open in journal)
+                // Ovo su AI-auto-executed trejdovi koji još uvek nisu zatvoreni.
                 const openCandidates = openSystemTrades.filter(t => 
                     t.instrument_name === pairName || t.instrument_name === instrumentName
                 );
@@ -246,47 +248,21 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     matchedLocalTrade = openCandidates.sort((a, b) => 
                         new Date(b.entry_time || b.createdAt).getTime() - new Date(a.entry_time || a.createdAt).getTime()
                     )[0];
-                } else {
-                    // Second try: check ALL trades (including closed) to prevent duplicates.
-                    // This catches the case where a previous sync matched a trade (via
-                    // Strategy B) but didn't update external_id properly — however, we
-                    // must ensure we don't match the SAME trade to MULTIPLE transactions.
-                    //
-                    // CRITICAL RULE: If a trade already has an external_id that matches
-                    // ANOTHER transaction in this current batch, we skip it. This prevents
-                    // the bug where trade #1549 (GOLD) gets matched to transaction A at 12:10
-                    // and then to transaction B (different GOLD trade) at 12:20.
-                    const allCandidates = allUserTrades.filter(t => 
-                        (t.instrument_name === pairName || t.instrument_name === instrumentName) &&
-                        t.external_id !== transReference && // Not already matched to THIS transaction
-                        (!t.external_id || !allTransactionRefs.has(t.external_id)) // Not matched to ANY transaction in this batch
-                    );
-                    
-                    if (allCandidates.length > 0) {
-                        // Sort by entry_time descending, take most recent
-                        const sorted = allCandidates.sort((a, b) => 
-                            new Date(b.entry_time || b.createdAt).getTime() - new Date(a.entry_time || a.createdAt).getTime()
-                        );
-                        const bestMatch = sorted[0];
-                        
-                        // Only match if the trade's entry time is close to the transaction time
-                        // (within 7 days). This prevents false matches across months.
-                        const transDate = new Date(trans.dateUtc || trans.date);
-                        const entryTime = new Date(bestMatch.entry_time || bestMatch.createdAt);
-                        const daysDiff = Math.abs(transDate.getTime() - entryTime.getTime()) / (1000 * 60 * 60 * 24);
-                        
-                        if (daysDiff <= 7) {
-                            matchedLocalTrade = bestMatch;
-                            strapi.log.info(`[Sync] Strategy B (closed candidate) matched trade #${bestMatch.id} for transaction ${transReference} (${trans.instrumentName}) — entry was ${daysDiff.toFixed(1)} days before transaction`);
-                        } else {
-                            strapi.log.info(`[Sync] Strategy B found candidate trade #${bestMatch.id} for ${transReference} but entry is ${daysDiff.toFixed(1)} days before — too far, skipping`);
-                        }
-                    }
                 }
             }
 
             // If we found a matching local open trade and it's closed on Capital, UPDATE it
             if (matchedLocalTrade && (isTradeClosed || isClosedOnCapital)) {
+                // ⚠️ SAFETY CHECK: Ne overwajtuj trejd koji je već zatvoren sa podacima
+                // (ima postavljen exit_time, close_reason ili profit_loss).
+                // Ovo sprečava da se ručni trejdovi (npr. +$19) slučajno prepišu
+                // sa podacima AI trejda (-$7.33) kada Capital.com vrati transakciju
+                // za isti instrument.
+                if (matchedLocalTrade.status_type === 'closed' && (matchedLocalTrade.exit_time || matchedLocalTrade.close_reason || matchedLocalTrade.profit_loss)) {
+                    strapi.log.info(`[Sync] ⚠️ Trade #${matchedLocalTrade.id} (${trans.instrumentName}) is already closed with data. Skipping update to prevent overwrite.`);
+                    continue;
+                }
+
                 strapi.log.info(`[Sync] Found matching open trade #${matchedLocalTrade.id} for transaction ${transReference} (${trans.instrumentName}). Updating with close data...`);
 
                 let closeReason = trans.note || 'Trade closed';
@@ -397,6 +373,19 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 });
                 strapi.log.info(`[Sync] ✅ Updated trade #${matchedLocalTrade.id} (${trans.instrumentName}): status=closed, exit_price=${tradeUpdateData.exit_price}, profit_loss=${tradeUpdateData.profit_loss}, close_reason=${tradeUpdateData.close_reason}, external_id=${transReference}`);
 
+                // Automatski pokreni AI review za zatvoreni trejd
+                // Ovo popunjava lessons_learned, mistakes i ai_review polja.
+                try {
+                    const updatedTrade = {
+                        ...matchedLocalTrade,
+                        ...tradeUpdateData,
+                        id: matchedLocalTrade.id,
+                    };
+                    await reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id);
+                } catch (reviewErr: any) {
+                    strapi.log.warn(`[Sync] AI Review failed for updated trade #${matchedLocalTrade.id}: ${reviewErr.message}`);
+                }
+
                 // Remove from openSystemTrades so we don't try to match it again
                 const idx = openSystemTrades.findIndex(t => t.id === matchedLocalTrade.id);
                 if (idx >= 0) openSystemTrades.splice(idx, 1);
@@ -502,14 +491,20 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     tradeData.direction = closeActivity.details.direction;
                     const closeDate = parseDate(closeActivity.dateUTC || closeActivity.date);
                     tradeData.exit_time = closeDate;
-                    tradeData.entry_time = closeDate;
+                    // Use NOW for entry_time so today's filter works correctly.
+                    // Capital.com's transaction dateUtc is the CLOSE date, not the entry date.
+                    // Using closeDate as entry_time would cause trades to be filtered out of
+                    // "Today's Trades" if the trade was opened on a previous day.
+                    tradeData.entry_time = new Date();
 
                     if (closeActivity.source) {
                         closeReason = mapCloseSource(closeActivity.source);
                     }
                 } else {
-                    tradeData.entry_time = transDate;
+                    // No activity data at all — use transDate (close date) for exit_time
+                    // and NOW for entry_time so it appears in today's trades filter.
                     tradeData.exit_time = transDate;
+                    tradeData.entry_time = new Date();
                 }
                 
                 tradeData.close_reason = closeReason;
@@ -522,6 +517,13 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
             strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);
 
+            // Automatski pokreni AI review za zatvoreni trejd
+            // Ovo popunjava lessons_learned, mistakes i ai_review polja.
+            try {
+                await reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id);
+            } catch (reviewErr: any) {
+                strapi.log.warn(`[Sync] AI Review failed for trade #${newTrade.id}: ${reviewErr.message}`);
+            }
         }
     }
 }));

@@ -427,13 +427,14 @@ The score should be a number from 0-100 indicating the plan's completeness and q
         return ctx.badRequest('No matching strategies found for the given strategy ID.');
       }
 
-      // Pokreni validaciju (asinhrono — ne čekamo)
+      // Pokreni validaciju (ručno pokretanje — manualTrigger = true)
       const validationPromise = priceEngine.runZoneValidation(
         strapi,
         numericId,
         dbUser,
         parsed.zones,
-        dbUser.trading_plan.strategies
+        dbUser.trading_plan.strategies,
+        true // manualTrigger — skip 6h cache, koristi 1h umesto toga
       );
 
       // Čekamo do 30 sekundi za rezultat
@@ -441,7 +442,7 @@ The score should be a number from 0-100 indicating the plan's completeness and q
         setTimeout(() => reject(new Error('Validation timed out after 30s')), 30000)
       );
 
-      await Promise.race([validationPromise, timeoutPromise]);
+      const result = await Promise.race([validationPromise, timeoutPromise]);
 
       // Vrati ažuriranu strategiju nakon validacije
       const updatedUser = await strapi.db.query('plugin::users-permissions.user').findOne({
@@ -461,9 +462,32 @@ The score should be a number from 0-100 indicating the plan's completeness and q
         strapi.log.warn(`[TradingPlan] Zone refresh after validation failed: ${err.message}`);
       });
 
+      // Sastavi poruku na osnovu toga šta je urađeno
+      let message: string;
+      if (result.analyzed > 0 && result.skipped === 0) {
+        message = `✅ Zone validation completed for ${result.analyzed} strateg${result.analyzed === 1 ? 'y' : 'ies'}.`;
+      } else if (result.analyzed > 0 && result.skipped > 0) {
+        message = `✅ ${result.analyzed} strateg${result.analyzed === 1 ? 'y' : 'ies'} validated, ${result.skipped} skipped (validated less than 1h ago).`;
+      } else if (result.analyzed === 0 && result.skipped > 0) {
+        // Pronađi najmanje preostalo vreme za bilo koju strategiju
+        let minRemaining = 60;
+        for (const s of dbUser.trading_plan.strategies) {
+          if (s.aiZoneAnalysis?.lastAnalyzed) {
+            const diff = Date.now() - s.aiZoneAnalysis.lastAnalyzed;
+            const remaining = Math.ceil((60 * 60 * 1000 - diff) / 60000);
+            if (remaining > 0 && remaining < minRemaining) {
+              minRemaining = remaining;
+            }
+          }
+        }
+        return ctx.badRequest(`⚠️ All strategies were validated recently. Please wait ${minRemaining} minute(s) before validating again.`);
+      } else {
+        message = 'Zone validation completed.';
+      }
+
       return {
         ok: true,
-        message: 'Zone validation completed',
+        message,
         data: {
           strategies: updatedUser?.trading_plan?.strategies || [],
         },

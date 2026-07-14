@@ -30,6 +30,8 @@ export interface ActiveZone {
   strategyName: string;
   /** Opis strategije (korisnikove instrukcije, candle patterns, pravila) */
   strategyDescription?: string;
+  /** Trading stil strategije (korisnik bira, LLM ne pogađa) */
+  style?: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined';
   /** Trading par (npr. "EUR/USD") */
   pair: string;
   /** Capital.com epic (npr. "EURUSD") */
@@ -84,6 +86,8 @@ export interface StrategyRaw {
   description?: string;
   tagIds?: string[];
   active?: boolean;
+  /** Trading style — korisnik bira, LLM ne pogađa */
+  style?: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined';
 
   // Nova strukturirana polja (opciona — može biti u opisu ili strukturirano)
   pairs?: string[];
@@ -422,6 +426,7 @@ function parseStrategy(
       strategyId,
       strategyName,
       strategyDescription: strategyDescriptionRaw || undefined,
+      style: strategy.style || undefined,
       pair: normalizePairName(pair),
       epic,
       entryZoneMin,

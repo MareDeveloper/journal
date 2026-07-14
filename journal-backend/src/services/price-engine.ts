@@ -962,8 +962,12 @@ export class PriceEngine {
     userId: number,
     user: any,
     zones: ActiveZone[],
-    strategies: any[]
-  ): Promise<void> {
+    strategies: any[],
+    manualTrigger: boolean = false
+  ): Promise<{ analyzed: number; skipped: number }> {
+    let analyzedCount = 0;
+    let skippedCount = 0;
+
     // Grupiši zone po strategiji
     const zonesByStrategy = new Map<string, { strategy: any; zones: ActiveZone[] }>();
     for (const zone of zones) {
@@ -976,11 +980,28 @@ export class PriceEngine {
     }
 
     for (const [sid, { strategy, zones: zonesForStrategy }] of zonesByStrategy) {
-      // Proveri da li je već analizirano (keš — ne analiziraj češće od 6h)
+      // Proveri da li je već analizirano (keš)
       const existingAnalysis = strategy.aiZoneAnalysis;
-      if (existingAnalysis && (Date.now() - existingAnalysis.lastAnalyzed) < 6 * 60 * 60 * 1000) {
-        this.strapi.log.info(`[PriceEngine] ⏭️ Phase 0 skipped for strategy "${strategy.title}": already analyzed ${Math.round((Date.now() - existingAnalysis.lastAnalyzed) / 60000)}min ago`);
-        continue;
+      if (existingAnalysis) {
+        if (manualTrigger) {
+          // Ručna validacija — keš 1h umesto 6h
+          const oneHour = 60 * 60 * 1000;
+          const diff = Date.now() - existingAnalysis.lastAnalyzed;
+          if (diff < oneHour) {
+            const remainingMin = Math.ceil((oneHour - diff) / 60000);
+            this.strapi.log.info(`[PriceEngine] ⏭️ Phase 0 manual validation too soon for strategy "${strategy.title}": wait ${remainingMin}min`);
+            // Ne bacamo Error — samo preskačemo ovu strategiju i nastavljamo sa ostalima
+            skippedCount++;
+            continue;
+          }
+        } else {
+          // Automatska validacija — keš 6h
+          if ((Date.now() - existingAnalysis.lastAnalyzed) < 6 * 60 * 60 * 1000) {
+            this.strapi.log.info(`[PriceEngine] ⏭️ Phase 0 skipped for strategy "${strategy.title}": already analyzed ${Math.round((Date.now() - existingAnalysis.lastAnalyzed) / 60000)}min ago`);
+            skippedCount++;
+            continue;
+          }
+        }
       }
 
       this.strapi.log.info(`[PriceEngine] 🔍 Phase 0: Analyzing zones for strategy "${strategy.title}"`);
@@ -989,6 +1010,7 @@ export class PriceEngine {
         const result = await this.callLLMForZoneAnalysis(strapi, userId, strategy, zonesForStrategy);
 
         if (result) {
+          analyzedCount++;
           // Sačuvaj analizu u bazi
           await this.saveZoneAnalysis(strapi, userId, sid, result);
 
@@ -1013,6 +1035,9 @@ export class PriceEngine {
         this.strapi.log.warn(`[PriceEngine] Phase 0 failed for strategy "${strategy.title}": ${err.message}`);
       }
     }
+
+    this.strapi.log.info(`[PriceEngine] Phase 0 complete for user ${userId}: ${analyzedCount} analyzed, ${skippedCount} skipped`);
+    return { analyzed: analyzedCount, skipped: skippedCount };
   }
 
   /**
@@ -1056,6 +1081,17 @@ export class PriceEngine {
       const pair = firstZone.pair;
       const timeframe = firstZone.timeframe;
 
+      // Odredi viši timeframe za multi-timeframe trend analizu
+      // 5m → 15m, 15m → 1H, 1H → 4H, 4H → 1D, 1D → nema višeg
+      const higherTimeframeMap: Record<string, '15m' | '1H' | '4H' | '1D' | null> = {
+        '5m': '15m',
+        '15m': '1H',
+        '1H': '4H',
+        '4H': '1D',
+        '1D': null,
+      };
+      const higherTf = higherTimeframeMap[timeframe] || undefined;
+
       let marketCtx: any = null;
       try {
         marketCtx = await getMarketContext(
@@ -1063,7 +1099,8 @@ export class PriceEngine {
           userId,
           pair,
           (timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
-          firstZone.environment
+          firstZone.environment,
+          higherTf || undefined
         );
       } catch (err: any) {
         strapi.log.warn(`[PriceEngine] Phase 0: Could not fetch market context: ${err.message}`);
@@ -1084,11 +1121,11 @@ export class PriceEngine {
         const rsi = marketCtx.rsi14 ? marketCtx.rsi14.toFixed(1) : 'N/A';
 
         const supplyStr = marketCtx.supplyZones.length > 0
-          ? marketCtx.supplyZones.map((z: any) => `${z.price.toFixed(4)} (${z.strength})`).join(', ')
+          ? marketCtx.supplyZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join('\n    ')
           : 'None detected';
 
         const demandStr = marketCtx.demandZones.length > 0
-          ? marketCtx.demandZones.map((z: any) => `${z.price.toFixed(4)} (${z.strength})`).join(', ')
+          ? marketCtx.demandZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join('\n    ')
           : 'None detected';
 
         const supportStr = marketCtx.supportLevels.length > 0
@@ -1103,59 +1140,154 @@ export class PriceEngine {
           ? marketCtx.highVolumeCandles.map((c: any) => `${c.direction} @ ${c.price.toFixed(4)} (vol: ${c.volume})`).join('\n    ')
           : 'None detected';
 
+        // Eksplicitni trend opis: gde je cena u odnosu na EMA20 i EMA50
+        const priceVsEma20 = typeof marketCtx.ema20 === 'number' && marketCtx.price?.mid
+          ? (marketCtx.price.mid > marketCtx.ema20 ? 'ABOVE' : 'BELOW')
+          : 'N/A';
+        const ema20VsEma50 = typeof marketCtx.ema20 === 'number' && typeof marketCtx.ema50 === 'number'
+          ? (marketCtx.ema20 > marketCtx.ema50 ? 'ABOVE' : 'BELOW')
+          : 'N/A';
+
+        // Viši timeframe trend
+        let higherTfStr = '';
+        if (marketCtx.higherTimeframeTrend) {
+          const ht = marketCtx.higherTimeframeTrend;
+          const htPriceVsEma20 = typeof ht.ema20 === 'number' && typeof ht.currentPrice === 'number'
+            ? (ht.currentPrice > ht.ema20 ? 'ABOVE' : 'BELOW')
+            : 'N/A';
+          const htEma20VsEma50 = typeof ht.ema20 === 'number' && typeof ht.ema50 === 'number'
+            ? (ht.ema20 > ht.ema50 ? 'ABOVE' : 'BELOW')
+            : 'N/A';
+          higherTfStr = `
+Higher Timeframe (${ht.timeframe}) Trend: ${ht.trend.toUpperCase()}
+  Price is ${htPriceVsEma20} EMA20 | EMA20 is ${htEma20VsEma50} EMA50
+  ${ht.timeframe} EMA20: ${typeof ht.ema20 === 'number' ? ht.ema20.toFixed(4) : 'N/A'} | EMA50: ${typeof ht.ema50 === 'number' ? ht.ema50.toFixed(4) : 'N/A'}`;
+        }
+
         marketDataStr = `Trading Pair: ${pair}
 Timeframe: ${timeframe}
 Current Price: ~${marketCtx.price?.mid?.toFixed(4) || 'N/A'}
 
-Trend: ${marketCtx.trend.toUpperCase()}
-EMA20: ${ema20} | EMA50: ${ema50} | VWAP: ${vwap} | RSI(14): ${rsi}
+--- TREND ANALYSIS ---
+Primary (${timeframe}) Trend: ${marketCtx.trend.toUpperCase()}
+  Price is ${priceVsEma20} EMA20 (short-term trend)
+  EMA20 is ${ema20VsEma50} EMA50 (medium-term trend)
+  EMA20: ${ema20} | EMA50: ${ema50} | VWAP: ${vwap} | RSI(14): ${rsi}${higherTfStr}
 
-Support Levels: ${supportStr}
-Resistance Levels: ${resistanceStr}
+--- KEY LEVELS ---
+Support Levels (price was rejected here multiple times): ${supportStr}
+Resistance Levels (price was rejected here multiple times): ${resistanceStr}
 
-Supply Zones (big sell volume): ${supplyStr}
-Demand Zones (big buy volume): ${demandStr}
+Supply Zones (high-volume bearish candles = resistance clusters):
+    ${supplyStr}
+Demand Zones (high-volume bullish candles = support clusters):
+    ${demandStr}
 
-High-Volume Candles (institutional candles):
+High-Volume Candles (individual institutional candles):
     ${highVolumeStr}
 
-Previous Candles (last 5):
+--- RECENT PRICE ACTION ---
+Previous Candles (last 5, most recent first):
     ${(marketCtx.candles || []).slice(-6, -1).reverse().map((c: any, i: number) => {
       const dir = c.close > c.open ? 'BULLISH' : 'BEARISH';
       return `[Candle -${i + 1}] O=${c.open.toFixed(4)} H=${c.high.toFixed(4)} L=${c.low.toFixed(4)} C=${c.close.toFixed(4)} ${dir}`;
     }).join('\n    ')}`;
       }
 
-      const systemPrompt = `You are a professional trading zone analyst.
+      const systemPrompt = `You are a precise trading zone validation AI. Your ONLY job is to compare user-defined entry zones against REAL market data provided to you, and rate how well they align.
 
-You analyze a trader's strategy and their entry zones, then validate those zones against REAL market data from Capital.com.
+## CRITICAL RULES
+1. You NEVER invent or guess market levels. Only use levels EXPLICITLY listed in the MARKET DATA section.
+2. You NEVER suggest a zone outside the range of visible data from the MARKET DATA section.
+3. If no market level matches a user's zone, you give rating C (Misaligned) — do NOT force a match.
+4. You respond ONLY with valid JSON. No markdown, no explanations outside JSON.
 
-You ONLY respond with JSON. No markdown, no explanation.
+## TREND ALIGNMENT (PRIMARY — check this FIRST for every zone)
+Before checking any levels, determine if the zone trades WITH or AGAINST the trend.
 
-## YOUR TASK
-1. Read the trader's strategy description to understand their trading style
-2. Based on the style, determine which market data is most relevant:
-   - "swing" → focus on EMAs (20, 50), trend direction, VWAP
-   - "day_trading" → focus on Supply/Demand zones, VWAP, RSI
-   - "s_and_r" → focus on Support/Resistance levels, market structure
-   - "s_and_d" → focus on Supply/Demand zones from volume
-   - "combined" → use ALL available data
-3. Validate each user zone against the market data
-4. Rate each zone and suggest improvements if needed
+### How to determine trend direction:
+1. **Primary timeframe trend** (the "${timeframe}" chart): Look at the "Primary (${timeframe}) Trend" field. BUY zones should align with BULLISH trend, SELL zones with BEARISH trend.
+2. **EMA position**: "Price is ABOVE EMA20" = short-term bullish. "Price is BELOW EMA20" = short-term bearish.
+3. **EMA crossover**: "EMA20 is ABOVE EMA50" = medium-term bullish. "EMA20 is BELOW EMA50" = medium-term bearish.
+4. **Higher timeframe alignment** (if available): Check if the higher timeframe trend CONFIRMS or CONTRADICTS the primary trend.
+   - If BOTH timeframes agree (e.g., both BULLISH) → strong trend alignment
+   - If they CONTRADICT (e.g., 15m BULLISH but 1H BEARISH) → primary trend is a pullback/correction against larger trend → be cautious
 
-## RATING CRITERIA
-- A (Perfect): Zone aligns precisely with real market levels (S&D, S/R, or EMA)
-- B (Close): Zone is near a real level but slightly off (within 0.3%)
-- C (Misaligned): Zone does not align with any real market level
+### Rating rules for trend alignment:
+
+**TREND-ALIGNED zones (e.g., BUY zone in BULLISH trend, SELL zone in BEARISH trend):**
+- Can achieve A or B rating depending on level alignment (see LEVEL HIERARCHY below)
+- A BUY zone in BULLISH trend at a Demand zone = BEST possible setup → A
+- A SELL zone in BEARISH trend at a Supply zone = BEST possible setup → A
+- Trend-aligned at a Support (for BUY) or Resistance (for SELL) level → A or B
+
+**COUNTER-TREND zones (e.g., BUY zone in BEARISH trend, SELL zone in BULLISH trend):**
+- ⚠️ These zones are AGAINST the prevailing trend — they are NOT automatically C.
+- **If the zone is placed at a STRONG Supply/Demand zone, Support/Resistance, or EMA level:**
+  - Rate it **B (Pending Reversal)** — the zone is well-placed for a potential bounce/reversal
+  - Reasoning must include: "Counter-trend but at strong [SUPPLY/DEMAND/SUPPORT/RESISTANCE] level — potential bounce zone. Requires entry confirmation per trader's strategy (check the strategy description for confirmation criteria)."
+- **If the zone is NOT at any significant level (random price):**
+  - Rate it **C (Misaligned)** — no institutional interest at this level
+- **Key insight:** A counter-trend zone at a key S/D level is a VALID bounce setup. The trader is not trying to trade against the trend — they are positioning for a reaction at a known level. This is MEAN REVERSION / BOUNCE TRADING.
+- For **Pending Reversal B-rated zones**, DO suggest improvements but keep the zone at the same S/D level if it's well-placed.
+
+**Examples:**
+- BEARISH trend, SELL zone at Supply 4010-4020: TREND-ALIGNED → A or B depending on exact level match.
+- BULLISH trend, SELL zone at Supply 4050-4060: COUNTER-TREND but at STRONG Supply → B (Pending Reversal - bounce setup).
+- BULLISH trend, SELL zone at random 4080-4090 (no level): COUNTER-TREND + no level → C (Misaligned).
+- BEARISH trend, BUY zone at Demand 3980-3990: COUNTER-TREND but at STRONG Demand → B (Pending Reversal - bounce setup).
+
+## LEVEL HIERARCHY (check AFTER trend alignment)
+Once you've determined trend alignment, check which market levels the zone aligns with:
+
+1. **Supply/Demand Zones** (volume clusters) — MOST IMPORTANT
+   - Supply = area where big bearish volume occurred (sellers stepped in) = future resistance
+   - Demand = area where big bullish volume occurred (buyers stepped in) = future support
+   - These are RANGES (min-max), not single prices
+
+2. **Support/Resistance Levels** (price rejection points)
+   - Support = price was rejected upwards multiple times at this level
+   - Resistance = price was rejected downwards multiple times at this level
+   - These are SINGLE PRICES
+
+3. **EMAs (20, 50)** (dynamic trend levels)
+   - EMA20 = short-term trend
+   - EMA50 = medium-term trend
+   - Price often reacts at these levels
+
+4. **VWAP** (fair value for the day/session)
+
+## TRADING STYLE FOCUS
+The trader has defined their style as "${(strategy as any).style || firstZone.style || 'combined'}". Focus on:
+
+- "swing" → EMA20 > EMA50 cross, trend direction, VWAP position relative to price, HIGHER TIMEFRAME trend alignment is critical
+- "day_trading" → Supply/Demand zones nearest to current price, VWAP as magnet, RSI extremes
+- "s_and_r" → Support and Resistance levels (STRUCTURAL), not EMAs. Market structure breaks.
+- "s_and_d" → ONLY Supply/Demand zones from high volume. Ignore S/R and EMAs unless very close.
+- "combined" → ALL levels equally important. Cross-reference multiple confirmations.
+
+## RATING CRITERIA (strict — apply AFTER trend check)
+
+### Trend-aligned zones:
+- **A (Perfect)** — Zone overlaps (min to max) with a Supply/Demand zone, OR is within 0.1% of a Support/Resistance level or EMA20/50. AND trades WITH the trend.
+- **B (Close)** — Zone is within 0.1%-0.3% of a real market level (S/D, S/R, EMA, or VWAP). Trades WITH the trend or neutral.
+- **C (Misaligned)** — Zone does NOT align with any level from the market data.
+
+### Counter-trend zones:
+- **B (Pending Reversal)** — Zone is counter-trend BUT placed at a STRONG Supply/Demand zone, Support/Resistance level, or EMA. This is a valid bounce/reversal setup. The trader is positioning for a reaction at a known level, not trading blindly against the trend.
+- **C (Misaligned)** — Zone is counter-trend AND NOT at any significant market level (random price with no institutional interest). Also applies if zone is in the wrong direction (e.g. BUY zone placed at resistance without any S/D zone).
 
 ## SUGGESTING IMPROVEMENTS
-- Only suggest improvements if the zone is clearly misaligned (rating B or C)
-- Suggested zones must be WITHIN 1% of current price
-- Suggested zones must align with actual S&D zones, S/R levels, or EMAs from the data
-- Never suggest zones that are outside the visible market structure`;
+- Only suggest if rating is B or C AND there is a clear nearby level from the market data
+- Suggested zone boundaries MUST exactly match or be very near (within 0.1%) an existing S/D zone range, S/R level, or EMA
+- NEVER suggest a zone that is not supported by the provided market data
+- If no good alternative exists, set suggestedMin and suggestedMax to null
+- For counter-trend C-rated zones (no level match), always suggest moving to the OPPOSITE direction on the trend-aligned side if a strong level exists
+- For counter-trend B-rated zones (Pending Reversal), keep the zone at the same S/D level but may suggest tightening the range around the strongest part of the zone`;
 
       const userPrompt = `## TRADER'S STRATEGY
 Title: ${strategy.title || 'Untitled'}
+Trading Style: ${(strategy as any).style || firstZone.style || 'Not specified'}
 Description:
 ${strategy.description || 'No description provided'}
 
@@ -1165,24 +1297,44 @@ ${zonesStr}
 ## MARKET DATA (${pair})
 ${marketDataStr}
 
-## QUESTION
-Based on the trader's strategy description, determine their trading style.
-Then validate EACH zone against the market data.
+## TASK
+Validate EACH of the trader's zones against the MARKET DATA provided above. Follow this order strictly:
 
-Respond with this EXACT JSON structure:
+### STEP 1 — TREND CHECK (do this FIRST for every zone)
+1. What is the primary (${timeframe}) trend? BULLISH, BEARISH, or NEUTRAL?
+2. What is the higher timeframe trend (if available)? Does it CONFIRM or CONTRADICT?
+3. Does the zone trade WITH the trend or AGAINST it?
+   - BUY zone + BULLISH trend = WITH trend ✓
+   - SELL zone + BEARISH trend = WITH trend ✓
+   - BUY zone + BEARISH trend = AGAINST trend ✗
+   - SELL zone + BULLISH trend = AGAINST trend ✗
+4. RULE for TREND-ALIGNED zones (WITH trend): These can achieve A or B depending on level alignment.
+5. RULE for COUNTER-TREND zones (AGAINST trend):
+   - If the zone is at a STRONG Supply/Demand zone, Support/Resistance, or EMA level → **B (Pending Reversal)** — valid bounce setup, requires confirmation
+   - If the zone is NOT at any significant level → **C (Misaligned)** — no institutional interest, avoid
+6. IMPORTANT: A counter-trend zone at a key level is a VALID bounce setup. The trader places these zones knowing price may react at that level. This is MEAN REVERSION / BOUNCE TRADING — not blindly trading against the trend.
+
+### STEP 2 — LEVEL ALIGNMENT
+After determining trend alignment, check:
+1. Does it align with a Supply/Demand zone range? (BEST — volume-confirmed)
+2. Does it align with a Support or Resistance level? (GOOD — price-rejected)
+3. Does it align with EMA20 or EMA50? (OK — dynamic level)
+4. Does it align with VWAP? (WEAK — only if nothing else matches)
+
+Respond with this EXACT JSON structure. No other text:
 {
-  "styleDetected": "swing" | "day_trading" | "s_and_r" | "s_and_d" | "combined" | "unknown",
-  "overallScore": 0-100,
-  "summary": "brief analysis summary",
+  "styleDetected": "${(strategy as any).style || firstZone.style || 'unknown'}",
+  "overallScore": <0-100>,
+  "summary": "<1-2 sentence summary>",
   "zones": [
     {
-      "min": number (user's zone min),
-      "max": number (user's zone max),
+      "min": <user's zone min>,
+      "max": <user's zone max>,
       "rating": "A" | "B" | "C",
       "aligned": true/false,
-      "reasoning": "explanation referencing specific market levels",
-      "suggestedMin": null or number (improved min, within 1% of current),
-      "suggestedMax": null or number (improved max, within 1% of current)
+      "reasoning": "<explanation referencing SPECIFIC levels from market data, e.g. 'Zone overlaps with Demand zone 1.1040-1.1060 (strong)'>",
+      "suggestedMin": <number or null>,
+      "suggestedMax": <number or null>
     }
   ]
 }`;
@@ -1480,8 +1632,8 @@ Respond with this EXACT JSON structure:
 EMA20: ${ema20} | EMA50: ${ema50} | VWAP: ${vwap} | RSI(14): ${rsi}
 Support Levels: ${marketCtx.supportLevels.length > 0 ? marketCtx.supportLevels.map(s => s.toFixed(4)).join(', ') : 'N/A'}
 Resistance Levels: ${marketCtx.resistanceLevels.length > 0 ? marketCtx.resistanceLevels.map(r => r.toFixed(4)).join(', ') : 'N/A'}
-Supply Zones (big sell volume): ${marketCtx.supplyZones.length > 0 ? marketCtx.supplyZones.map((z: any) => `${z.price.toFixed(4)} (${z.strength})`).join(', ') : 'N/A'}
-Demand Zones (big buy volume): ${marketCtx.demandZones.length > 0 ? marketCtx.demandZones.map((z: any) => `${z.price.toFixed(4)} (${z.strength})`).join(', ') : 'N/A'}
+Supply Zones (high-volume bearish candles = resistance): ${marketCtx.supplyZones.length > 0 ? marketCtx.supplyZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ') : 'N/A'}
+Demand Zones (high-volume bullish candles = support): ${marketCtx.demandZones.length > 0 ? marketCtx.demandZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ') : 'N/A'}
 High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.length > 0 ? marketCtx.highVolumeCandles.map((c: any) => `${c.direction} @ ${c.price.toFixed(4)} (vol: ${c.volume})`).join(', ') : 'N/A'}`;
 
           //           Poslednjih 5 sveća pre zatvorene (za trend kontekst)
