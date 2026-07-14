@@ -7,6 +7,7 @@ import axios from 'axios';
 import 'dotenv/config';
 import { decrypt } from '../../../utils/encryption';
 import { capitalRateLimiter } from '../../agent/services/capital-auth';
+import { reviewClosedTrade } from '../../../services/ai-review';
 
 const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
@@ -102,14 +103,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         for (const env of environments) {
             strapi.log.info(`Syncing ${env.type} trades for user: ${user.username}`);
             try {
-                await this.syncFromEnvironment(user, env.type, env.baseUrl);
+                await this.syncFromEnvironment(user, env.type, env.baseUrl, credentials);
             } catch (envError) {
                 strapi.log.warn(`Could not sync ${env.type} trades for ${user.username}: ${envError.message}. This is normal if the account is not registered on the ${env.type} environment.`);
             }
         }
     },
 
-    async syncFromEnvironment(user, accountType: string, baseUrl: string) {
+    async syncFromEnvironment(user, accountType: string, baseUrl: string, credentials: { apiKey: string; identifier: string; password: string }) {
         const apiClient = await getApiClient(strapi, user, accountType, baseUrl);
 
         // Capital.com API only returns transactions within the last 24 hours.
@@ -372,6 +373,19 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 });
                 strapi.log.info(`[Sync] ✅ Updated trade #${matchedLocalTrade.id} (${trans.instrumentName}): status=closed, exit_price=${tradeUpdateData.exit_price}, profit_loss=${tradeUpdateData.profit_loss}, close_reason=${tradeUpdateData.close_reason}, external_id=${transReference}`);
 
+                // Automatski pokreni AI review za zatvoreni trejd
+                // Ovo popunjava lessons_learned, mistakes i ai_review polja.
+                try {
+                    const updatedTrade = {
+                        ...matchedLocalTrade,
+                        ...tradeUpdateData,
+                        id: matchedLocalTrade.id,
+                    };
+                    await reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id);
+                } catch (reviewErr: any) {
+                    strapi.log.warn(`[Sync] AI Review failed for updated trade #${matchedLocalTrade.id}: ${reviewErr.message}`);
+                }
+
                 // Remove from openSystemTrades so we don't try to match it again
                 const idx = openSystemTrades.findIndex(t => t.id === matchedLocalTrade.id);
                 if (idx >= 0) openSystemTrades.splice(idx, 1);
@@ -477,14 +491,20 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     tradeData.direction = closeActivity.details.direction;
                     const closeDate = parseDate(closeActivity.dateUTC || closeActivity.date);
                     tradeData.exit_time = closeDate;
-                    tradeData.entry_time = closeDate;
+                    // Use NOW for entry_time so today's filter works correctly.
+                    // Capital.com's transaction dateUtc is the CLOSE date, not the entry date.
+                    // Using closeDate as entry_time would cause trades to be filtered out of
+                    // "Today's Trades" if the trade was opened on a previous day.
+                    tradeData.entry_time = new Date();
 
                     if (closeActivity.source) {
                         closeReason = mapCloseSource(closeActivity.source);
                     }
                 } else {
-                    tradeData.entry_time = transDate;
+                    // No activity data at all — use transDate (close date) for exit_time
+                    // and NOW for entry_time so it appears in today's trades filter.
                     tradeData.exit_time = transDate;
+                    tradeData.entry_time = new Date();
                 }
                 
                 tradeData.close_reason = closeReason;
@@ -497,6 +517,13 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
             strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);
 
+            // Automatski pokreni AI review za zatvoreni trejd
+            // Ovo popunjava lessons_learned, mistakes i ai_review polja.
+            try {
+                await reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id);
+            } catch (reviewErr: any) {
+                strapi.log.warn(`[Sync] AI Review failed for trade #${newTrade.id}: ${reviewErr.message}`);
+            }
         }
     }
 }));

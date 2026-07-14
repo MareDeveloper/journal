@@ -49,12 +49,20 @@ interface MarketContext {
   vwap?: number;
   rsi14?: number;
   trend: 'bullish' | 'bearish' | 'neutral';
+  /** Trend on the next higher timeframe (e.g., 1H if main is 15m) */
+  higherTimeframeTrend?: {
+    timeframe: string;
+    trend: 'bullish' | 'bearish' | 'neutral';
+    ema20?: number;
+    ema50?: number;
+    currentPrice?: number;
+  };
   supportLevels: number[];
   resistanceLevels: number[];
   /** Supply zones (areas where big bearish volume occurred = resistance) */
-  supplyZones: { price: number; strength: 'strong' | 'moderate' }[];
+  supplyZones: { min: number; max: number; strength: 'strong' | 'moderate' }[];
   /** Demand zones (areas where big bullish volume occurred = support) */
-  demandZones: { price: number; strength: 'strong' | 'moderate' }[];
+  demandZones: { min: number; max: number; strength: 'strong' | 'moderate' }[];
   /** Individual high-volume candles (institutional candles) */
   highVolumeCandles: { price: number; volume: number; direction: 'BULLISH' | 'BEARISH' }[];
 }
@@ -453,12 +461,12 @@ function calculateRSI(data: number[], period: number = 14): number | undefined {
 function detectSupplyDemandZones(
   candles: Candle[]
 ): {
-  supplyZones: { price: number; strength: 'strong' | 'moderate' }[];
-  demandZones: { price: number; strength: 'strong' | 'moderate' }[];
+  supplyZones: { min: number; max: number; strength: 'strong' | 'moderate' }[];
+  demandZones: { min: number; max: number; strength: 'strong' | 'moderate' }[];
   highVolumeCandles: { price: number; volume: number; direction: 'BULLISH' | 'BEARISH' }[];
 } {
-  const supplyZones: { price: number; strength: 'strong' | 'moderate' }[] = [];
-  const demandZones: { price: number; strength: 'strong' | 'moderate' }[] = [];
+  const supplyZones: { min: number; max: number; strength: 'strong' | 'moderate' }[] = [];
+  const demandZones: { min: number; max: number; strength: 'strong' | 'moderate' }[] = [];
   const highVolumeCandles: { price: number; volume: number; direction: 'BULLISH' | 'BEARISH' }[] = [];
 
   if (candles.length < 10) return { supplyZones, demandZones, highVolumeCandles };
@@ -483,56 +491,99 @@ function detectSupplyDemandZones(
     if (c.volume <= 0) continue;
 
     const isBearish = c.close < c.open;
-    const midPrice = (c.high + c.low) / 2;
     const bodyRange = Math.abs(c.close - c.open);
     const candleRange = c.high - c.low;
+    const bodyMid = (c.close + c.open) / 2;
 
     // Determine strength based on how extreme the volume is
     const volumeRatio = c.volume / medianVolume;
     const strength: 'strong' | 'moderate' = volumeRatio >= 3 ? 'strong' : 'moderate';
 
     highVolumeCandles.push({
-      price: midPrice,
+      price: bodyMid,
       volume: c.volume,
       direction: isBearish ? 'BEARISH' : 'BULLISH',
     });
 
     // Bearish high-volume candle = Supply zone (big sellers stepped in)
+    // Zona je gornji deo sveće (od wick high do body high) — prodavci su tu aktivni
     if (isBearish) {
-      supplyZones.push({ price: c.high, strength });
+      const zoneMin = c.open; // body top (open je viši od close za bearish)
+      const zoneMax = c.high; // wick high
+      supplyZones.push({ min: Math.min(zoneMin, zoneMax), max: Math.max(zoneMin, zoneMax), strength });
     }
     // Bullish high-volume candle = Demand zone (big buyers stepped in)
+    // Zona je donji deo sveće (od wick low do body low) — kupci su tu aktivni
     else {
-      demandZones.push({ price: c.low, strength });
+      const zoneMin = c.low;  // wick low
+      const zoneMax = c.close; // body bottom (close je viši od open za bullish)
+      demandZones.push({ min: Math.min(zoneMin, zoneMax), max: Math.max(zoneMin, zoneMax), strength });
     }
   }
 
-  // Cluster nearby zones (within 0.2% for forex, 0.5% for gold)
-  const clusterPrice = (a: number, b: number, tolerance: number) => Math.abs(a - b) <= tolerance;
+  // Cluster nearby zones and enforce max zone width.
+  // Real S/D zones are tight price clusters where institutional orders sit,
+  // NOT wide ranges from candle wick to wick.
+  //
+  // Max zone width: 0.15% of price for forex/index, 0.3% for gold/crypto.
+  // E.g., at 4000 price → max zone width = 6 points (tight cluster).
   const avgPrice = candles.reduce((s, c) => s + c.close, 0) / candles.length;
-  const tolerance = avgPrice < 100 ? avgPrice * 0.002 : avgPrice * 0.005; // 0.2% for forex, 0.5% for gold
+  const isLowPrice = avgPrice < 100; // crypto like BTC/ETH
+  const maxZoneWidth = isLowPrice ? avgPrice * 0.003 : avgPrice * 0.0015; // 0.3% for crypto, 0.15% for forex/index
+  const tolerance = isLowPrice ? avgPrice * 0.003 : avgPrice * 0.0015; // same as max width
 
   const clusterZones = (
-    zones: { price: number; strength: 'strong' | 'moderate' }[]
-  ): { price: number; strength: 'strong' | 'moderate' }[] => {
+    zones: { min: number; max: number; strength: 'strong' | 'moderate' }[]
+  ): { min: number; max: number; strength: 'strong' | 'moderate' }[] => {
     if (zones.length === 0) return [];
-    const sorted = zones.sort((a, b) => a.price - b.price);
+    const sorted = zones.sort((a, b) => a.min - b.min);
     const clustered: typeof zones = [];
-    let current = sorted[0];
+    let current = { ...sorted[0] };
     let hasStrong = current.strength === 'strong';
 
+    const finalizeZone = () => {
+      // Enforce max zone width — if the cluster is too wide, use the strongest
+      // candle's body as the zone center, not the min-max spread.
+      const width = current.max - current.min;
+      if (width > maxZoneWidth) {
+        // Find the strongest candle in this cluster by strength first, then volume
+        const clusterCandles = bigCandles.filter(c => {
+          const cMin = c.close < c.open ? c.open : c.low;
+          const cMax = c.close < c.open ? c.high : c.close;
+          return cMin >= current.min && cMax <= current.max;
+        });
+        if (clusterCandles.length > 0) {
+          // Use the strongest candle's body as the zone center
+          const strongest = clusterCandles.sort((a, b) => b.volume - a.volume)[0];
+          const bodyRange = Math.abs(strongest.close - strongest.open);
+          const bodyMid = (strongest.close + strongest.open) / 2;
+          // Zone is the body range ± small extension for wick
+          const halfExtension = bodyRange * 0.5;
+          current.min = bodyMid - halfExtension;
+          current.max = bodyMid + halfExtension;
+        } else {
+          // Fallback: shrink to max width centered on current midpoint
+          const mid = (current.min + current.max) / 2;
+          current.min = mid - maxZoneWidth / 2;
+          current.max = mid + maxZoneWidth / 2;
+        }
+      }
+      clustered.push({ min: current.min, max: current.max, strength: hasStrong ? 'strong' : 'moderate' });
+    };
+
     for (let i = 1; i < sorted.length; i++) {
-      if (clusterPrice(current.price, sorted[i].price, tolerance)) {
-        // Merge: keep the stronger strength, average the price
+      // Proširi opseg samo ako se zone preklapaju (ne samo blizu) i unutar tolerance
+      if (sorted[i].min <= current.max + tolerance) {
         if (sorted[i].strength === 'strong') hasStrong = true;
-        current.price = (current.price + sorted[i].price) / 2;
+        current.max = Math.max(current.max, sorted[i].max);
+        current.min = Math.min(current.min, sorted[i].min);
       } else {
-        clustered.push({ price: current.price, strength: hasStrong ? 'strong' : 'moderate' });
-        current = sorted[i];
+        finalizeZone();
+        current = { ...sorted[i] };
         hasStrong = current.strength === 'strong';
       }
     }
-    clustered.push({ price: current.price, strength: hasStrong ? 'strong' : 'moderate' });
+    finalizeZone();
     return clustered.slice(0, 5); // Max 5 zones per side
   };
 
@@ -656,13 +707,15 @@ function determineTrend(closes: number[], ema20?: number, ema50?: number): 'bull
 /**
  * Get complete market context for a trading pair
  * This is the main function used by the AI agent
+ * Optionally fetches higher timeframe data for multi-timeframe trend analysis.
  */
 export async function getMarketContext(
   strapi: any,
   userId: number,
   pair: string,
   timeframe: '5m' | '15m' | '1H' | '4H' | '1D' = '4H',
-  environment: 'demo' | 'real' = 'demo'
+  environment: 'demo' | 'real' = 'demo',
+  higherTimeframe?: '15m' | '1H' | '4H' | '1D'
 ): Promise<MarketContext> {
   const epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
   if (!epic) {
@@ -709,6 +762,40 @@ export async function getMarketContext(
   const trend = determineTrend(closes, ema20, ema50);
   const { supplyZones, demandZones, highVolumeCandles } = detectSupplyDemandZones(candles);
 
+  // Fetch higher timeframe trend analysis if requested
+  let higherTimeframeTrend: MarketContext['higherTimeframeTrend'] = undefined;
+  if (higherTimeframe) {
+    try {
+      const higherResolution = resolutionMap[higherTimeframe] || 'HOUR';
+      const higherCandleCount = higherTimeframe === '1D' ? 200 : 168;
+      const higherCandles = await executeWithRetry(
+        strapi, userId, environment, `candles/${epic}/higher`,
+        (client) => fetchCandles(client, epic, higherResolution, higherCandleCount)
+      );
+
+      if (higherCandles.length > 0) {
+        const higherCloses = higherCandles.map(c => c.close);
+        const higherEma20 = calculateEMA(higherCloses, 20);
+        const higherEma50 = calculateEMA(higherCloses, 50);
+        const higherTrend = determineTrend(higherCloses, higherEma20, higherEma50);
+        const higherCurrentPrice = higherCloses[higherCloses.length - 1];
+
+        higherTimeframeTrend = {
+          timeframe: higherTimeframe,
+          trend: higherTrend,
+          ema20: higherEma20,
+          ema50: higherEma50,
+          currentPrice: higherCurrentPrice,
+        };
+
+        strapi.log.info(`[MarketData] Higher timeframe trend for ${pair}: ${higherTimeframe}=${higherTrend.toUpperCase()}`);
+      }
+    } catch (err: any) {
+      strapi.log.warn(`[MarketData] Could not fetch higher timeframe (${higherTimeframe}) data: ${err.message}`);
+      // Non-critical — continue without higher timeframe data
+    }
+  }
+
   return {
     epic,
     instrumentName: pair,
@@ -719,6 +806,7 @@ export async function getMarketContext(
     vwap,
     rsi14,
     trend,
+    higherTimeframeTrend,
     supportLevels: support,
     resistanceLevels: resistance,
     supplyZones,

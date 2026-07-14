@@ -132,6 +132,10 @@ export class AiTrader implements OnInit, OnDestroy {
   // Subscription for incoming alerts from notification bell
   private alertSub: Subscription | null = null;
 
+  // Auto-refresh interval for today's trade log (every 60 seconds)
+  private readonly TRADE_LOG_REFRESH_INTERVAL = 60000;
+  private tradeLogRefreshTimer: any = null;
+
   constructor(
     private authService: AuthService,
     private agentService: AgentService,
@@ -186,6 +190,12 @@ export class AiTrader implements OnInit, OnDestroy {
         this.cdr.detectChanges();
       }
     });
+
+    // Auto-refresh today's trade log every 60 seconds so closed trades
+    // (synced via Trade Sync CRON) appear without requiring a manual page refresh.
+    this.tradeLogRefreshTimer = setInterval(() => {
+      this.loadTodaysLog();
+    }, this.TRADE_LOG_REFRESH_INTERVAL);
   }
 
   ngOnDestroy() {
@@ -194,6 +204,10 @@ export class AiTrader implements OnInit, OnDestroy {
     }
     if (this.engineLogSub) {
       this.engineLogSub.unsubscribe();
+    }
+    if (this.tradeLogRefreshTimer) {
+      clearInterval(this.tradeLogRefreshTimer);
+      this.tradeLogRefreshTimer = null;
     }
   }
 

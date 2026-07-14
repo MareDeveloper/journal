@@ -56,6 +56,8 @@ export interface Strategy {
   imageId?: number;
   tagIds: string[];
   active?: boolean; // Active = AI follows this strategy, inactive = AI skips it
+  /** Trading style — korisnik bira, LLM ne pogađa */
+  style?: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined';
   /** Koje parove ova strategija prati (npr. ["EUR/USD", "GBP/USD"]). Ako je prazno, koriste se globalni sa Settings. */
   pairs?: string[];
   /** Timeframe za candle monitoring: "5m", "15m", "1H", "4H", "1D" */

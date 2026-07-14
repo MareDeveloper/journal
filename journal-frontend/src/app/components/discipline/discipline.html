@@ -242,6 +242,18 @@
                     </button>
                 </div>
 
+                <!-- Trading Style -->
+                <div class="form-group">
+                    <label>Trading Style</label>
+                    <p class="text-hint">
+                        Defines which market data the AI focuses on when validating your zones.
+                        Choose the style that best matches your strategy.
+                    </p>
+                    <select [(ngModel)]="strategyFormStyle" class="add-input">
+                        <option *ngFor="let opt of styleOptions" [value]="opt.value">{{ opt.label }}</option>
+                    </select>
+                </div>
+
                 <!-- Timeframe -->
                 <div class="form-group">
                     <label>Timeframe</label>
