@@ -110,7 +110,7 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
     },
 
     async syncFromEnvironment(user, accountType: string, baseUrl: string) {
-        const apiClient = await getApiClient(this.strapi, user, accountType, baseUrl);
+        const apiClient = await getApiClient(strapi, user, accountType, baseUrl);
 
         // Capital.com API only returns transactions within the last 24 hours.
         // We look back 24 hours to match the API's actual data window.
@@ -236,7 +236,8 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 // to a DIFFERENT transaction in a previous sync run.
                 const allTransactionRefs = new Set(transactions.map(t => t.reference));
                 
-                // First try: match open trades (most common case - trade still open in journal)
+                // First try: match open trades only (most common case - trade still open in journal)
+                // Ovo su AI-auto-executed trejdovi koji još uvek nisu zatvoreni.
                 const openCandidates = openSystemTrades.filter(t => 
                     t.instrument_name === pairName || t.instrument_name === instrumentName
                 );
@@ -246,47 +247,21 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     matchedLocalTrade = openCandidates.sort((a, b) => 
                         new Date(b.entry_time || b.createdAt).getTime() - new Date(a.entry_time || a.createdAt).getTime()
                     )[0];
-                } else {
-                    // Second try: check ALL trades (including closed) to prevent duplicates.
-                    // This catches the case where a previous sync matched a trade (via
-                    // Strategy B) but didn't update external_id properly — however, we
-                    // must ensure we don't match the SAME trade to MULTIPLE transactions.
-                    //
-                    // CRITICAL RULE: If a trade already has an external_id that matches
-                    // ANOTHER transaction in this current batch, we skip it. This prevents
-                    // the bug where trade #1549 (GOLD) gets matched to transaction A at 12:10
-                    // and then to transaction B (different GOLD trade) at 12:20.
-                    const allCandidates = allUserTrades.filter(t => 
-                        (t.instrument_name === pairName || t.instrument_name === instrumentName) &&
-                        t.external_id !== transReference && // Not already matched to THIS transaction
-                        (!t.external_id || !allTransactionRefs.has(t.external_id)) // Not matched to ANY transaction in this batch
-                    );
-                    
-                    if (allCandidates.length > 0) {
-                        // Sort by entry_time descending, take most recent
-                        const sorted = allCandidates.sort((a, b) => 
-                            new Date(b.entry_time || b.createdAt).getTime() - new Date(a.entry_time || a.createdAt).getTime()
-                        );
-                        const bestMatch = sorted[0];
-                        
-                        // Only match if the trade's entry time is close to the transaction time
-                        // (within 7 days). This prevents false matches across months.
-                        const transDate = new Date(trans.dateUtc || trans.date);
-                        const entryTime = new Date(bestMatch.entry_time || bestMatch.createdAt);
-                        const daysDiff = Math.abs(transDate.getTime() - entryTime.getTime()) / (1000 * 60 * 60 * 24);
-                        
-                        if (daysDiff <= 7) {
-                            matchedLocalTrade = bestMatch;
-                            strapi.log.info(`[Sync] Strategy B (closed candidate) matched trade #${bestMatch.id} for transaction ${transReference} (${trans.instrumentName}) — entry was ${daysDiff.toFixed(1)} days before transaction`);
-                        } else {
-                            strapi.log.info(`[Sync] Strategy B found candidate trade #${bestMatch.id} for ${transReference} but entry is ${daysDiff.toFixed(1)} days before — too far, skipping`);
-                        }
-                    }
                 }
             }
 
             // If we found a matching local open trade and it's closed on Capital, UPDATE it
             if (matchedLocalTrade && (isTradeClosed || isClosedOnCapital)) {
+                // ⚠️ SAFETY CHECK: Ne overwajtuj trejd koji je već zatvoren sa podacima
+                // (ima postavljen exit_time, close_reason ili profit_loss).
+                // Ovo sprečava da se ručni trejdovi (npr. +$19) slučajno prepišu
+                // sa podacima AI trejda (-$7.33) kada Capital.com vrati transakciju
+                // za isti instrument.
+                if (matchedLocalTrade.status_type === 'closed' && (matchedLocalTrade.exit_time || matchedLocalTrade.close_reason || matchedLocalTrade.profit_loss)) {
+                    strapi.log.info(`[Sync] ⚠️ Trade #${matchedLocalTrade.id} (${trans.instrumentName}) is already closed with data. Skipping update to prevent overwrite.`);
+                    continue;
+                }
+
                 strapi.log.info(`[Sync] Found matching open trade #${matchedLocalTrade.id} for transaction ${transReference} (${trans.instrumentName}). Updating with close data...`);
 
                 let closeReason = trans.note || 'Trade closed';

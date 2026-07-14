@@ -224,7 +224,12 @@ export async function getAuthenticatedClient(
 
         return result.auth;
       } catch (error: any) {
-        strapi.log.error(`[Capital] Auth failed for user ${userId} (${environment}):`, error.response?.data?.errorCode || error.message);
+        const logMsg = `[Capital] Auth failed for user ${userId} (${environment}): ${error.response?.data?.errorCode || error.message}`;
+        if (strapi && typeof strapi.log?.error === 'function') {
+          strapi.log.error(logMsg);
+        } else {
+          console.error(logMsg);
+        }
         throw new Error(error.response?.data?.errorCode || 'Failed to authenticate with Capital.com');
       } finally {
         authLocks.delete(cacheKey);
@@ -233,7 +238,9 @@ export async function getAuthenticatedClient(
 
     authLocks.set(cacheKey, pendingAuth);
   } else {
-    strapi.log.debug(`[Capital] Waiting for ongoing auth to ${environment}...`);
+    if (strapi && typeof strapi.log?.debug === 'function') {
+      strapi.log.debug(`[Capital] Waiting for ongoing auth to ${environment}...`);
+    }
   }
 
   const auth = await pendingAuth;
@@ -318,7 +325,9 @@ export async function executeWithRetry<T>(
   } catch (error: any) {
     // If it's a 401 and we haven't retried yet, refresh auth and try once more
     if (error?.response?.status === 401 && !retried) {
-      strapi.log.warn(`[Capital] 401 on ${label} — refreshing auth and retrying...`);
+      if (strapi && typeof strapi.log?.warn === 'function') {
+        strapi.log.warn(`[Capital] 401 on ${label} — refreshing auth and retrying...`);
+      }
       // Small delay to let the rate limiter settle and avoid immediate re-collision
       await new Promise(resolve => setTimeout(resolve, 500));
       const auth = await refreshAuth(strapi, userId, environment);

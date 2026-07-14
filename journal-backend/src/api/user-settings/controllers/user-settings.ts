@@ -125,9 +125,12 @@ export default {
 
     // ======================================
     // PROTECT AI SETTINGS — only the app owner (email from .env) can update AI fields
+    // ai_trader_risk_percent, ai_trader_max_daily_trades, ai_trader_environment, and
+    // ai_monitor_auto_execute are Trading Settings (not AI Settings) — any user can update them.
+    // Only ai_provider and ai_api_key require owner permission.
     // ======================================
-    const hasOwnerUpdate = ai_provider !== undefined || ai_api_key !== undefined || ai_trader_risk_percent !== undefined || ai_trader_max_daily_trades !== undefined || ai_trader_environment !== undefined;
-    if (hasOwnerUpdate) {
+    const hasOwnerOnlyUpdate = ai_provider !== undefined || ai_api_key !== undefined;
+    if (hasOwnerOnlyUpdate) {
       // Resolve numeric ID to check the user's email
       let idForCheck: number;
       if (typeof user.id === 'number') {
