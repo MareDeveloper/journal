@@ -34,9 +34,23 @@
         </div>
 
         <div class="engine-log-body" *ngIf="!engineLogsCollapsed">
-          <div class="engine-log-empty" *ngIf="engineLogs.length === 0">
-            <i class="fa-solid fa-clock"></i>
-            <span>Waiting for Price Engine activity...</span>
+          <!-- AI Monitoring is OFF — PE ne radi -->
+          <div class="engine-log-empty" *ngIf="engineLogs.length === 0 && !aiMonitoringEnabled">
+            <i class="fa-solid fa-circle-pause" style="color: var(--warning-color);"></i>
+            <div class="engine-log-empty-text">
+              <span class="empty-title">Price Engine is Inactive</span>
+              <span class="empty-desc">AI Monitoring is disabled in 
+                <a href="/settings" class="settings-link">Settings → Trading Settings</a>.
+                Enable it to start tracking your zones.</span>
+            </div>
+          </div>
+          <!-- AI Monitoring is ON ali PE još nema logova (čeka zonu) -->
+          <div class="engine-log-empty" *ngIf="engineLogs.length === 0 && aiMonitoringEnabled">
+            <i class="fa-solid fa-microchip" style="color: var(--primary-color);"></i>
+            <div class="engine-log-empty-text">
+              <span class="empty-title">Price Engine is Active</span>
+              <span class="empty-desc">Waiting for price to enter your monitored zones...</span>
+            </div>
           </div>
           <div class="engine-log-list" *ngIf="engineLogs.length > 0">
             <div class="engine-log-item" *ngFor="let log of engineLogs"

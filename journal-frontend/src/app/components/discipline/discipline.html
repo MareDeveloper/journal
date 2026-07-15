@@ -488,8 +488,8 @@
                         </div>
                         <p class="zd-reasoning">{{ zone.reasoning }}</p>
 
-                        <!-- Suggested improvements -->
-                        <div class="zd-suggestion" *ngIf="zone.suggestedMin !== undefined && zone.suggestedMax !== undefined">
+                        <!-- Suggested improvements — only if min !== max (valid range) -->
+                        <div class="zd-suggestion" *ngIf="zone.suggestedMin !== undefined && zone.suggestedMax !== undefined && zone.suggestedMin !== zone.suggestedMax">
                             <div class="zd-suggestion-header">
                                 <i class="fa-solid fa-lightbulb"></i> Suggested Improvement
                             </div>

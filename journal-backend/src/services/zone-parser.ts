@@ -315,42 +315,36 @@ function parseStrategy(
   const strategyDescriptionRaw = strategy.description || '';
 
   // ====================================
-  // 1. Izvuci entry zonu (strukturirana polja IMU prioritet)
+  // 1. Izvuci entry zone (strukturirana polja IMU prioritet)
   // ====================================
   // Prioritet: zones[] (novi format) > entryZoneMin/entryZoneMax (stari format) > opis
-  let rawMin: number | undefined = strategy.entryZoneMin;
-  let rawMax: number | undefined = strategy.entryZoneMax;
+  // Podržava višestruke zone u nizu — svaka će kreirati poseban ActiveZone
 
-  // Novi format: strategy.zones = [{ min, max }, ...]
-  // Za sada uzimamo samo prvu zonu iz niza za backward compatibility
-  // (višestruke zone po strategiji će se podržati kasnije)
-  if ((rawMin === undefined || rawMax === undefined) && strategy.zones && strategy.zones.length > 0) {
-    rawMin = strategy.zones[0].min;
-    rawMax = strategy.zones[0].max;
-  }
+  interface RawZone { min: number; max: number }
+  let rawZones: RawZone[] = [];
 
-  // Ako nema strukturiranih polja, probaj iz opisa
-  if (rawMin === undefined || rawMax === undefined) {
+  if (strategy.zones && strategy.zones.length > 0) {
+    // Novi format: strategy.zones = [{ min, max }, ...]
+    // Filtriraj samo validne zone (min i max su brojevi i različiti)
+    rawZones = strategy.zones.filter((z): z is RawZone =>
+      typeof z.min === 'number' && typeof z.max === 'number' &&
+      !isNaN(z.min) && !isNaN(z.max) && z.min !== z.max
+    );
+  } else if (strategy.entryZoneMin !== undefined && strategy.entryZoneMax !== undefined) {
+    // Stari format: entryZoneMin/entryZoneMax — tretiraj kao jednu zonu
+    rawZones = [{ min: strategy.entryZoneMin, max: strategy.entryZoneMax }];
+  } else {
+    // Probaj iz opisa
     const parsedFromDesc = parseZoneFromDescription(strategyDescriptionRaw);
     if (parsedFromDesc) {
-      rawMin = parsedFromDesc.rawMin;
-      rawMax = parsedFromDesc.rawMax;
+      rawZones = [{ min: parsedFromDesc.rawMin, max: parsedFromDesc.rawMax }];
     }
   }
 
-  // Ako ni posle svega nemamo zonu, preskoči strategiju
-  if (rawMin === undefined || rawMax === undefined) {
+  // Ako ni posle svega nemamo zone, preskoči strategiju
+  if (rawZones.length === 0) {
     return zones;
   }
-
-  // Odredi smer zone na osnovu redosleda koji je korisnik uneo
-  // Ako je uneo "from 1.32894 to 1.32248" (opadajuce) → SELL
-  // Ako je uneo "from 4030.37 to 4094.11" (rastuce) → BUY
-  const zoneDirection: 'BUY' | 'SELL' = rawMin < rawMax ? 'BUY' : 'SELL';
-
-  // entryZoneMin uvek sadrzi donju vrednost (support), entryZoneMax gornju (resistance)
-  const entryZoneMin = Math.min(rawMin, rawMax);
-  const entryZoneMax = Math.max(rawMin, rawMax);
 
   // ====================================
   // 2. Izvuci pair-ove
@@ -412,7 +406,7 @@ function parseStrategy(
   const rrSource: 'manual' | 'ai_dynamic' | 'default' = riskRewardRatio ? 'manual' : undefined;
 
   // ====================================
-  // 5. Kreiraj zonu za svaki pair
+  // 5. Kreiraj zonu za svaki pair × svaku entry zonu
   // ====================================
   for (const pair of pairs) {
     const epic = resolveEpic(pair);
@@ -421,25 +415,34 @@ function parseStrategy(
       continue;
     }
 
-    zones.push({
-      userId,
-      strategyId,
-      strategyName,
-      strategyDescription: strategyDescriptionRaw || undefined,
-      style: strategy.style || undefined,
-      pair: normalizePairName(pair),
-      epic,
-      entryZoneMin,
-      entryZoneMax,
-      zoneDirection,
-      timeframe,
-      environment,
-      autoExecute,
-      riskPercent,
-      active: true,
-      // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
-      ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
-    });
+    for (const rawZone of rawZones) {
+      // Odredi smer zone na osnovu redosleda koji je korisnik uneo
+      const zoneDirection: 'BUY' | 'SELL' = rawZone.min < rawZone.max ? 'BUY' : 'SELL';
+
+      // entryZoneMin uvek sadrzi donju vrednost (support), entryZoneMax gornju (resistance)
+      const entryZoneMin = Math.min(rawZone.min, rawZone.max);
+      const entryZoneMax = Math.max(rawZone.min, rawZone.max);
+
+      zones.push({
+        userId,
+        strategyId,
+        strategyName,
+        strategyDescription: strategyDescriptionRaw || undefined,
+        style: strategy.style || undefined,
+        pair: normalizePairName(pair),
+        epic,
+        entryZoneMin,
+        entryZoneMax,
+        zoneDirection,
+        timeframe,
+        environment,
+        autoExecute,
+        riskPercent,
+        active: true,
+        // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
+        ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
+      });
+    }
   }
 
   return zones;

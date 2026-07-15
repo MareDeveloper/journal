@@ -437,12 +437,32 @@ The score should be a number from 0-100 indicating the plan's completeness and q
         true // manualTrigger — skip 6h cache, koristi 1h umesto toga
       );
 
-      // Čekamo do 30 sekundi za rezultat
+      // Čekamo do 120 sekundi za rezultat (LLM poziv može trajati 30-60s)
       const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error('Validation timed out after 30s')), 30000)
+        setTimeout(() => reject(new Error('Validation timed out')), 120000)
       );
 
-      const result = await Promise.race([validationPromise, timeoutPromise]);
+      let result: any;
+      try {
+        result = await Promise.race([validationPromise, timeoutPromise]);
+      } catch (timeoutError: any) {
+        // Timeout nastupio — LLM je možda još uvek u procesu, ali zone su verovatno već sačuvane u bazi.
+        // Vraćamo delimičan uspeh umesto error-a, frontend će prikazati info poruku.
+        strapi.log.warn(`[TradingPlan] Zone validation timed out (120s) for user ${numericId}, but may still complete in background.`);
+
+        // Pokušaj da dobavimo ažurirane strategije iz baze (ako je LLM već sačuvao)
+        const partiallyUpdatedUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: numericId }
+        });
+
+        return {
+          ok: true,
+          message: '⏳ Validation is still processing. The results will appear shortly — please refresh the page in a moment.',
+          data: {
+            strategies: partiallyUpdatedUser?.trading_plan?.strategies || [],
+          },
+        };
+      }
 
       // Vrati ažuriranu strategiju nakon validacije
       const updatedUser = await strapi.db.query('plugin::users-permissions.user').findOne({
