@@ -236,10 +236,12 @@ function calculateTradeLevels(
     ? (actualRiskAmount / accountBalance) * 100
     : 0;
 
-  // ---- 5. Build entry zone ----
-  const entryZone = direction === 'BUY'
-    ? `${(currentBid * 0.999).toFixed(4)} - ${currentBid.toFixed(4)}`
-    : `${currentAsk.toFixed(4)} - ${(currentAsk * 1.001).toFixed(4)}`;
+  // ---- 5. Build entry zone using mid-point of bid/ask spread ----
+  const entryMid = direction === 'BUY'
+    ? (currentBid + currentAsk) / 2
+    : (currentAsk + currentBid) / 2;
+  // Zone width = 0.1% around mid-point (narrow but realistic)
+  const entryZone = `${(entryMid * 0.9995).toFixed(4)} - ${(entryMid * 1.0005).toFixed(4)}`;
 
   // ---- 6. Risk level assessment ----
   const riskLevel: 'low' | 'medium' | 'high' = 

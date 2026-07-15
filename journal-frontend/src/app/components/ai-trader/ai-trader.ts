@@ -119,6 +119,16 @@ export class AiTrader implements OnInit, OnDestroy {
   private readonly MAX_ENGINE_LOGS = 50;
   private engineLogSub: Subscription | null = null;
 
+  /** Da li je AI Monitoring uključen u Settings-u (od toga zavisi da li je PE aktivan) */
+  aiMonitoringEnabled: boolean = false;
+
+  /**
+   * Set za deduplikaciju Phase 1 logova — pamti (pair:integerPrice) parove
+   * koje smo već prikazali. Resetuje se na 500 unosa da ne naraste previše.
+   */
+  private readonly priceLevelLogsSeen: Set<string> = new Set();
+  private readonly MAX_PRICE_LEVELS = 500;
+
   // Left column resize
   leftColumnWidth: number = 340;
   leftColumnCollapsed: boolean = false;
@@ -172,6 +182,26 @@ export class AiTrader implements OnInit, OnDestroy {
 
     // Subscribe to real-time Price Engine phase logs
     this.engineLogSub = this.socketService.onPriceEngineLog().subscribe((log) => {
+      // Deduplikacija Phase 1 logova: samo jedan log po celobrojnom nivou cene (pair + integer level)
+      // Phase 1 Log with price_in_zone = cena se menja na svakom tick-u, prikazujemo samo na promeni celog broja
+      if (log.phase === 'phase1' && log.price !== undefined) {
+        const priceLevel = Math.floor(log.price);
+        const levelKey = `${log.pair}:${log.timeframe || '?'}:${priceLevel}`;
+
+        if (this.priceLevelLogsSeen.has(levelKey)) {
+          // Već imamo log za ovaj price level — preskačemo
+          return;
+        }
+
+        // Dodaj u set
+        this.priceLevelLogsSeen.add(levelKey);
+
+        // Prevent unlimited growth — ako set postane prevelik, očisti starije unose
+        if (this.priceLevelLogsSeen.size > this.MAX_PRICE_LEVELS) {
+          this.priceLevelLogsSeen.clear();
+        }
+      }
+
       this.engineLogs.unshift(log);
       // Keep only the latest entries
       if (this.engineLogs.length > this.MAX_ENGINE_LOGS) {
@@ -252,6 +282,10 @@ export class AiTrader implements OnInit, OnDestroy {
         }
         if (user.ai_trader_max_daily_trades !== undefined) {
           this.settings.maxDailyTrades = user.ai_trader_max_daily_trades;
+        }
+        // AI Monitoring status (od toga zavisi da li je Price Engine aktivan)
+        if (user.ai_monitor_enabled !== undefined) {
+          this.aiMonitoringEnabled = user.ai_monitor_enabled;
         }
         // Now load account and positions with the correct environment
         this.loadAccountInfo();
@@ -458,7 +492,9 @@ export class AiTrader implements OnInit, OnDestroy {
     const riskPercentSetting = alert.riskPercent || this.settings.riskPercent;
 
     const entryParts = alert.entryZone.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
-    const entryPrice = entryParts[0] || 0;
+    const entryPrice = entryParts.length >= 2
+      ? (entryParts[0] + entryParts[1]) / 2  // mid-point zone
+      : entryParts[0] || 0;
     const sl = parseFloat(alert.stopLoss) || 0;
     const tp = parseFloat(alert.takeProfit) || 0;
 
@@ -549,9 +585,11 @@ export class AiTrader implements OnInit, OnDestroy {
     const setup = response.setupData!;
     const balance = this.accountInfo?.balance || 10000;
 
-    // Parse entry zone (e.g. "1.0850 - 1.0860") -> use the first value as entry price
+    // Parse entry zone (e.g. "1.0850 - 1.0860") -> use the middle of zone as entry price
     const entryParts = setup.entryZone!.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
-    const entryPrice = entryParts[0] || 0;
+    const entryPrice = entryParts.length >= 2
+      ? (entryParts[0] + entryParts[1]) / 2  // mid-point zone
+      : entryParts[0] || 0;
 
     const sl = parseFloat(setup.stopLoss!);
     const tp = parseFloat(setup.takeProfit!);
@@ -630,7 +668,9 @@ export class AiTrader implements OnInit, OnDestroy {
 
     const balance = this.accountInfo.balance;
     const entryParts = this.suggestedTrade.entryZone.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
-    const entryPrice = entryParts[0] || 0;
+    const entryPrice = entryParts.length >= 2
+      ? (entryParts[0] + entryParts[1]) / 2  // mid-point zone
+      : entryParts[0] || 0;
     const priceRisk = Math.abs(entryPrice - this.editableStopLoss);
     const riskPercent = this.settings.riskPercent / 100;
     const riskAmount = balance * riskPercent;
@@ -675,7 +715,10 @@ export class AiTrader implements OnInit, OnDestroy {
     this.executing = true;
     this.executionResult = null;
 
-    const entryPrice = parseFloat(this.suggestedTrade.entryZone.split(/[-–]/)[0].trim());
+    const entryParts = this.suggestedTrade.entryZone.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
+    const entryPrice = entryParts.length >= 2
+      ? (entryParts[0] + entryParts[1]) / 2  // mid-point zone
+      : entryParts[0] || 0;
 
     const request: TradeExecutionRequest = {
       pair: this.suggestedTrade.pair,
@@ -994,6 +1037,7 @@ export class AiTrader implements OnInit, OnDestroy {
    */
   clearEngineLogs() {
     this.engineLogs = [];
+    this.priceLevelLogsSeen.clear();
   }
 
   // =========================================

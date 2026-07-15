@@ -773,7 +773,8 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
 
         if (response.direction === 'BUY') {
           if (!entryZone || !/\d/.test(entryZone)) {
-            entryZone = `${(currentBid * 0.9998).toFixed(4)} - ${currentBid.toFixed(4)}`;
+            const mid = (currentBid + currentAsk) / 2;
+            entryZone = `${(mid * 0.9995).toFixed(4)} - ${(mid * 1.0005).toFixed(4)}`;
           }
           if (!stopLoss || !/\d/.test(stopLoss)) {
             // SL: use the nearest support level below price, or EMA20/50, or 0.5% below
@@ -793,7 +794,8 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
           }
         } else if (response.direction === 'SELL') {
           if (!entryZone || !/\d/.test(entryZone)) {
-            entryZone = `${currentAsk.toFixed(4)} - ${(currentAsk * 1.0002).toFixed(4)}`;
+            const mid = (currentBid + currentAsk) / 2;
+            entryZone = `${(mid * 0.9995).toFixed(4)} - ${(mid * 1.0005).toFixed(4)}`;
           }
           if (!stopLoss || !/\d/.test(stopLoss)) {
             // SL: use the nearest resistance level above price

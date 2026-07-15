@@ -625,10 +625,19 @@ export class Discipline implements OnInit {
               }
             }
           }
-          this.toastService.success(
-            response.message || 'Zone validation completed successfully!',
-            { position: 'bottom-center', duration: 5000 }
-          );
+
+          // Ako je validacija još uvek u procesu (timeout na backendu), prikaži info umesto success
+          if (response.message?.includes('still processing') || response.message?.includes('⏳')) {
+            this.toastService.info(
+              response.message || 'Validation is still processing. Please refresh the page in a moment.',
+              { position: 'bottom-center', duration: 8000 }
+            );
+          } else {
+            this.toastService.success(
+              response.message || 'Zone validation completed successfully!',
+              { position: 'bottom-center', duration: 5000 }
+            );
+          }
           this.cdr.detectChanges();
         } else {
           this.toastService.error('Validation returned an unexpected response.', { position: 'bottom-center', duration: 5000 });
@@ -701,6 +710,12 @@ export class Discipline implements OnInit {
   applyZoneSuggestion(strategy: Strategy, zoneIndex: number, suggestion: ZoneAnalysisItem) {
     if (!suggestion.suggestedMin && !suggestion.suggestedMax) {
       this.toastService.info('No suggestion available for this zone.', { position: 'bottom-center' });
+      return;
+    }
+
+    // Validacija: zona mora imati opseg (min !== max)
+    if (suggestion.suggestedMin !== undefined && suggestion.suggestedMax !== undefined && suggestion.suggestedMin === suggestion.suggestedMax) {
+      this.toastService.error('Invalid suggestion: min and max must be different values.', { position: 'bottom-center' });
       return;
     }
 

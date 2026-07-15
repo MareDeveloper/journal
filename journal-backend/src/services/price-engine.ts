@@ -1282,6 +1282,8 @@ The trader has defined their style as "${(strategy as any).style || firstZone.st
 - Suggested zone boundaries MUST exactly match or be very near (within 0.1%) an existing S/D zone range, S/R level, or EMA
 - NEVER suggest a zone that is not supported by the provided market data
 - If no good alternative exists, set suggestedMin and suggestedMax to null
+- suggestedMin and suggestedMax MUST be different values — a zone must have a range (min < max), never a single price level
+- If the only nearby level is a single price (Support/Resistance line, EMA value, VWAP), use it as the CENTER of the zone and add a ±0.1% buffer around it to create a valid range. For example, if Support is at 4013.89, suggest 4012.87 — 4014.91 (4013.89 ± 0.1%).
 - For counter-trend C-rated zones (no level match), always suggest moving to the OPPOSITE direction on the trend-aligned side if a strong level exists
 - For counter-trend B-rated zones (Pending Reversal), keep the zone at the same S/D level but may suggest tightening the range around the strongest part of the zone`;
 
@@ -1382,8 +1384,10 @@ Respond with this EXACT JSON structure. No other text:
           rating: ['A', 'B', 'C'].includes(z.rating) ? z.rating : 'C',
           aligned: z.aligned === true,
           reasoning: z.reasoning || 'No reasoning provided',
-          ...(z.suggestedMin !== null && z.suggestedMin !== undefined ? { suggestedMin: z.suggestedMin } : {}),
-          ...(z.suggestedMax !== null && z.suggestedMax !== undefined ? { suggestedMax: z.suggestedMax } : {}),
+          // Validacija: zona mora imati opseg (min !== max), inače ignoriši predlog
+          ...(z.suggestedMin !== null && z.suggestedMin !== undefined && z.suggestedMax !== null && z.suggestedMax !== undefined && z.suggestedMin !== z.suggestedMax
+            ? { suggestedMin: z.suggestedMin, suggestedMax: z.suggestedMax }
+            : {}),
         })) : [],
         styleDetected: ['swing', 'day_trading', 's_and_r', 's_and_d', 'combined'].includes(parsed.styleDetected)
           ? parsed.styleDetected : 'unknown',
@@ -1475,7 +1479,7 @@ Respond with this EXACT JSON structure. No other text:
       // Proveri koje zone su predložene za ažuriranje
       let updated = false;
       for (const zoneAnalysis of analysis.zones) {
-        if (zoneAnalysis.suggestedMin !== undefined && zoneAnalysis.suggestedMax !== undefined) {
+        if (zoneAnalysis.suggestedMin !== undefined && zoneAnalysis.suggestedMax !== undefined && zoneAnalysis.suggestedMin !== zoneAnalysis.suggestedMax) {
           // Pronađi odgovarajuću zonu u strategiji
           const zoneIndex = currentZones.findIndex(
             (z: any) => Math.abs(z.min - zoneAnalysis.min) < 0.01 && Math.abs(z.max - zoneAnalysis.max) < 0.01
@@ -1872,7 +1876,7 @@ If NO, explain which rule is not satisfied.`;
       user: zone.userId,
       pair: zone.pair,
       direction: direction,
-      entryZone: `${(entryPrice * 0.999).toFixed(5)} - ${entryPrice.toFixed(5)}`,
+      entryZone: `${(entryPrice * 0.9995).toFixed(5)} - ${(entryPrice * 1.0005).toFixed(5)}`,
       stopLoss: stopLoss.toFixed(5),
       takeProfit: takeProfit.toFixed(5),
       confidence: llmResult.confidence,
@@ -1907,7 +1911,7 @@ If NO, explain which rule is not satisfied.`;
     await this.sendAutoExecuteEmailNotification({
       pair: zone.pair,
       direction: direction,
-      entryZone: `${(entryPrice * 0.999).toFixed(5)} - ${entryPrice.toFixed(5)}`,
+      entryZone: `${(entryPrice * 0.9995).toFixed(5)} - ${(entryPrice * 1.0005).toFixed(5)}`,
       stopLoss: stopLoss.toFixed(5),
       takeProfit: takeProfit.toFixed(5),
       confidence: llmResult.confidence,
@@ -2298,12 +2302,13 @@ If NO, explain which rule is not satisfied.`;
       if (!io) return;
 
       // Emituj korisniku (u room user:{userId})
-      if (data.userId) {
+      // Samo ako userId postoji i nije 0 (0 = globalni događaj poput circuit_breaker)
+      if (data.userId && data.userId > 0) {
         io.to(`user:${data.userId}`).emit(eventName, data);
+      } else {
+        // Globalni događaji (npr. circuit_breaker sa userId: 0) idu svima
+        io.emit(eventName, data);
       }
-
-      // Takođe emituj globalno za sve povezane klijente
-      io.emit(eventName, data);
     } catch (err: any) {
       this.strapi.log.warn(`[PriceEngine] Socket.io emit failed: ${err.message}`);
     }

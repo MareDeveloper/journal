@@ -210,9 +210,17 @@ export class SocketService implements OnDestroy {
 
   /**
    * Observable za price-engine:log događaje (real-time phase logs).
+   * Automatski filtrira samo logove za trenutno ulogovanog korisnika.
    */
   onPriceEngineLog(): Observable<PriceEngineLogEvent> {
-    return this.priceEngineLogSubject.asObservable();
+    return this.priceEngineLogSubject.asObservable().pipe(
+      filter(data => {
+        // Globalni događaji (circuit_breaker sa userId: 0) propuštamo svima
+        if (data.userId === 0) return true;
+        // Inače samo logovi za trenutnog korisnika
+        return this.userId === null || data.userId === this.userId;
+      })
+    );
   }
 
   /**
