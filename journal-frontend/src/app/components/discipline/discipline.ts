@@ -50,6 +50,7 @@ export class Discipline implements OnInit {
   readonly styleOptions: { value: string; label: string }[] = [
     { value: 'swing', label: 'Swing Trading (EMAs, trend, VWAP)' },
     { value: 'day_trading', label: 'Day Trading (S&D zones, VWAP, RSI)' },
+    { value: 'scalping', label: 'Scalping (fast entries, immediate rejection)' },
     { value: 's_and_r', label: 'Support & Resistance (structural levels)' },
     { value: 's_and_d', label: 'Supply & Demand (volume zones only)' },
     { value: 'combined', label: 'Combined (all levels equally)' },

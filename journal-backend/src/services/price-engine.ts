@@ -903,6 +903,34 @@ export class PriceEngine {
       }
 
       try {
+        // ============================================
+        // DAILY TRADE LIMIT CHECK — pre izvršenja trejda
+        // ============================================
+        // Ponovo proveri limit pre nego što se trejd izvrši, jer je moguće
+        // da je druga zona za istog korisnika već izvršila trejd u ovom tick ciklusu.
+        if (zone.autoExecute) {
+          const hasReachedLimit = await this.hasReachedDailyTradeLimit(zone.userId);
+          if (hasReachedLimit) {
+            usersToSkip.add(zone.userId);
+            this.strapi.log.warn(
+              `[PriceEngine] ⏸️ User ${zone.userId}: daily trade limit reached (re-checked before executeTrade). Trade skipped.`
+            );
+            this.emitSocketEvent('price-engine:log', {
+              userId: zone.userId,
+              phase: 'daily_limit',
+              status: 'reached',
+              pair: zone.pair,
+              timeframe: zone.timeframe,
+              message: `⏸️ Daily trade limit reached — trade skipped (pre-execution check)`,
+              timestamp: Date.now(),
+            });
+            continue; // Preskoči ovu zonu, idi na sledeću
+          }
+        }
+        // ============================================
+        // KRAJ DAILY TRADE LIMIT CHECK
+        // ============================================
+
         await this.executeTrade(
           zone,
           llmResult.direction || 'BUY',
@@ -1604,6 +1632,16 @@ Respond with this EXACT JSON structure. No other text:
       const strategyDesc = zone.strategyDescription || '';
       const hasStrategyDesc = strategyDesc.length > 0;
 
+      // Trading style određuje količinu konteksta i instrukcije za LLM
+      // Trading style određuje količinu konteksta i instrukcije za LLM
+      const style = zone.style || 'day_trading';
+      // Broj prethodnih sveća koje šaljemo LLM-u zavisi od stila:
+      // - Scalping: 8 sveća (brza reakcija, samo immediate context)
+      // - Day Trading: 20 sveća (balans brzine i analize)
+      // - Swing: 30 sveća (širi kontekst, više potvrda)
+      // - s_and_r / s_and_d / combined: 20 sveća (kao day_trading)
+      const styleCandleCount = style === 'scalping' ? 8 : style === 'swing' ? 30 : 20;
+
       // Zone boundary touch detection
       const touchedUpperBoundary = candle.high >= zone.entryZoneMax;
       const touchedLowerBoundary = candle.low <= zone.entryZoneMin;
@@ -1617,12 +1655,23 @@ Respond with this EXACT JSON structure. No other text:
       let trendInfo = '';
       try {
         const { getMarketContext } = await import('../api/agent/services/market-data.js');
+        // Odredi viši timeframe za multi-timeframe trend analizu
+        // Ako je zone timeframe 5m → viši je 15m, ako je 15m → 1H, itd.
+        const higherTimeframeMap: Record<string, '15m' | '1H' | '4H' | '1D'> = {
+          '5m': '15m',
+          '15m': '1H',
+          '1H': '4H',
+          '4H': '1D',
+        };
+        const higherTf = higherTimeframeMap[zone.timeframe] || undefined;
+
         const marketCtx = await getMarketContext(
           this.strapi,
           zone.userId,
           zone.pair,
           (zone.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
-          zone.environment
+          zone.environment,
+          higherTf  // ← Prosleđujemo viši timeframe za multi-timeframe trend analizu
         );
 
         if (marketCtx) {
@@ -1632,19 +1681,37 @@ Respond with this EXACT JSON structure. No other text:
           const vwap = marketCtx.vwap ? marketCtx.vwap.toFixed(4) : 'N/A';
           const rsi = marketCtx.rsi14 ? marketCtx.rsi14.toFixed(1) : 'N/A';
 
-          trendInfo = `Trend: ${marketCtx.trend.toUpperCase()}
+          // Viši timeframe trend (multi-timeframe analiza)
+          let higherTfStr = '';
+          if (marketCtx.higherTimeframeTrend) {
+            const ht = marketCtx.higherTimeframeTrend;
+            const htPriceVsEma20 = typeof ht.ema20 === 'number' && typeof ht.currentPrice === 'number'
+              ? (ht.currentPrice > ht.ema20 ? 'ABOVE' : 'BELOW')
+              : 'N/A';
+            const htEma20VsEma50 = typeof ht.ema20 === 'number' && typeof ht.ema50 === 'number'
+              ? (ht.ema20 > ht.ema50 ? 'ABOVE' : 'BELOW')
+              : 'N/A';
+            higherTfStr = `
+Higher Timeframe (${ht.timeframe}) Trend: ${ht.trend.toUpperCase()}
+  Price is ${htPriceVsEma20} HT-EMA20 | HT-EMA20 is ${htEma20VsEma50} HT-EMA50
+  HT-EMA20: ${typeof ht.ema20 === 'number' ? ht.ema20.toFixed(4) : 'N/A'} | HT-EMA50: ${typeof ht.ema50 === 'number' ? ht.ema50.toFixed(4) : 'N/A'}`;
+          }
+
+          trendInfo = `--- PRIMARY TIMEFRAME (${zone.timeframe}) ---
+Trend: ${marketCtx.trend.toUpperCase()}
 EMA20: ${ema20} | EMA50: ${ema50} | VWAP: ${vwap} | RSI(14): ${rsi}
 Support Levels: ${marketCtx.supportLevels.length > 0 ? marketCtx.supportLevels.map(s => s.toFixed(4)).join(', ') : 'N/A'}
 Resistance Levels: ${marketCtx.resistanceLevels.length > 0 ? marketCtx.resistanceLevels.map(r => r.toFixed(4)).join(', ') : 'N/A'}
 Supply Zones (high-volume bearish candles = resistance): ${marketCtx.supplyZones.length > 0 ? marketCtx.supplyZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ') : 'N/A'}
 Demand Zones (high-volume bullish candles = support): ${marketCtx.demandZones.length > 0 ? marketCtx.demandZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ') : 'N/A'}
-High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.length > 0 ? marketCtx.highVolumeCandles.map((c: any) => `${c.direction} @ ${c.price.toFixed(4)} (vol: ${c.volume})`).join(', ') : 'N/A'}`;
+High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.length > 0 ? marketCtx.highVolumeCandles.map((c: any) => `${c.direction} @ ${c.price.toFixed(4)} (vol: ${c.volume})`).join(', ') : 'N/A'}${higherTfStr}`;
 
-          //           Poslednjih 5 sveća pre zatvorene (za trend kontekst)
+          //           Poslednjih N sveća (pre zatvorene) za trend kontekst
+          //           Broj zavisi od trading style-a: scalping=8, day_trading=20, swing=30
           const recentCandles = marketCtx.candles || [];
           if (recentCandles.length > 1) {
-            // Uzmi poslednjih 5, ali isključi trenutnu (close) candle
-            const prevCandles = recentCandles.slice(-6, -1).reverse();
+            // Uzmi poslednjih styleCandleCount, ali isključi trenutnu (close) candle
+            const prevCandles = recentCandles.slice(-(styleCandleCount + 1), -1).reverse();
             previousCandlesStr = prevCandles.map((c: any, i: number) => {
               const dir = c.close > c.open ? 'BULLISH' : 'BEARISH';
               return `    [Candle -${i + 1}] O=${c.open.toFixed(4)} H=${c.high.toFixed(4)} L=${c.low.toFixed(4)} C=${c.close.toFixed(4)} ${dir}`;
@@ -1665,6 +1732,71 @@ Zone Rating: ${zone.aiRating}${zone.confidenceScore ? ` (score: ${zone.confidenc
 Last Analyzed: ${hoursSinceAnalysis}h ago`;
       }
 
+      // Trading style instrukcije za LLM — kako da analizira sveće u zavisnosti od stila
+      const styleInstructions = (() => {
+        switch (style) {
+          case 'scalping':
+            return `## TRADING STYLE: SCALPING
+RULES:
+- Focus on IMMEDIATE rejection signals on the candle itself
+- Volume must spike (high relative to recent candles) — low volume = ranging, DO NOT enter
+- Enter on the signal candle itself; do NOT wait for confirmation candles
+- Higher timeframe trend is LESS important — micro-structure and order flow matter more
+- The entry zone is tight; any hesitation from price means skip
+- Confidence < 60 = skip, no matter what`;
+          case 'swing':
+            return `## TRADING STYLE: SWING
+RULES:
+- You receive ${styleCandleCount} candles of context — use ALL of them to assess the full setup
+- Look for a clear Price Action signal (pinbar, engulfing, hammer) FIRST
+- Then look for CONFIRMATION — the next 1-2 candles must move in the expected direction
+- Volume must confirm: high volume on PA signal + increasing volume on confirmation candles
+- Low volume during the PA signal = ranging = DO NOT enter
+- The entry should be on the 3rd+ candle after the PA signal, NEVER on the signal candle itself
+- Higher timeframe trend is CRITICAL — must be aligned. If HT trend conflicts, require EXTRA confirmation
+- Only enter if you can clearly see: PA signal → confirmation → valid retest of zone`;
+          case 's_and_r':
+            return `## TRADING STYLE: SUPPORT & RESISTANCE
+RULES:
+- Focus on STRUCTURAL levels (Support/Resistance), NOT EMAs or VWAP
+- Price must approach a key S/R level and show a clear rejection (long wick, small body)
+- Volume must confirm the rejection — low volume at S/R = fakeout, DO NOT enter
+- Wait for the candle AFTER the rejection to confirm direction before entering
+- Higher timeframe S/R levels carry more weight than lower timeframe ones
+- If price is between two S/R levels with no clear bias → it is ranging → DO NOT enter`;
+          case 's_and_d':
+            return `## TRADING STYLE: SUPPLY & DEMAND
+RULES:
+- Focus ONLY on Supply/Demand zones from high-volume candles — ignore S/R and EMAs unless very close
+- Price must enter the S/D zone and show a clear rejection pattern (pinbar, engulfing)
+- Volume is your PRIMARY filter: the S/D zone must have been created with high volume
+- Low volume in the zone = weak zone = DO NOT enter
+- Wait for the candle to close INSIDE the S/D zone with a rejection wick
+- The next candle should confirm direction before entry`;
+          case 'combined':
+            return `## TRADING STYLE: COMBINED
+RULES:
+- ALL levels are equally important: EMAs, S/R, S/D zones, VWAP
+- Cross-reference multiple confirmations before entering
+- Do NOT enter if only ONE level confirms but others contradict
+- Volume must support the move across all timeframes
+- If you can see conflicting signals between different types of levels → it is ranging → DO NOT enter
+- Wait for at least 2 levels to align with the price action signal before entering`;
+          default: // day_trading
+            return `## TRADING STYLE: DAY TRADING
+RULES:
+- You receive ${styleCandleCount} candles of context — analyze the sequence carefully
+- Identify the Price Action signal candle (pinbar, engulfing, hammer) within the zone
+- Check the FOLLOWING candle(s) for confirmation: did price continue in the expected direction?
+- Volume is your PRIMARY filter: low volume = ranging = DO NOT enter under any circumstances
+- Moderate volume = cautious entry only if PA signal is clear and trend aligns
+- High volume + clear PA signal + confirmation = strong entry
+- You may enter on the signal candle itself ONLY if: volume is high, trend is aligned, and the rejection wick is >50% of the candle body
+- Otherwise, wait for confirmation: at least 1 candle after the PA signal showing continuation
+- The trader's strategy description BELOW overrides these generic rules — follow it exactly`;
+        }
+      })();
+
       const systemPrompt = `You are a professional price action analyst.
 You analyze candle close data to confirm trade setups.
 You ONLY respond with JSON. No markdown, no explanation.
@@ -1679,6 +1811,8 @@ Your job: Given a candle that closed inside an entry zone, determine if:
    - Weak close, barely inside zone → lower RR (e.g., 1.0-1.5)
    - Leave null if unsure. Values should be between 1.0 and 5.0.` : ''}
 
+${styleInstructions}
+
 ## CRITICAL RULE
 The trader has defined their OWN specific candle patterns in the strategy description below.
 You MUST follow these patterns EXACTLY when evaluating the setup.
@@ -1688,11 +1822,22 @@ If it says "doji" - look for a very small body candle showing indecision.
 Whatever patterns the trader describes, use THOSE patterns as your filter.
 Do NOT invent your own patterns. The trader's description is the PRIMARY source of truth.
 
-## TREND RULE
-You will receive market structure data (EMA levels, trend direction, RSI, S/R levels,
-Supply/Demand zones from high-volume candles).
-Use this data to verify the setup is WITH the trend, not against it.
-If the strategy says "do not trade against the trend" — respect that.
+## TREND RULE — CRITICAL: MULTI-TIMEFRAME ANALYSIS
+You will receive:
+1. **Primary timeframe** market data (EMA levels, trend direction, RSI, S/R levels, Supply/Demand zones)
+2. **Higher timeframe** trend data (HT trend, HT-EMA20, HT-EMA50)
+
+You MUST check BOTH timeframes before confirming a setup:
+- **Primary trend** shows short-term momentum (last ~20 candles)
+- **Higher timeframe (HT) trend** shows the dominant market direction
+
+### TREND CONFLICT RULES:
+1. If primary trend is BULLISH but HT trend is BEARISH → the move up is likely a **counter-trend retracement**. Only approve a SELL if the candle shows a clear rejection at a Supply zone or resistance level.
+2. If primary trend is BEARISH but HT trend is BULLISH → the move down is likely a **pullback in an uptrend**. Only approve a BUY if the candle shows a clear rejection at a Demand zone or support level.
+3. If BOTH timeframes agree (both bullish or both bearish) → the trend is aligned and strong. Higher confidence.
+4. If the strategy says "do not trade against the trend" — the HT trend is the PRIMARY trend to follow.
+
+### ZONE CONTEXT RULES:
 - A rejection candle at a Supply zone (big sell volume) going UP is risky — sellers are there.
 - A rejection candle at a Demand zone (big buy volume) going DOWN is risky — buyers are there.
 - Strong zones (3x+ median volume) carry more weight than moderate ones.${hasStrategyDesc ? `
@@ -1745,8 +1890,15 @@ ${trendInfo || '  (Market structure data unavailable)'}${aiZoneContextStr}
 ## QUESTION
 Does this candle satisfy the trader's strategy rules (described above)?
 Consider the trend direction, market structure, and candle pattern together.
-If YES, confirm the direction.
-If NO, explain which rule is not satisfied.`;
+
+### MULTI-TIMEFRAME CHECKLIST (answer these in your reasoning):
+1. ✅ / ❌ Is the primary timeframe trend aligned with the trade direction?
+2. ✅ / ❌ Is the higher timeframe trend aligned with the trade direction?
+3. ✅ / ❌ If trends conflict, does the candle show a clear rejection at a key level (Supply/Demand/ S-R)?
+4. ✅ / ❌ Does the candle pattern match the trader's strategy description?
+
+If ALL checks pass: confirm setupValid=true.
+If ANY check fails: setupValid=false, explain which check failed.`;
 
       const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
       return this.parseLLMConfirmation(rawResponse);
@@ -2356,13 +2508,20 @@ If NO, explain which rule is not satisfied.`;
         0, 0, 0, 0
       );
 
-      // Prebroji auto-executed trade-ove od ponoći
+      // Prebroji auto-executed trade-ove od ponoći.
+      // Uzimamo u obzir i 'executed' i 'pending_review' status, jer:
+      // - 'executed' = trejd je izvršen preko Capital.com API-ja
+      // - 'pending_review' = alert je kreiran i trejd se upravo izvršava (sprečava race condition)
+      // Ovo sprečava situaciju gde sledeći tick stigne pre nego što se status ažurira na 'executed'.
       const todayTrades = await this.strapi.db.query('api::ai-monitor.ai-monitor').count({
         where: {
           user: userId,
-          status: 'executed',
           isAutoExecuted: true,
-          executedAt: { $gte: startOfDay.toISOString() },
+          publishedAt: { $gte: startOfDay.toISOString() },
+          $or: [
+            { status: 'executed' },
+            { status: 'pending_review' },
+          ],
         },
       });
 

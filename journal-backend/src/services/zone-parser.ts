@@ -31,7 +31,7 @@ export interface ActiveZone {
   /** Opis strategije (korisnikove instrukcije, candle patterns, pravila) */
   strategyDescription?: string;
   /** Trading stil strategije (korisnik bira, LLM ne pogađa) */
-  style?: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined';
+  style?: 'swing' | 'day_trading' | 'scalping' | 's_and_r' | 's_and_d' | 'combined';
   /** Trading par (npr. "EUR/USD") */
   pair: string;
   /** Capital.com epic (npr. "EURUSD") */
@@ -87,7 +87,7 @@ export interface StrategyRaw {
   tagIds?: string[];
   active?: boolean;
   /** Trading style — korisnik bira, LLM ne pogađa */
-  style?: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined';
+  style?: 'swing' | 'day_trading' | 'scalping' | 's_and_r' | 's_and_d' | 'combined';
 
   // Nova strukturirana polja (opciona — može biti u opisu ili strukturirano)
   pairs?: string[];
@@ -139,7 +139,7 @@ export interface StrategyRaw {
       reasoning: string;
     }[];
     /** Detektovani stil trgovanja iz opisa strategije */
-    styleDetected: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined' | 'unknown';
+    styleDetected: 'swing' | 'day_trading' | 'scalping' | 's_and_r' | 's_and_d' | 'combined' | 'unknown';
     /** Kratak sažetak analize */
     summary: string;
   };
