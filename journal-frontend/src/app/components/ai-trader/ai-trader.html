@@ -60,7 +60,7 @@
                 <i class="fa-solid" [ngClass]="getEngineLogIcon(log)"></i>
               </span>
               <span class="log-phase-badge">{{ log.phase }}</span>
-              <span class="log-message">{{ log.message }}</span>
+              <span class="log-message" [title]="log.message">{{ log.message }}</span>
               <span class="log-status-icon">
                 <i class="fa-solid" [ngClass]="getEngineLogStatusIcon(log)"></i>
               </span>

@@ -118,6 +118,11 @@ export class PriceEngine {
   /** Timer ID za polling */
   private pollTimer: NodeJS.Timeout | null = null;
 
+  /** Timer ID za periodičnu Phase 0 zone validaciju (auto-update zona) */
+  private zoneValidationTimer: NodeJS.Timeout | null = null;
+  /** Interval za periodičnu zone validaciju — 1 sat (60 * 60 * 1000 ms) */
+  private readonly ZONE_VALIDATION_INTERVAL_MS = 60 * 60 * 1000;
+
   /** Keširan owner user (da izbegnemo SQLite "Unable to acquire a connection") */
   private ownerUserCache: any = null;
   private ownerUserLoaded: boolean = false;
@@ -244,6 +249,16 @@ export class PriceEngine {
         this.startPolling();
       }
 
+      // ============================================
+      // PERIODIČNA FAZA 0 VALIDACIJA ZONA (auto-update)
+      // ============================================
+      // Pokreće se svakih 1h da proveri da li zone treba ažurirati
+      // na osnovu trenutnih tržišnih nivoa.
+      // Ovo je ključno za autoUpdateZones funkcionalnost — bez ovoga,
+      // zone se validiraju samo na startup-u ili kada korisnik ručno klikne
+      // "AI Validate Zones" na Discipline stranici.
+      this.startPeriodicZoneValidation();
+
       this.isActive = true;
 
       this.strapi.log.info(`[PriceEngine] ✅ Initialized: ${this.countTotalZones()} active zones for ${this.countUsers()} users`);
@@ -255,12 +270,115 @@ export class PriceEngine {
   }
 
   /**
+   * Pokreni periodičnu Phase 0 zone validaciju.
+   * Poziva se na startup-u i ponavlja svakih ZONE_VALIDATION_INTERVAL_MS (1h).
+   * Ovo omogućava autoUpdateZones: LLM redovno proverava da li zone treba
+   * ažurirati na osnovu trenutnih tržišnih nivoa.
+   */
+  private startPeriodicZoneValidation(): void {
+    if (this.zoneValidationTimer) {
+      clearInterval(this.zoneValidationTimer);
+    }
+
+    this.strapi.log.info(
+      `[PriceEngine] 🕐 Periodic zone validation scheduled every ${this.ZONE_VALIDATION_INTERVAL_MS / 60000}min`
+    );
+
+    // Prvo pokretanje nakon 5 min (da se engine stabilizuje)
+    setTimeout(() => {
+      this.runPeriodicZoneValidation().catch((err: any) => {
+        this.strapi.log.warn(`[PriceEngine] Initial periodic zone validation failed: ${err.message}`);
+      });
+    }, 5 * 60 * 1000);
+
+    // Periodično ponavljanje
+    this.zoneValidationTimer = setInterval(() => {
+      this.runPeriodicZoneValidation().catch((err: any) => {
+        this.strapi.log.warn(`[PriceEngine] Periodic zone validation failed: ${err.message}`);
+      });
+    }, this.ZONE_VALIDATION_INTERVAL_MS);
+  }
+
+  /**
+   * Periodična validacija zona za sve korisnike.
+   * Za svakog korisnika sa aktivnim zonama pokreće runZoneValidation,
+   * koji će za strategije sa autoUpdateZones=true automatski ažurirati zone
+   * ako LLM pronađe bolje nivoe.
+   */
+  private async runPeriodicZoneValidation(): Promise<void> {
+    this.strapi.log.info('[PriceEngine] 🔄 Starting periodic zone validation (Phase 0)...');
+
+    try {
+      // Dohvati sve korisnike koji imaju aktivne zone u memoriji
+      const userIds = new Set<number>();
+      for (const [, zones] of this.activeZones) {
+        for (const zone of zones) {
+          userIds.add(zone.userId);
+        }
+      }
+
+      if (userIds.size === 0) {
+        this.strapi.log.info('[PriceEngine] No users with active zones — skipping periodic validation');
+        return;
+      }
+
+      this.strapi.log.info(`[PriceEngine] Running zone validation for ${userIds.size} user(s)...`);
+
+      for (const userId of userIds) {
+        try {
+          const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+            where: { id: userId },
+          });
+
+          if (!user || !user.ai_monitor_enabled || !user.trading_plan?.strategies) {
+            continue;
+          }
+
+          const accountType = user.account_type || 'demo';
+          const { parseTradingPlan } = await import('./zone-parser.js');
+          const parsed = parseTradingPlan(
+            user,
+            user.trading_plan,
+            accountType as 'demo' | 'real'
+          );
+
+          if (parsed.zones.length === 0) {
+            continue;
+          }
+
+          // manualTrigger = false → koristi 6h cache (automatska validacija)
+          await this.runZoneValidation(
+            this.strapi,
+            userId,
+            user,
+            parsed.zones,
+            user.trading_plan.strategies,
+            false // manualTrigger — auto validacija sa 6h kešom
+          );
+        } catch (userErr: any) {
+          this.strapi.log.warn(
+            `[PriceEngine] Periodic validation failed for user ${userId}: ${userErr.message}`
+          );
+        }
+      }
+
+      this.strapi.log.info('[PriceEngine] ✅ Periodic zone validation complete');
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Periodic zone validation error: ${err.message}`);
+    }
+  }
+
+  /**
    * Zaustavi engine.
    */
   stop(): void {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.zoneValidationTimer) {
+      clearInterval(this.zoneValidationTimer);
+      this.zoneValidationTimer = null;
     }
     this.isActive = false;
     this.strapi.log.info('[PriceEngine] 🛑 Stopped');
@@ -1748,7 +1866,7 @@ RULES:
             return `## TRADING STYLE: SWING
 RULES:
 - You receive ${styleCandleCount} candles of context — use ALL of them to assess the full setup
-- Look for a clear Price Action signal (pinbar, engulfing, hammer) FIRST
+- Look for a clear Price Action signal that user wrote in strategy FIRST
 - Then look for CONFIRMATION — the next 1-2 candles must move in the expected direction
 - Volume must confirm: high volume on PA signal + increasing volume on confirmation candles
 - Low volume during the PA signal = ranging = DO NOT enter
