@@ -637,7 +637,7 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
     localizations: Schema.Attribute.Relation<'oneToMany', 'api::trade.trade'> &
       Schema.Attribute.Private;
     lot_size: Schema.Attribute.Float;
-    mistakes: Schema.Attribute.String;
+    mistakes: Schema.Attribute.Text;
     owner: Schema.Attribute.Relation<
       'manyToOne',
       'plugin::users-permissions.user'

@@ -750,7 +750,7 @@ export class AiTrader implements OnInit, OnDestroy {
             direction: this.suggestedTrade!.direction,
             size: this.suggestedTrade!.calculatedSize,
             pnl: 0,
-            status: 'open',
+            status: 'closed',
             positionId: result.positionId,
           });
           this.todayTradeCount++;

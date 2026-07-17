@@ -16,9 +16,7 @@
  * - What lessons can be learned?
  */
 
-import axios from 'axios';
 import 'dotenv/config';
-import { decrypt } from '../utils/encryption';
 
 // Use the shared Capital.com auth module which has:
 // - Concurrency lock to prevent hitting 1 req/sec rate limit
@@ -198,78 +196,37 @@ IMPORTANT:
 }
 
 /**
- * Get user's AI config and call the LLM.
+ * Call the LLM using the shared agent.ts callLLM function,
+ * which supports both DeepSeek and Gemini through a single interface.
+ * Sends the prompt as the user prompt with a system instruction for JSON output.
  */
 async function callLLMForReview(
   strapi: any,
-  userConfig: { provider: string; apiKey: string; model: string },
+  userConfig: { provider: string; apiKey: string },
   prompt: string
 ): Promise<any> {
-  const { provider, apiKey, model } = userConfig;
+  const { callLLM } = await import('../api/agent/services/agent.js');
 
-  if (!apiKey) {
+  if (!userConfig.apiKey) {
     strapi.log.warn('[AI Review] No API key configured for user. Skipping AI review.');
     return null;
   }
 
-  let responseText: string = '';
+  // System prompt — instrukcija da odgovori samo JSON-om
+  const systemPrompt = `You are a professional trading mentor analyzing a completed trade for journaling purposes.
+You ALWAYS respond with valid JSON only. No markdown, no explanation outside the JSON.`;
 
-  if (provider === 'gemini') {
-    const geminiModel = model || 'gemini-2.0-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${apiKey}`;
-
-    try {
-      const response = await axios.post(url, {
-        contents: [{
-          parts: [{ text: prompt }]
-        }],
-        generationConfig: {
-          temperature: 0.3,
-          maxOutputTokens: 2000,
-        }
-      });
-
-    responseText = response.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    } catch (llmErr: any) {
-      if (llmErr?.response?.status === 401) {
-        strapi.log.error(`[AI Review] Gemini API returned 401 Unauthorized. The API key stored for this user is invalid or expired. Please update the AI API key in Settings.`);
-      } else if (llmErr?.response?.status === 429) {
-        strapi.log.warn(`[AI Review] Gemini API rate limited (429). Will retry on next sync.`);
-      } else {
-        strapi.log.warn(`[AI Review] Gemini API error: ${llmErr.message}`);
-      }
-      return null;
+  let responseText: string;
+  try {
+    responseText = await callLLM(userConfig, systemPrompt, prompt);
+  } catch (llmErr: any) {
+    if (llmErr?.response?.status === 401 || llmErr?.message?.includes('401') || llmErr?.message?.includes('Unauthorized')) {
+      strapi.log.error(`[AI Review] LLM API returned 401 Unauthorized. The API key stored for this user is invalid or expired.`);
+    } else if (llmErr?.response?.status === 429 || llmErr?.message?.includes('429') || llmErr?.message?.includes('rate limit')) {
+      strapi.log.warn(`[AI Review] LLM API rate limited (429). Will retry on next sync.`);
+    } else {
+      strapi.log.warn(`[AI Review] LLM API error: ${llmErr.message}`);
     }
-  } else if (provider === 'deepseek') {
-    const deepseekModel = model || 'deepseek-chat';
-    const url = 'https://api.deepseek.com/chat/completions';
-
-    try {
-      const response = await axios.post(url, {
-        model: deepseekModel,
-        messages: [{ role: 'user', content: prompt }],
-        temperature: 0.3,
-        max_tokens: 2000,
-      }, {
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        }
-      });
-
-    responseText = response.data?.choices?.[0]?.message?.content || '';
-    } catch (llmErr: any) {
-      if (llmErr?.response?.status === 401) {
-        strapi.log.error(`[AI Review] DeepSeek API returned 401 Unauthorized. The API key stored for this user is invalid or expired. Please update the AI API key in Settings.`);
-      } else if (llmErr?.response?.status === 429) {
-        strapi.log.warn(`[AI Review] DeepSeek API rate limited (429). Will retry on next sync.`);
-      } else {
-        strapi.log.warn(`[AI Review] DeepSeek API error: ${llmErr.message}`);
-      }
-      return null;
-    }
-  } else {
-    strapi.log.warn(`[AI Review] Unknown provider: ${provider}`);
     return null;
   }
 
@@ -419,16 +376,17 @@ export async function reviewClosedTrade(
     // 4. Build the prompt
     const reviewPrompt = buildReviewPrompt(trade, tradeSummary, formattedCandles, tradingPlanText);
 
-    // 5. Get user's AI config
-    const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
-      where: { id: userId },
-    });
-
-    const aiConfig = {
-      provider: dbUser?.ai_provider || 'gemini',
-      apiKey: dbUser?.ai_api_key || process.env.AI_API_KEY || '',
-      model: dbUser?.ai_model || (dbUser?.ai_provider === 'deepseek' ? 'deepseek-chat' : 'gemini-2.0-flash'),
-    };
+    // 5. Get user's AI config — koristi getUserAiConfig() koji:
+    //    - Dekriptuje enkriptovani API key iz baze
+    //    - Ima fallback na owner-ov API key ako korisnik nema svoj
+    const { getUserAiConfig } = await import('../api/agent/services/agent.js');
+    let aiConfig: { provider: string; apiKey: string };
+    try {
+      aiConfig = await getUserAiConfig(strapi, userId);
+    } catch (configErr: any) {
+      strapi.log.warn(`[AI Review] Failed to get AI config for user ${userId}: ${configErr.message}`);
+      return;
+    }
 
     if (!aiConfig.apiKey) {
       strapi.log.warn(`[AI Review] No AI API key for user ${userId}, skipping review`);
