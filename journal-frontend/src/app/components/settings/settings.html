@@ -191,19 +191,19 @@
             <!-- Trading Settings Section -->
             <section *ngIf="activeSection === 'trading'">
                 <h2 class="section-title">Trading Settings</h2>
-                <p class="section-desc">Configure your AI Trader risk parameters and market monitoring.</p>
+                <p class="section-desc">Configure your risk, trades per day parameters and market monitoring.</p>
 
-                <h3 class="subsection-title">AI Trader</h3>
+                <h3 class="subsection-title">AI Market analyzer</h3>
                 <div class="setting-group">
                     <div class="input-row">
                         <label>Risk per trade (%)</label>
-                        <input type="number" [(ngModel)]="traderRiskPercent" min="0.1" max="5" step="0.1" class="settings-input">
-                        <p class="input-hint">Maximum risk per trade as a percentage of your account balance (0.1% – 5%).</p>
+                        <input type="number" [(ngModel)]="traderRiskPercent" min="0.1" max="100" step="0.1" class="settings-input">
+                        <p class="input-hint">Maximum risk per trade as a percentage of your account balance (0.1% – 100%).</p>
                     </div>
                     <div class="input-row">
                         <label>Max trades / day</label>
-                        <input type="number" [(ngModel)]="traderMaxDailyTrades" min="1" max="20" step="1" class="settings-input">
-                        <p class="input-hint">Maximum number of trades the AI Trader can execute per day (1 – 20).</p>
+                        <input type="number" [(ngModel)]="traderMaxDailyTrades" min="1" max="100" step="1" class="settings-input">
+                        <p class="input-hint">Maximum number of trades the AI will analyze per day (1 – 100).</p>
                     </div>
                     <div class="input-row">
                         <label>Account</label>
@@ -211,7 +211,7 @@
                             <option value="demo">Demo</option>
                             <option value="real">Real</option>
                         </select>
-                        <p class="input-hint">Choose which Capital.com account to use for AI Trader execution.</p>
+                        <p class="input-hint">Choose which Capital.com account to use for Trading journal.</p>
                     </div>
                 </div>
 

@@ -3,6 +3,8 @@ import { CommonModule } from '@angular/common';
 import { Router } from '@angular/router';
 import { AiMonitorService, MonitorAlert } from '../../core/services/ai-monitor.service';
 import { AiTraderAlertService } from '../../core/services/ai-trader-alert.service';
+import { AnalyticsAlertService } from '../../core/services/analytics-alert.service';
+import { AuthService } from '../../core/services/auth.service';
 import { SocketService } from '../../core/services/socket.service';
 import { Subscription } from 'rxjs';
 
@@ -19,19 +21,11 @@ export class NotificationBell implements OnInit, OnDestroy {
   panelOpen = false;
   private subs: Subscription[] = [];
 
-  /** Whether there are any non-auto-executed alerts that can be dismissed */
-  get hasDismissableAlerts(): boolean {
-    return this.pendingAlerts.some(a => !a.isAutoExecuted);
-  }
-
-  /** Count of auto-executed (informational) alerts */
-  get autoExecutedCount(): number {
-    return this.pendingAlerts.filter(a => a.isAutoExecuted).length;
-  }
-
   constructor(
     private monitorService: AiMonitorService,
     private alertService: AiTraderAlertService,
+    private analyticsAlertService: AnalyticsAlertService,
+    private authService: AuthService,
     private socketService: SocketService,
     private router: Router,
     private cdr: ChangeDetectorRef
@@ -85,35 +79,44 @@ export class NotificationBell implements OnInit, OnDestroy {
   }
 
   /**
-   * Open an alert: navigate to AI Trader page with the alert data pre-filled
-   * and automatically dismiss the notification so it disappears from the list.
+   * Open an alert: route based on user's AI Trader access level.
+   *
+   * - Users WITH AI Trader access → navigate to /ai-trader with the alert data,
+   *   auto-dismiss the notification (current behavior).
+   *
+   * - Users WITHOUT AI Trader access → navigate to /analytics where they can
+   *   see the full setup info as a setup evaluation card, without execute/dismiss
+   *   buttons. The alert is NOT auto-dismissed so it persists in the bell until
+   *   manually dismissed.
    */
   openAlert(alert: MonitorAlert) {
     this.panelOpen = false;
 
-    // Pass the alert data via the shared service
-    this.alertService.setPendingAlert(alert);
+    if (this.authService.hasAiTraderAccess()) {
+      // AI Trader user → existing flow: pass via AiTraderAlertService, auto-dismiss
+      this.alertService.setPendingAlert(alert);
 
-    // Automatically dismiss this notification so it disappears from the list
-    this.monitorService.updateAlert(alert.id, 'dismiss').subscribe({
-      next: () => {
-    this.monitorService.refreshAlerts();
-      },
-    });
+      // Automatically dismiss this notification so it disappears from the list
+      this.monitorService.updateAlert(alert.id, 'dismiss').subscribe({
+        next: () => {
+          this.monitorService.refreshAlerts();
+        },
+      });
 
-    // Navigate to AI Trader page
     this.router.navigate(['/ai-trader']);
+    } else {
+      // Non-AI-Trader user → pass to Analytics page, do NOT auto-dismiss
+      // (the alert stays in the notification bell until user dismisses it manually)
+      this.analyticsAlertService.setPendingAlert(alert);
+      this.router.navigate(['/analytics']);
+    }
   }
 
-  dismissAll() {
+  clearAll() {
     if (this.pendingAlerts.length === 0) return;
-    // Only dismiss non-auto-executed alerts — auto-executed are informational
-    this.pendingAlerts
-      .filter(a => !a.isAutoExecuted)
-      .forEach(a => {
-        this.monitorService.updateAlert(a.id, 'dismiss').subscribe();
-      });
-    this.monitorService.refreshAlerts();
+    this.monitorService.clearAll().subscribe(() => {
+      this.monitorService.refreshAlerts();
+    });
   }
 
   dismiss(event: Event, alert: MonitorAlert) {
@@ -134,4 +137,3 @@ export class NotificationBell implements OnInit, OnDestroy {
     }
   }
 }
-

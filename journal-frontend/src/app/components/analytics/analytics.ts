@@ -6,6 +6,9 @@ import { FormsModule } from '@angular/forms';
 import { AgentService, AgentRequestPayload, AgentResponse, SetupEvaluation, AnalysisIntent, ChatMessage } from '../../core/services/agent.service';
 import { TradeService } from '../../core/services/trade.service';
 import { AuthService } from '../../core/services/auth.service';
+import { AnalyticsAlertService } from '../../core/services/analytics-alert.service';
+import { MonitorAlert } from '../../core/services/ai-monitor.service';
+import { Subscription } from 'rxjs';
 
 // ==============================
 // DATA MODELS
@@ -18,6 +21,7 @@ interface MarketItem {
   trend: 'bullish' | 'bearish' | 'neutral';
   signal: 'buy' | 'sell' | 'wait';
   status?: 'open' | 'closed';
+  locked?: boolean;
 }
 
 interface MentorStats {
@@ -46,10 +50,14 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   private refreshInterval: any;
   private tradeRefreshInterval: any;
 
+  /** Subscription for incoming alert from notification bell (non-AI-Trader users) */
+  private alertSub: Subscription | null = null;
+
   constructor(
     private agentService: AgentService,
     private tradeService: TradeService,
     private authService: AuthService,
+    private analyticsAlertService: AnalyticsAlertService,
     private cdr: ChangeDetectorRef
   ) {}
 
@@ -133,6 +141,12 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
 
   setups: SetupEvaluation[] = [];
 
+  /**
+   * Track which setup evaluations originated from a notification bell alert.
+   * Stores alert ID → setup index, so we can mark them visually with a badge.
+   */
+  alertOriginatedSetups: Set<number> = new Set();
+
   // ===== DISCIPLINE STATS (calculated from real trade data) =====
   disciplineScore: number = 0;
   dailyTrades: number = 0;
@@ -174,6 +188,16 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     // Load real trade data for discipline & risk dashboard
     this.loadTradeStats();
 
+    // Subscribe to incoming alert from notification bell (for users without AI Trader access)
+    this.alertSub = this.analyticsAlertService.pendingAlert$.subscribe((alert) => {
+      if (alert) {
+        this.handleAlertFromNotificationBell(alert);
+        // Clear the pending alert so it doesn't re-trigger on page re-entry
+        this.analyticsAlertService.clearPendingAlert();
+        this.cdr.detectChanges();
+      }
+    });
+
     // Save chat data before page unload
     window.addEventListener('beforeunload', () => this.persistChatData());
 
@@ -204,6 +228,9 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     }
     if (this.styleChangeTimer) {
       clearTimeout(this.styleChangeTimer);
+    }
+    if (this.alertSub) {
+      this.alertSub.unsubscribe();
     }
     this.persistChatData();
     window.removeEventListener('beforeunload', () => this.persistChatData());
@@ -266,6 +293,7 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
           trend: s.trend || 'neutral',
           signal: s.signal || 'wait',
           status: s.status || 'closed',
+          locked: s.locked || false,
         }));
 
         this.marketsLoading = false;
@@ -606,22 +634,22 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     let message = response.analysis || '';
 
     if (response.technicalSummary) {
-      message += `\n\n📊 <b>Technical Summary:</b>\n${response.technicalSummary}`;
+      message += `\n\n📊 Technical Summary:\n${response.technicalSummary}`;
     }
 
     if (response.calculatedRiskPercentage !== null && response.calculatedRiskPercentage !== undefined) {
-      message += `\n\n⚠️ <b>Risk:</b> ${response.calculatedRiskPercentage.toFixed(1)}% of account`;
+      message += `\n\n⚠️ Risk: ${response.calculatedRiskPercentage.toFixed(1)}% of account`;
       if (response.calculatedRiskPercentage > 1) {
         message += ' ❌ **Exceeds 1% max risk!**';
       }
     }
 
     if (response.mentorFeedback) {
-      message += `\n\n💬 <b>Mentor Feedback:</b>\n${response.mentorFeedback}`;
+      message += `\n\n💬 Mentor Feedback:\n${response.mentorFeedback}`;
     }
 
     if (response.actionItems && response.actionItems.length > 0) {
-      message += `\n\n📋 <b>Action Items:</b>\n`;
+      message += `\n\n📋 Action Items:\n`;
       response.actionItems.forEach((item: string, i: number) => {
         message += `  ${i + 1}. ${item}\n`;
       });
@@ -816,6 +844,128 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   // ==============================
   toggleSetup(index: number) {
     this.activeSetupIndex = this.activeSetupIndex === index ? null : index;
+  }
+
+  /**
+   * Delete a single setup evaluation (from UI + DB)
+   */
+  deleteSetup(event: Event, index: number) {
+    event.stopPropagation();
+    this.setups.splice(index, 1);
+    if (this.activeSetupIndex === index) {
+      this.activeSetupIndex = null;
+    } else if (this.activeSetupIndex !== null && index < this.activeSetupIndex) {
+      this.activeSetupIndex--;
+    }
+    this.persistSetupsAndChat();
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Clear all setup evaluations (from UI + DB)
+   */
+  clearAllSetups() {
+    if (this.setups.length === 0) return;
+    
+    // Clear frontend
+    this.setups = [];
+    this.activeSetupIndex = null;
+    
+    // Clear backend
+    this.agentService.clearSetups().subscribe({
+      error: (err) => {
+        console.warn('[Analytics] Failed to clear setups from DB:', err);
+        // Still save empty array locally even if backend fails
+        this.persistSetupsAndChat();
+      }
+    });
+    
+    this.cdr.detectChanges();
+  }
+
+  /** Persist only setups + chat messages (no trading style) */
+  private persistSetupsAndChat() {
+    this.agentService.saveChatData({
+      messages: this.chatMessages,
+      setups: this.setups,
+    }).subscribe({
+      error: () => {},
+    });
+  }
+
+  // ============================================================
+  // ALERT FROM NOTIFICATION BELL — Convert MonitorAlert → SetupEvaluation
+  //
+  // When a user without AI Trader access clicks on a notification bell alert,
+  // the notification bell routes them to /analytics and passes the alert data
+  // via AnalyticsAlertService. This method converts the alert into a SetupEvaluation
+  // card that displays in the "Setup Evaluations" section.
+  //
+  // Alert-originated cards show full setup info but WITHOUT execute/dismiss buttons
+  // (unlike the AI Trader page). They can still be deleted individually (X button)
+  // or cleared all (Clear All button), which are already implemented.
+  // ============================================================
+
+  /**
+   * Convert a MonitorAlert from the notification bell into a SetupEvaluation
+   * and add it to the setups list. The card will show all the available
+   * trade setup details (pair, direction, entry zone, SL, TP, reasoning, etc.)
+   * and will be marked with an "Alert" badge.
+   */
+  private handleAlertFromNotificationBell(alert: MonitorAlert) {
+    // Build a mentor message so the user sees it in chat too
+    const msg = `📨 **Alert from AI Monitor:** ${alert.direction} signal detected on ${alert.pair} (${alert.timeframe}).\n\n` +
+      (alert.entryZone ? `Entry Zone: ${alert.entryZone}\n` : '') +
+      (alert.stopLoss ? `Stop Loss: ${alert.stopLoss}\n` : '') +
+      (alert.takeProfit ? `Take Profit: ${alert.takeProfit}\n` : '') +
+      (alert.reasoning ? `\n${alert.reasoning}` : '');
+
+    this.chatMessages.push({ role: 'mentor', text: msg });
+
+    // Convert the alert to a SetupEvaluation and add to the setups list
+    const setup: SetupEvaluation = {
+      type: `Alert: ${alert.direction} ${alert.pair}`,
+      pair: alert.pair,
+      timeframe: alert.timeframe,
+      direction: alert.direction,
+      status: 'pending', // Alert-originated setups show as pending — no approval decision yet
+      confidence: alert.confidence || 50,
+      reasoning: alert.reasoning || 'AI Monitor detected a potential setup. Please ask the mentor for a detailed evaluation.',
+      riskLevel: 'medium',
+      entryZone: alert.entryZone || undefined,
+      stopLoss: alert.stopLoss || undefined,
+      takeProfit: alert.takeProfit || undefined,
+      suggestedSize: alert.suggestedSize || undefined,
+      riskAmount: alert.riskAmount || undefined,
+      fromAlert: true, // Mark as originating from notification bell
+    };
+
+    // Check if we already have a setup for this pair+timeframe — if so, update it
+    const existingIndex = this.setups.findIndex(
+      (s) => s.pair === alert.pair && s.timeframe === alert.timeframe
+    );
+    if (existingIndex >= 0) {
+      this.setups[existingIndex] = setup;
+      this.activeSetupIndex = existingIndex;
+    } else {
+      this.setups.unshift(setup);
+      this.activeSetupIndex = 0; // Auto-expand the new alert card
+    }
+
+    // Track that this setup originated from an alert
+    this.alertOriginatedSetups.add(alert.id);
+
+    // Scroll to top of the setups section to show the new card
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Check if a setup at the given index originated from a notification bell alert.
+   * Used to show an "Alert" badge on cards that came from the notification bell.
+   */
+  isAlertOriginated(alertId: number | undefined): boolean {
+    if (alertId === undefined) return false;
+    return this.alertOriginatedSetups.has(alertId);
   }
 
   // ==============================

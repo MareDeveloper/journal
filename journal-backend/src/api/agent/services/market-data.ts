@@ -27,6 +27,7 @@ interface MarketSnapshot {
   instrumentName: string;
   price: MarketPrice;
   status: 'open' | 'closed';
+  locked: boolean;
   updateTime: string;
 }
 
@@ -894,6 +895,7 @@ export async function getMarketSnapshots(
         instrumentName: pair, // Use our standard pair identifier, not Capital.com's name
         price,
         status: pairStatus,
+        locked: snapshot?.status && snapshot.status !== 'TRADEABLE' ? true : false,
         updateTime: price.timestamp,
       });
     } catch (err: any) {
@@ -911,6 +913,7 @@ export async function getMarketSnapshots(
           timestamp: new Date().toISOString(),
         },
         status: 'closed',
+        locked: false,
         updateTime: new Date().toISOString(),
       });
     }

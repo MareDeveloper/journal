@@ -172,6 +172,10 @@ export class AiMonitorService {
     return this.http.post<{ ok: boolean; message: string }>(`${this.apiUrl}/ai-monitor/alerts/${id}`, { action });
   }
 
+  clearAll(): Observable<{ ok: boolean; message: string }> {
+    return this.http.post<{ ok: boolean; message: string }>(`${this.apiUrl}/ai-monitor/clear-all`, {});
+  }
+
   triggerCheck(): Observable<{ ok: boolean; message: string; alerts?: MonitorAlert[] }> {
     return this.http.post<{ ok: boolean; message: string; alerts?: MonitorAlert[] }>(
       `${this.apiUrl}/ai-monitor/check`,

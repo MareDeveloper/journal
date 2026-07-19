@@ -54,5 +54,41 @@ export default {
         middlewares: [],
       },
     },
+    {
+      method: 'DELETE',
+      path: '/agent/setups',
+      handler: 'agent.clearSetups',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/agent/ai-reasoning',
+      handler: 'agent.aiReasoning',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/agent/ai-reasoning/save',
+      handler: 'agent.saveAiReasoning',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
+      method: 'DELETE',
+      path: '/agent/ai-reasoning',
+      handler: 'agent.clearAiReasoning',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
   ],
 };

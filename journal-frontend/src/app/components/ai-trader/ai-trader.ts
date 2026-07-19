@@ -10,7 +10,7 @@ import { AiTraderService, AccountInfo, OpenPosition, TradeExecutionRequest } fro
 import { TradeService } from '../../core/services/trade.service';
 import { AiTraderAlertService } from '../../core/services/ai-trader-alert.service';
 import { MonitorAlert, AiMonitorService } from '../../core/services/ai-monitor.service';
-import { SocketService, PriceEngineLogEvent } from '../../core/services/socket.service';
+import { SocketService, PriceEngineLogEvent, AiReasoningEvent, ThinkingStep } from '../../core/services/socket.service';
 import { Subscription } from 'rxjs';
 
 interface TraderSettings {
@@ -42,6 +42,33 @@ interface TradeLogEntry {
   pnl: number;
   status: 'open' | 'closed' | 'rejected';
   positionId?: string;
+}
+
+interface AiReasoningEntry {
+  id: string;
+  userId: number;
+  phase: 'phase0' | 'phase3';
+  type: 'zone_validation' | 'llm_confirmed' | 'llm_rejected';
+  pair: string;
+  timeframe?: string;
+  strategyName?: string;
+  direction?: string | null;
+  confidence?: number;
+  overallScore?: number;
+  styleDetected?: string;
+  summary?: string;
+  zones?: any[];
+  reasoning: string;
+  thinkingSteps?: ThinkingStep[];
+  timestamp: number;
+  expanded?: boolean; // za UI expand/collapse
+  // Trade data for Suggested Trade card (llm_confirmed only)
+  entryZoneMin?: number;
+  entryZoneMax?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  /** Chat messages specifične za ovaj reasoning entry */
+  chatMessages?: ChatMessage[];
 }
 
 @Component({
@@ -118,6 +145,17 @@ export class AiTrader implements OnInit, OnDestroy {
   engineLogsCollapsed: boolean = false;
   private readonly MAX_ENGINE_LOGS = 50;
   private engineLogSub: Subscription | null = null;
+
+  // AI Reasoning logs (Phase 0 & Phase 3 LLM thinking)
+  aiReasoningLogs: AiReasoningEntry[] = [];
+  aiReasoningCollapsed: boolean = false;
+  private readonly MAX_AI_REASONING_LOGS = 100;
+  private aiReasoningSub: Subscription | null = null;
+  selectedReasoning: AiReasoningEntry | null = null;
+  showReasoningDetail: boolean = false;
+  reasoningChatInput: string = '';
+  /** Da li se AI reasoning učitava iz baze */
+  aiReasoningLoading: boolean = false;
 
   /** Da li je AI Monitoring uključen u Settings-u (od toga zavisi da li je PE aktivan) */
   aiMonitoringEnabled: boolean = false;
@@ -210,6 +248,29 @@ export class AiTrader implements OnInit, OnDestroy {
       this.cdr.detectChanges();
     });
 
+    // Subscribe to real-time AI reasoning events (Phase 0 & Phase 3)
+    this.aiReasoningSub = this.socketService.onAiReasoning().subscribe((event) => {
+      const entry: AiReasoningEntry = {
+        ...event,
+        id: event.id || `ai-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+        expanded: false,
+      };
+      this.aiReasoningLogs.unshift(entry);
+      // Keep only the latest entries
+      if (this.aiReasoningLogs.length > this.MAX_AI_REASONING_LOGS) {
+        this.aiReasoningLogs.pop();
+      }
+      // Auto-save to backend
+      this.persistAiReasoningLogs();
+
+      // If llm_confirmed with trade data, auto-populate the Suggested Trade card
+      if (event.type === 'llm_confirmed' && event.direction && event.entryZoneMin && event.entryZoneMax) {
+        this.buildSuggestedTradeFromReasoning(event);
+      }
+
+      this.cdr.detectChanges();
+    });
+
     // Check if there's a pending alert from the notification bell
     this.alertSub = this.alertService.pendingAlert$.subscribe((alert) => {
       if (alert) {
@@ -226,6 +287,9 @@ export class AiTrader implements OnInit, OnDestroy {
     this.tradeLogRefreshTimer = setInterval(() => {
       this.loadTodaysLog();
     }, this.TRADE_LOG_REFRESH_INTERVAL);
+
+    // Load saved AI reasoning logs from backend
+    this.loadAiReasoningHistory();
   }
 
   ngOnDestroy() {
@@ -235,6 +299,11 @@ export class AiTrader implements OnInit, OnDestroy {
     if (this.engineLogSub) {
       this.engineLogSub.unsubscribe();
     }
+    if (this.aiReasoningSub) {
+      this.aiReasoningSub.unsubscribe();
+    }
+    // Save AI reasoning logs before leaving
+    this.persistAiReasoningLogs();
     if (this.tradeLogRefreshTimer) {
       clearInterval(this.tradeLogRefreshTimer);
       this.tradeLogRefreshTimer = null;
@@ -1033,11 +1102,298 @@ export class AiTrader implements OnInit, OnDestroy {
   }
 
   /**
+   * Build Suggested Trade card from a Phase 3 llm_confirmed AI reasoning event.
+   * Called automatically when the Price Engine confirms a trade.
+   */
+  buildSuggestedTradeFromReasoning(event: AiReasoningEvent) {
+    if (!event.direction || !event.entryZoneMin || !event.entryZoneMax) return;
+
+    const balance = this.accountInfo?.balance || 10000;
+    const entryZone = `${event.entryZoneMin} - ${event.entryZoneMax}`;
+    const entryMid = (event.entryZoneMin + event.entryZoneMax) / 2;
+    const sl = event.stopLoss || 0;
+    const tp = event.takeProfit || 0;
+
+    if (!sl || !tp) return;
+
+    // Calculate position size based on risk %
+    const priceRisk = Math.abs(entryMid - sl);
+    const riskAmount = balance * (this.settings.riskPercent / 100);
+    let calculatedSize = priceRisk > 0 ? Math.round((riskAmount / priceRisk) * 100) / 100 : 0;
+    const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
+    calculatedSize = Math.min(calculatedSize, maxSize);
+    const actualRiskAmount = calculatedSize * priceRisk;
+    const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+    const rMultiple = priceRisk > 0 ? Math.abs(tp - entryMid) / priceRisk : 0;
+
+    this.selectedPair = event.pair;
+    if (event.timeframe) this.selectedTimeframe = event.timeframe;
+
+    this.editableStopLoss = sl;
+    this.editableTakeProfit = tp;
+
+    this.suggestedTrade = {
+      pair: event.pair,
+      direction: event.direction as 'BUY' | 'SELL',
+      entryZone,
+      stopLoss: sl,
+      takeProfit: tp,
+      confidence: event.confidence || 50,
+      riskLevel: rMultiple >= 1.5 ? 'low' : rMultiple >= 1 ? 'medium' : 'high',
+      rMultiple: Math.round(rMultiple * 10) / 10,
+      reasoning: event.reasoning || '',
+      calculatedSize,
+      calculatedRiskAmount: Math.round(actualRiskAmount * 100) / 100,
+      riskPercentOfAccount: Math.round(actualRiskPercent * 100) / 100,
+    };
+
+    this.cdr.detectChanges();
+  }
+
+  /**
    * Clear engine logs
    */
   clearEngineLogs() {
     this.engineLogs = [];
     this.priceLevelLogsSeen.clear();
+  }
+
+  // =========================================
+  // AI REASONING (Phase 0 & Phase 3 logs)
+  // =========================================
+
+  /**
+   * Load saved AI reasoning logs from backend
+   */
+  loadAiReasoningHistory() {
+    this.aiReasoningLoading = true;
+    this.agentService.getAiReasoningHistory().subscribe({
+      next: (response) => {
+        if (response?.data && Array.isArray(response.data)) {
+          this.aiReasoningLogs = response.data.map((log: any) => ({
+            ...log,
+            expanded: false,
+          }));
+        }
+        this.aiReasoningLoading = false;
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.aiReasoningLoading = false;
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  /**
+   * Save AI reasoning logs to backend
+   */
+  persistAiReasoningLogs() {
+    if (this.aiReasoningLogs.length > 0) {
+      this.agentService.saveAiReasoning(this.aiReasoningLogs).subscribe({
+        error: (err) => {
+          console.warn('[AiTrader] Failed to persist AI reasoning logs:', err);
+        }
+      });
+    }
+  }
+
+  /**
+   * Clear all AI reasoning logs (frontend + backend)
+   */
+  clearAiReasoningLogs() {
+    this.aiReasoningLogs = [];
+    this.selectedReasoning = null;
+    this.showReasoningDetail = false;
+    this.agentService.clearAiReasoning().subscribe({
+      next: () => {
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        console.warn('[AiTrader] Failed to clear AI reasoning logs:', err);
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  /**
+   * Open detailed view for a reasoning entry
+   */
+  openReasoningDetail(entry: AiReasoningEntry) {
+    this.selectedReasoning = entry;
+    this.showReasoningDetail = true;
+    this.reasoningChatInput = '';
+  }
+
+  /**
+   * Close detailed view
+   */
+  closeReasoningDetail() {
+    this.showReasoningDetail = false;
+    this.selectedReasoning = null;
+    this.reasoningChatInput = '';
+  }
+
+  /**
+   * Ask AI a question about this specific reasoning entry
+   * Poruke se čuvaju na samom reasoning entry-ju (chatMessages),
+   * tako da svaki reasoning ima svoj zaseban chat.
+   * Modal ostaje otvoren nakon odgovora.
+   */
+  askAboutReasoning() {
+    if (!this.selectedReasoning || !this.reasoningChatInput.trim()) return;
+
+    const context = this.selectedReasoning;
+    const question = this.reasoningChatInput.trim();
+    this.reasoningChatInput = '';
+
+    // Inicijalizuj chatMessages za ovaj reasoning ako već ne postoji
+    if (!context.chatMessages) {
+      context.chatMessages = [];
+    }
+
+    // Build a contextual message for the chat
+    const contextualMessage = `[Question about AI reasoning]\n` +
+      `Phase: ${context.phase === 'phase0' ? 'Zone Validation' : 'Trade Decision'}\n` +
+      `Pair: ${context.pair}${context.timeframe ? ' (' + context.timeframe + ')' : ''}\n` +
+      `Type: ${context.type}\n` +
+      `AI Reasoning: ${context.reasoning?.substring(0, 500)}\n\n` +
+      `My question: ${question}`;
+
+    // Dodaj poruku na reasoning-specific chat (NE u globalni chatMessages)
+    context.chatMessages.push({ role: 'user', text: contextualMessage });
+
+    // Send to AI — koristimo `analyzing` flag koji je već na komponenti
+    this.analyzing = true;
+    this.agentService.analyze({
+      userId: '',
+      message: contextualMessage,
+      intent: {
+        type: 'market_analysis',
+        pair: context.pair,
+        timeframe: context.timeframe || this.selectedTimeframe,
+        userThesis: question,
+      },
+      context: {
+        accountBalance: this.accountInfo?.balance || 10000,
+        recentTradesSummary: '',
+        disciplineScore: 80,
+        dailyTradeCount: this.todayTradeCount,
+        dailyMaxTrades: this.settings.maxDailyTrades,
+      },
+    }).subscribe({
+      next: (response) => {
+        this.analyzing = false;
+        // Dodaj AI odgovor na reasoning-specific chat
+        context.chatMessages!.push({ role: 'mentor', text: response.analysis || 'Analysis complete.' });
+        // Sačuvaj promene u backend (persist sa chat porukama)
+        this.persistAiReasoningLogs();
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.analyzing = false;
+        context.chatMessages!.push({
+          role: 'mentor',
+          text: '❌ Failed to get answer. Please ensure your AI API key is configured.',
+        });
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /**
+   * Apply suggested zone from AI reasoning.
+   * Navigates to Discipline page with pre-filled strategy name and zone values.
+   */
+  applySuggestedZone(strategyName: string | undefined, suggestedMin: number, suggestedMax: number) {
+    if (!strategyName) return;
+
+    // Store suggested zone values in a service/state so Discipline page can pick them up
+    // We use the router with query params
+    const params = new URLSearchParams({
+      strategy: strategyName,
+      zoneMin: suggestedMin.toString(),
+      zoneMax: suggestedMax.toString(),
+      action: 'apply-suggested-zone',
+    });
+
+    // Navigate to Discipline page with query params
+    window.location.href = `/discipline?${params.toString()}`;
+  }
+
+  /**
+   * Toggle expand/collapse for a reasoning entry
+   */
+  toggleReasoningExpand(entry: AiReasoningEntry) {
+    entry.expanded = !entry.expanded;
+  }
+
+  /**
+   * Get icon for reasoning phase
+   */
+  getReasoningIcon(entry: AiReasoningEntry): string {
+    if (entry.phase === 'phase0') return 'fa-layer-group';
+    if (entry.type === 'llm_confirmed') return 'fa-check-circle';
+    if (entry.type === 'llm_rejected') return 'fa-times-circle';
+    return 'fa-brain';
+  }
+
+  /**
+   * Get color class for reasoning entry
+   */
+  getReasoningClass(entry: AiReasoningEntry): string {
+    if (entry.type === 'llm_confirmed') return 'reasoning-success';
+    if (entry.type === 'llm_rejected') return 'reasoning-fail';
+    if (entry.phase === 'phase0') return 'reasoning-info';
+    return '';
+  }
+
+  /**
+   * Get short label for the reasoning entry
+   */
+  getReasoningLabel(entry: AiReasoningEntry): string {
+    if (entry.phase === 'phase0') return 'Zone Analysis';
+    if (entry.type === 'llm_confirmed') return '✅ Trade Approved';
+    if (entry.type === 'llm_rejected') return '❌ Trade Rejected';
+    return 'AI Decision';
+  }
+
+  /**
+   * Get confidence class
+   */
+  getConfidenceClass(confidence?: number): string {
+    if (!confidence) return '';
+    if (confidence >= 70) return 'high';
+    if (confidence >= 50) return 'medium';
+    return 'low';
+  }
+
+  /**
+   * Get CSS class for thinking step conclusion
+   */
+  getStepConclusionClass(conclusion: string): string {
+    if (!conclusion) return '';
+    const lower = conclusion.toLowerCase();
+    if (lower.includes('valid') || lower.includes('confirmed') || lower.includes('passed') || lower.includes('aligned') || lower.includes('✅')) return 'step-success';
+    if (lower.includes('invalid') || lower.includes('rejected') || lower.includes('failed') || lower.includes('conflicting') || lower.includes('not') || lower.includes('❌')) return 'step-fail';
+    if (lower.includes('weak') || lower.includes('caution') || lower.includes('moderate') || lower.includes('partial') || lower.includes('⚠️')) return 'step-warning';
+    return '';
+  }
+
+  /**
+   * Format reasoning timestamp
+   */
+  formatReasoningTime(timestamp: number): string {
+    const d = new Date(timestamp);
+    const now = new Date();
+    const diffMs = now.getTime() - d.getTime();
+    const diffMin = Math.floor(diffMs / 60000);
+
+    if (diffMin < 1) return 'Just now';
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHours = Math.floor(diffMin / 60);
+    if (diffHours < 24) return `${diffHours}h ago`;
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   }
 
   // =========================================
@@ -1115,5 +1471,4 @@ export class AiTrader implements OnInit, OnDestroy {
       layoutEl.style.setProperty('--left-col-width', this.leftColumnCollapsed ? '0px' : `${this.leftColumnWidth}px`);
     }
   }
-
 }

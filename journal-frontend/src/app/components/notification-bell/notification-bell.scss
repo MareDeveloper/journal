@@ -166,14 +166,6 @@
   text-transform: uppercase;
 }
 
-.auto-info-text {
-  display: block;
-  text-align: center;
-  font-size: 0.7rem;
-  color: var(--text-secondary);
-  opacity: 0.7;
-}
-
 .alert-direction {
   font-size: 0.65rem;
   font-weight: 800;
@@ -278,8 +270,12 @@
   border-top: 1px solid var(--border-color);
 }
 
-.dismiss-all-btn {
+.clear-all-btn {
   width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
   padding: 0.5rem;
   background: var(--hover-bg);
   border: 1px solid var(--border-color);
@@ -294,5 +290,13 @@
     background: var(--red-light, #fee2e2);
     color: var(--red, #dc2626);
     border-color: var(--red, #dc2626);
+
+    svg {
+      color: var(--red, #dc2626);
+    }
+  }
+
+  svg {
+    transition: color 0.2s;
   }
 }

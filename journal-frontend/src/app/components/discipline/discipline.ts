@@ -1,6 +1,6 @@
 import { Component, OnInit, ChangeDetectorRef, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { RouterModule } from '@angular/router';
+import { RouterModule, ActivatedRoute, Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Navbar } from '../navbar/navbar';
 import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnalysis, ZoneAnalysisItem, AiZoneAnalysis } from '../../core/services/trading-plan.service';
@@ -102,14 +102,32 @@ export class Discipline implements OnInit {
   // Store pending callback for confirmation dialog
   private pendingConfirmCallback: (() => void) | null = null;
 
+  /** Zone min/max koje AI sugerise (dolazi iz query parametara sa AI Trader stranice) */
+  pendingSuggestedZone: { strategyName: string; min: number; max: number } | null = null;
+
   constructor(
     private planService: TradingPlanService,
     private aiMonitorService: AiMonitorService,
     private toastService: ToastService,
-    private cdr: ChangeDetectorRef
+    private cdr: ChangeDetectorRef,
+    private route: ActivatedRoute,
+    private router: Router
   ) {}
 
   ngOnInit() {
+    // Proveri da li smo došli sa AI Trader stranice sa predlogom zone
+    this.route.queryParams.subscribe(params => {
+      if (params['action'] === 'apply-suggested-zone' && params['strategy'] && params['zoneMin'] && params['zoneMax']) {
+        this.pendingSuggestedZone = {
+          strategyName: params['strategy'],
+          min: parseFloat(params['zoneMin']),
+          max: parseFloat(params['zoneMax']),
+        };
+        // Očisti query parametre iz URL-a
+        this.router.navigate([], { queryParams: {} });
+      }
+    });
+
     this.loadPlan();
   }
 
@@ -121,6 +139,48 @@ export class Discipline implements OnInit {
       next: (plan) => {
         this.plan = plan;
         this.cdr.detectChanges();
+
+        // Ako postoji pendingSuggestedZone sa AI Trader stranice,
+        // automatski otvori strategiju i popuni zone
+        if (this.pendingSuggestedZone) {
+          const pending = this.pendingSuggestedZone;
+          this.pendingSuggestedZone = null;
+
+          // Pronađi strategiju po imenu
+          const strategy = this.plan.strategies.find(
+            s => s.title.toLowerCase() === pending.strategyName.toLowerCase()
+          );
+
+          if (strategy) {
+            // Otvori formu za edit te strategije
+            this.openEditStrategyForm(strategy);
+
+            // Ako strategija već ima zone, dodaj novu ili zameni prvu
+            if (this.strategyFormZones.length > 0) {
+              // Zameni prvu zonu sa predloženom
+              this.strategyFormZones[0] = {
+                min: String(pending.min),
+                max: String(pending.max),
+              };
+            } else {
+              this.strategyFormZones = [
+                { min: String(pending.min), max: String(pending.max) },
+              ];
+            }
+
+            this.toastService.info(`AI suggested zone ${pending.min} - ${pending.max} for "${strategy.title}". Review and save if desired.`);
+          } else {
+            this.toastService.info(`Strategy "${pending.strategyName}" not found. Create it with the suggested zone ${pending.min} - ${pending.max}.`);
+            // Otvori praznu formu za novu strategiju sa popunjenom zonom
+            this.openNewStrategyForm();
+            this.strategyFormTitle = pending.strategyName;
+            this.strategyFormZones = [
+              { min: String(pending.min), max: String(pending.max) },
+            ];
+          }
+
+          this.cdr.detectChanges();
+        }
       },
       error: (err) => {
         console.error('[Discipline] Failed to load trading plan:', err);
@@ -397,13 +457,59 @@ export class Discipline implements OnInit {
   // ============================================================
   // MULTI-ZONE SUPPORT
   // ============================================================
+    /**
+   * Normalizuje broj unet sa tačkom kao separatorom hiljada.
+   * Npr. "64.775" (uneto kao 64,775) → 64775
+   *      "1.1050" (uneto kao 1.1050) → 1.1050 (ostaje jer je < 10)
+   * 
+   * Pravilo: ako string sadrži tačku, i ispred tačke ima 2+ cifre,
+   * a iza tačke tačno 3 cifre, to je verovatno separator hiljada.
+   * Za forex parove (1.1050) beforeDot.length = 1, pa ostaje decimala.
+   */
+  private normalizeZoneInput(value: string): number {
+    const trimmed = value.trim();
+    if (!trimmed) return NaN;
+    
+    // Proveri da li ima tačku
+    const dotIndex = trimmed.indexOf('.');
+    if (dotIndex === -1) {
+      // Nema tačke — direktan parse
+      return parseFloat(trimmed);
+    }
+    
+    // Ako ima tačku, analiziraj format
+    const beforeDot = trimmed.substring(0, dotIndex);
+    const afterDot = trimmed.substring(dotIndex + 1);
+    
+    // Uslov za separator hiljada:
+    // - Ispred tačke: 2+ cifre (npr. "64" u "64.775")
+    // - Iza tačke: tačno 3 cifre (npr. "775" u "64.775")
+    // - Samo cifre (bez specijalnih karaktera)
+    // Ovo pokriva: 64.775, 123.456, 647.123
+    // Ne pokriva: 1.1050 (1 cifra pre), 120.50 (2 cifre posle)
+    const isThousandsSeparator = 
+      beforeDot.length >= 2 && 
+      beforeDot.length <= 9 && 
+      afterDot.length === 3 && 
+      /^\d+$/.test(beforeDot) && 
+      /^\d+$/.test(afterDot);
+    
+    if (isThousandsSeparator) {
+      // Ukloni tačku — "64.775" → "64775"
+      return parseFloat(trimmed.replace(/\./g, ''));
+    }
+    
+    // Inače, tretiraj kao decimalu (npr. "1.1050")
+    return parseFloat(trimmed);
+  }
+
   private buildZonesArray(): { min: number; max: number }[] | undefined {
     const zones = this.strategyFormZones
       .filter(z => z.min && z.min.trim() !== '' && z.max && z.max.trim() !== '')
-      .map(z => ({ min: parseFloat(z.min!), max: parseFloat(z.max!) }));
+      .map(z => ({ min: this.normalizeZoneInput(z.min!), max: this.normalizeZoneInput(z.max!) }))
+      .filter(z => !isNaN(z.min) && !isNaN(z.max) && z.min !== z.max);
 
     return zones.length > 0 ? zones : undefined;
-
   }
   
   addZone() {

@@ -127,6 +127,31 @@ export default ({ strapi }: { strapi: any }) => ({
     return { ok: true, message: `Alert ${status}` };
   },
 
+  async clearAllAlerts(ctx: any) {
+    const user = ctx.state.user;
+    if (!user) return ctx.unauthorized();
+
+    const userId = await resolveNumericId(strapi, user.id);
+
+    // Find all active alerts for this user
+    const alerts = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
+      where: {
+        user: userId,
+        status: { $in: ['pending_review', 'executed'] },
+      },
+    });
+
+    // Update each alert individually
+    for (const alert of alerts) {
+      await strapi.db.query('api::ai-monitor.ai-monitor').update({
+        where: { id: alert.id },
+        data: { status: 'dismissed' },
+      });
+    }
+
+    return { ok: true, message: `Cleared ${alerts.length} alert(s)` };
+  },
+
   async triggerCheck(ctx: any) {
     const user = ctx.state.user;
     if (!user) return ctx.unauthorized();

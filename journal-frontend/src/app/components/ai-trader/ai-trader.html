@@ -34,7 +34,7 @@
         </div>
 
         <div class="engine-log-body" *ngIf="!engineLogsCollapsed">
-          <!-- AI Monitoring is OFF — PE ne radi -->
+          <!-- AI Monitoring is OFF -- PE ne radi -->
           <div class="engine-log-empty" *ngIf="engineLogs.length === 0 && !aiMonitoringEnabled">
             <i class="fa-solid fa-circle-pause" style="color: var(--warning-color);"></i>
             <div class="engine-log-empty-text">
@@ -174,6 +174,7 @@
               <div class="market-pair">
                 <span class="pair-name">{{ pair }}</span>
                 <span class="pair-status" [class.open]="snap.status === 'open'" [class.closed]="snap.status === 'closed'">
+                  <span class="locked-icon" *ngIf="snap.locked && snap.status !== 'closed'" title="Locked for new positions">🔒</span>
                   <ng-container *ngIf="snap.status === 'closed'">
                     <span class="closed-icon">🌙</span>
                   </ng-container>
@@ -273,65 +274,228 @@
       <div class="resizer-line"></div>
     </div>
 
-    <!-- RIGHT COLUMN: AI Chat + Trade Execution -->
+    <!-- RIGHT COLUMN: AI Reasoning + Trade Execution -->
     <div class="right-column">
 
-      <!-- Pair / Timeframe Selector -->
-      <div class="analysis-controls">
-        <div class="control-group">
-          <label>Pair</label>
-          <select [(ngModel)]="selectedPair" (ngModelChange)="clearChat()" class="control-select">
-            <option *ngFor="let p of pairs" [value]="p">{{ p }}</option>
-          </select>
+      <!-- AI Reasoning Logs (Phase 0 & Phase 3 LLM thinking) -->
+      <div class="card ai-reasoning-card">
+        <div class="ai-reasoning-header" (click)="aiReasoningCollapsed = !aiReasoningCollapsed">
+          <h3 class="card-title">
+            <i class="fa-solid fa-brain"></i>
+            AI Reasoning
+            <span class="engine-log-badge" *ngIf="aiReasoningLogs.length > 0">{{ aiReasoningLogs.length }}</span>
+          </h3>
+          <div class="engine-log-controls">
+            <button class="engine-log-clear" *ngIf="aiReasoningLogs.length > 0" (click)="clearAiReasoningLogs(); $event.stopPropagation()" title="Clear reasoning logs">
+              <i class="fa-solid fa-eraser"></i>
+            </button>
+            <i class="fa-solid fa-chevron-down" [class.rotated]="!aiReasoningCollapsed"></i>
+          </div>
         </div>
-        <div class="control-group">
-          <label>Timeframe</label>
-          <select [(ngModel)]="selectedTimeframe" class="control-select">
-            <option *ngFor="let t of timeframes" [value]="t">{{ t }}</option>
-          </select>
+
+        <div class="ai-reasoning-body" *ngIf="!aiReasoningCollapsed">
+          <!-- Loading state -->
+          <div class="ai-reasoning-empty" *ngIf="aiReasoningLoading">
+            <i class="fa-solid fa-spinner fa-spin"></i>
+            <div class="ai-reasoning-empty-text">
+              <span class="empty-title">Loading AI reasoning history...</span>
+            </div>
+          </div>
+          <!-- Empty state -->
+          <div class="ai-reasoning-empty" *ngIf="!aiReasoningLoading && aiReasoningLogs.length === 0">
+            <i class="fa-solid fa-brain" style="color: var(--accent, #3b82f6); opacity: 0.5;"></i>
+            <div class="ai-reasoning-empty-text">
+              <span class="empty-title">No AI Reasoning Yet</span>
+              <span class="empty-desc">AI reasoning will appear here when the Price Engine validates zones (Phase 0) or makes trade decisions (Phase 3).</span>
+            </div>
+          </div>
+          <!-- Reasoning list -->
+          <div class="ai-reasoning-list" *ngIf="aiReasoningLogs.length > 0">
+            <div class="ai-reasoning-item" *ngFor="let entry of aiReasoningLogs"
+                 [ngClass]="getReasoningClass(entry)">
+              <div class="reasoning-header" (click)="toggleReasoningExpand(entry)">
+                <span class="reasoning-time">{{ formatReasoningTime(entry.timestamp) }}</span>
+                <span class="reasoning-icon" [title]="entry.phase">
+                  <i class="fa-solid" [ngClass]="getReasoningIcon(entry)"></i>
+                </span>
+                <span class="reasoning-phase-badge">{{ entry.phase === 'phase0' ? 'Phase 0' : 'Phase 3' }}</span>
+                <span class="reasoning-label">{{ getReasoningLabel(entry) }}</span>
+                <span class="reasoning-pair" *ngIf="entry.pair">{{ entry.pair }}</span>
+                <span class="reasoning-confidence" *ngIf="entry.confidence" [ngClass]="getConfidenceClass(entry.confidence)">
+                  {{ entry.confidence }}%
+                </span>
+                <span class="reasoning-expand-icon">
+                  <i class="fa-solid" [ngClass]="entry.expanded ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
+                </span>
+              </div>
+              <div class="reasoning-body" *ngIf="entry.expanded">
+                <!-- Zone validation details -->
+                <div class="reasoning-detail" *ngIf="entry.phase === 'phase0' && entry.zones">
+                  <div class="reasoning-detail-label">Zone Ratings:</div>
+                  <div class="zone-rating-item" *ngFor="let zone of entry.zones">
+                    <span class="zone-range">{{ zone.min }} - {{ zone.max }}</span>
+                    <span class="zone-rating" [class.rating-a]="zone.rating === 'A' || zone.rating === 'a'" [class.rating-b]="zone.rating === 'B' || zone.rating === 'b'" [class.rating-c]="zone.rating === 'C' || zone.rating === 'c' || !zone.rating">{{ zone.rating || 'N/A' }}</span>
+                    <span class="zone-aligned" *ngIf="zone.aligned !== undefined">
+                      <i class="fa-solid" [ngClass]="zone.aligned ? 'fa-check' : 'fa-xmark'"></i>
+                    </span>
+                    <!-- Suggested zone (ako postoji) -->
+                    <span class="zone-suggested" *ngIf="zone.suggestedMin !== undefined && zone.suggestedMax !== undefined">
+                      <i class="fa-solid fa-arrow-right"></i>
+                      <span class="suggested-range">{{ zone.suggestedMin }} - {{ zone.suggestedMax }}</span>
+                      <button class="zone-apply-btn" (click)="applySuggestedZone(entry.strategyName, zone.suggestedMin, zone.suggestedMax); $event.stopPropagation()" title="Apply suggested zone">
+                        <i class="fa-solid fa-check"></i> Apply
+                      </button>
+                    </span>
+                    <span class="zone-reasoning-preview">{{ zone.reasoning?.substring(0, 100) }}{{ zone.reasoning?.length > 100 ? '...' : '' }}</span>
+                  </div>
+                  <div class="reasoning-detail-item" *ngIf="entry.overallScore">
+                    <span class="reasoning-detail-label">Overall Score:</span>
+                    <span class="reasoning-detail-value" [ngClass]="entry.overallScore >= 70 ? 'text-success' : entry.overallScore >= 50 ? 'text-warning' : 'text-danger'">{{ entry.overallScore }}/100</span>
+                  </div>
+                  <div class="reasoning-detail-item" *ngIf="entry.styleDetected">
+                    <span class="reasoning-detail-label">Style Detected:</span>
+                    <span class="reasoning-detail-value">{{ entry.styleDetected }}</span>
+                  </div>
+                  <div class="reasoning-detail-item" *ngIf="entry.strategyName">
+                    <span class="reasoning-detail-label">Strategy:</span>
+                    <span class="reasoning-detail-value">{{ entry.strategyName }}</span>
+                  </div>
+                  <div class="reasoning-detail-item" *ngIf="entry.summary">
+                    <span class="reasoning-detail-label">Summary:</span>
+                    <span class="reasoning-detail-value reasoning-summary">{{ entry.summary }}</span>
+                  </div>
+                </div>
+                <!-- Trade decision details -->
+                <div class="reasoning-detail" *ngIf="entry.phase === 'phase3'">
+                  <div class="reasoning-detail-item" *ngIf="entry.direction">
+                    <span class="reasoning-detail-label">Direction:</span>
+                    <span class="reasoning-detail-value direction-badge" [ngClass]="entry.direction.toLowerCase()">{{ entry.direction }}</span>
+                  </div>
+                  <div class="reasoning-detail-item" *ngIf="entry.confidence">
+                    <span class="reasoning-detail-label">Confidence:</span>
+                    <span class="reasoning-detail-value" [ngClass]="getConfidenceClass(entry.confidence)">{{ entry.confidence }}%</span>
+                  </div>
+                </div>
+                <!-- Chain of Thought steps (Phase 3 only) -->
+                <div class="thinking-steps" *ngIf="entry.phase === 'phase3' && entry.thinkingSteps && entry.thinkingSteps.length > 0">
+                  <div class="reasoning-detail-label">LLM Reasoning Steps:</div>
+                  <div class="thinking-step" *ngFor="let step of entry.thinkingSteps; let i = index">
+                    <div class="thinking-step-header">
+                      <span class="thinking-step-number">{{ i + 1 }}</span>
+                      <span class="thinking-step-label">{{ step.label }}</span>
+                      <span class="thinking-step-conclusion" [ngClass]="getStepConclusionClass(step.conclusion)">{{ step.conclusion }}</span>
+                    </div>
+                    <div class="thinking-step-content" *ngIf="step.content">
+                      {{ step.content }}
+                    </div>
+                  </div>
+                </div>
+                <!-- Full reasoning text -->
+                <div class="reasoning-full-text">
+                  <div class="reasoning-detail-label">AI Reasoning:</div>
+                  <div class="reasoning-text-content">{{ entry.reasoning || 'No detailed reasoning available.' }}</div>
+                </div>
+                <!-- Ask AI about this -->
+                <div class="reasoning-actions">
+                  <button class="reasoning-ask-btn" (click)="openReasoningDetail(entry); $event.stopPropagation()">
+                    <i class="fa-solid fa-question-circle"></i> Ask AI about this
+                  </button>
+                </div>
+                <!-- Chat poruke specifične za ovaj reasoning (vidljive u expanded prikazu) -->
+                <div class="reasoning-chat-section" *ngIf="entry.chatMessages && entry.chatMessages.length > 0">
+                  <div class="reasoning-chat-messages">
+                    <div class="reasoning-chat-message" *ngFor="let msg of entry.chatMessages"
+                         [ngClass]="{'message-user': msg.role === 'user', 'message-mentor': msg.role === 'mentor'}">
+                      <div class="reasoning-chat-avatar">
+                        <i class="fa-solid" [ngClass]="msg.role === 'user' ? 'fa-user' : 'fa-robot'"></i>
+                      </div>
+                      <div class="reasoning-chat-bubble">
+                        {{ msg.text }}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
-        <button class="clear-chat-btn" (click)="clearChat()" title="Clear chat">
-          <i class="fa-solid fa-eraser"></i>
-        </button>
       </div>
 
-      <!-- Chat Messages -->
-      <div class="chat-container" #chatContainer>
-        <div class="chat-messages">
-          <div class="chat-message" *ngFor="let msg of chatMessages" [ngClass]="msg.role">
-            <div class="message-avatar">
-              <i class="fa-solid" [ngClass]="msg.role === 'user' ? 'fa-user' : 'fa-robot'"></i>
+      <!-- AI Reasoning Detail Modal -->
+      <div class="confirm-overlay" *ngIf="showReasoningDetail && selectedReasoning" (click)="closeReasoningDetail()">
+        <div class="reasoning-detail-modal" (click)="$event.stopPropagation()">
+          <div class="reasoning-modal-header">
+            <div class="reasoning-modal-title">
+              <i class="fa-solid fa-brain"></i>
+              <span>Ask AI about this decision</span>
             </div>
-            <div class="message-bubble">
-              <div class="message-text">{{ msg.text }}</div>
-            </div>
+            <button class="reasoning-modal-close" (click)="closeReasoningDetail()">
+              <i class="fa-solid fa-xmark"></i>
+            </button>
           </div>
-
-          <div class="chat-message mentor" *ngIf="analyzing">
-            <div class="message-avatar">
-              <i class="fa-solid fa-robot"></i>
-            </div>
-            <div class="message-bubble analyzing">
-              <div class="analyzing-dots">
-                <span></span><span></span><span></span>
+          <div class="reasoning-modal-body">
+            <div class="reasoning-modal-context">
+              <div class="reasoning-modal-info">
+                <span class="info-badge" [ngClass]="selectedReasoning.phase">{{ selectedReasoning.phase === 'phase0' ? 'Phase 0 - Zone Validation' : 'Phase 3 - Trade Decision' }}</span>
+                <span class="info-pair">{{ selectedReasoning.pair }}{{ selectedReasoning.timeframe ? ' (' + selectedReasoning.timeframe + ')' : '' }}</span>
               </div>
-              <span class="analyzing-text">Analyzing market...</span>
+              <!-- Thinking steps in modal -->
+              <div class="thinking-steps" *ngIf="selectedReasoning.phase === 'phase3' && selectedReasoning.thinkingSteps && selectedReasoning.thinkingSteps.length > 0">
+                <div class="thinking-steps-label">LLM Reasoning Steps:</div>
+                <div class="thinking-step" *ngFor="let step of selectedReasoning.thinkingSteps; let i = index">
+                  <div class="thinking-step-header">
+                    <span class="thinking-step-number">{{ i + 1 }}</span>
+                    <span class="thinking-step-label">{{ step.label }}</span>
+                    <span class="thinking-step-conclusion" [ngClass]="getStepConclusionClass(step.conclusion)">{{ step.conclusion }}</span>
+                  </div>
+                  <div class="thinking-step-content" *ngIf="step.content">
+                    {{ step.content }}
+                  </div>
+                </div>
+              </div>
+              <div class="reasoning-modal-reasoning">
+                <strong>AI Reasoning:</strong>
+                <p>{{ selectedReasoning.reasoning }}</p>
+              </div>
+              <div class="reasoning-modal-reasoning" *ngIf="selectedReasoning.phase === 'phase0' && selectedReasoning.summary">
+                <strong>Summary:</strong>
+                <p>{{ selectedReasoning.summary }}</p>
+              </div>
             </div>
-          </div>
-
-          <div class="chat-empty" *ngIf="chatMessages.length === 0 && !analyzing">
-            <i class="fa-solid fa-wand-magic-sparkles"></i>
-            <h3>AI Trading Mentor</h3>
-            <p>Ask me to analyze a market setup. For example:</p>
-            <div class="suggestions">
-              <button class="suggestion-chip" (click)="chatInput = 'Analyze ' + selectedPair + ' on ' + selectedTimeframe + ' for a trade setup'; sendMessage()">
-                Analyze {{ selectedPair }} {{ selectedTimeframe }}
-              </button>
-              <button class="suggestion-chip" (click)="chatInput = 'Is there a good entry on ' + selectedPair + ' right now?'; sendMessage()">
-                Any good entry on {{ selectedPair }}?
-              </button>
-              <button class="suggestion-chip" (click)="selectedPair = 'XAU/USD'; selectedTimeframe = '1H'; chatInput = 'Analyze XAU/USD on 1H for supply and demand zones'; sendMessage()">
-                Analyze XAU/USD 1H zones
+            <!-- Chat poruke specifične za ovaj reasoning -->
+            <div class="reasoning-modal-chat" *ngIf="selectedReasoning.chatMessages && selectedReasoning.chatMessages.length > 0">
+              <div class="reasoning-chat-messages">
+                <div class="reasoning-chat-message" *ngFor="let msg of selectedReasoning.chatMessages"
+                     [ngClass]="{'message-user': msg.role === 'user', 'message-mentor': msg.role === 'mentor'}">
+                  <div class="reasoning-chat-avatar">
+                    <i class="fa-solid" [ngClass]="msg.role === 'user' ? 'fa-user' : 'fa-robot'"></i>
+                  </div>
+                  <div class="reasoning-chat-bubble">
+                    {{ msg.text }}
+                  </div>
+                </div>
+              </div>
+              <!-- Tipkanje indicator -->
+              <div class="reasoning-chat-message message-mentor" *ngIf="analyzing">
+                <div class="reasoning-chat-avatar">
+                  <i class="fa-solid fa-robot"></i>
+                </div>
+                <div class="reasoning-chat-bubble reasoning-chat-typing">
+                  <span class="typing-dot"></span>
+                  <span class="typing-dot"></span>
+                  <span class="typing-dot"></span>
+                </div>
+              </div>
+            </div>
+            <div class="reasoning-modal-input">
+              <input type="text" 
+                     [(ngModel)]="reasoningChatInput" 
+                     (keyup.enter)="askAboutReasoning()"
+                     placeholder="Ask anything about this AI decision..."
+                     class="chat-input"
+                     [disabled]="analyzing">
+              <button class="send-btn" (click)="askAboutReasoning()" [disabled]="!reasoningChatInput.trim() || analyzing">
+                <i class="fa-solid" [ngClass]="analyzing ? 'fa-spinner fa-spin' : 'fa-paper-plane'"></i>
               </button>
             </div>
           </div>
@@ -438,19 +602,6 @@
         </div>
         <button class="dismiss-btn" (click)="dismissResult()">
           <i class="fa-solid fa-xmark"></i>
-        </button>
-      </div>
-
-      <!-- Chat Input -->
-      <div class="chat-input-area">
-        <input type="text" 
-               [(ngModel)]="chatInput" 
-               (keyup.enter)="sendMessage()"
-               placeholder="Ask the AI mentor to analyze a trade setup..."
-               class="chat-input"
-               [disabled]="analyzing">
-        <button class="send-btn" (click)="sendMessage()" [disabled]="!chatInput.trim() || analyzing">
-          <i class="fa-solid fa-paper-plane"></i>
         </button>
       </div>
 
