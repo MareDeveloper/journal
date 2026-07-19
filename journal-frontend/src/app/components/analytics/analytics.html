@@ -28,6 +28,9 @@
           <div class="market-pair-row">
             <span class="market-pair">{{ market.pair }}</span>
             <div class="market-pair-right">
+              <span class="market-locked-badge" *ngIf="market.locked && market.status !== 'closed'" title="Locked for new positions">
+                <i class="fa-solid fa-lock"></i>
+              </span>
               <span class="market-closed-badge" *ngIf="market.status === 'closed'" title="Market Closed">
                 <span class="closed-moon-icon">🌙</span> Sleeping
               </span>
@@ -155,14 +158,29 @@
         <h2 class="section-title">Setup Evaluations</h2>
         
         <div class="setups-list">
-          <div class="setup-card" *ngFor="let setup of setups; let i = index" [class.expanded]="activeSetupIndex === i">
+          <div class="setup-card"
+               *ngFor="let setup of setups; let i = index"
+               [class.expanded]="activeSetupIndex === i"
+               [class.alert-originated]="setup.fromAlert === true">
             <div class="setup-card-header" (click)="toggleSetup(i)">
               <div class="setup-meta-row">
+                <!-- Alert badge — only shown on setups from notification bell -->
+                <span class="setup-alert-badge" *ngIf="setup.fromAlert" title="From AI Monitor alert">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="12px" height="12px" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M225.13,186.61,216,164.07V104A88,88,0,0,0,136,18.32V8a8,8,0,0,0-16,0V18.32A88,88,0,0,0,40,104v60.07l-9.13,22.54A8,8,0,0,0,38,196.92l39.75,6.85A40,40,0,0,0,128,240a40,40,0,0,0,50.22-36.23l39.75-6.85a8,8,0,0,0,7.16-12.31ZM128,224a24,24,0,0,1-23.42-18.5l46.85-8.07A24,24,0,0,1,128,224Z"></path>
+                  </svg>
+                  Alert
+                </span>
                 <span class="setup-status-badge" [ngClass]="getStatusClass(setup.status)">
                   {{ setup.status === 'approved' ? '✅' : setup.status === 'rejected' ? '❌' : '⏳' }}
                   {{ setup.status | titlecase }}
                 </span>
                 <span class="setup-pair-badge">{{ setup.pair }} {{ setup.timeframe }}</span>
+                <button class="setup-delete-btn" (click)="deleteSetup($event, i)" title="Remove this evaluation">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="14px" height="14px" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96ZM192,208H64V64H192V208ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z"></path>
+                  </svg>
+                </button>
               </div>
               <div class="setup-title-row">
                 <h3 class="setup-type">{{ setup.type }}</h3>
@@ -171,6 +189,10 @@
                     <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/>
                   </svg>
                 </span>
+              </div>
+              <!-- Strategy info — shown on alert-originated setups that came from a strategy -->
+              <div class="setup-strategy-row" *ngIf="setup.fromAlert">
+                <span class="strategy-label">From AI Monitor detection</span>
               </div>
             </div>
 
@@ -229,6 +251,14 @@
         <div class="setups-empty" *ngIf="setups.length === 0">
           <p>No setups evaluated yet. Ask the mentor to analyze a market.</p>
         </div>
+
+        <!-- Clear all button -->
+        <button class="clear-setups-btn" *ngIf="setups.length > 0" (click)="clearAllSetups()" title="Remove all evaluations">
+          <svg xmlns="http://www.w3.org/2000/svg" width="14px" height="14px" fill="currentColor" viewBox="0 0 256 256">
+            <path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96ZM192,208H64V64H192V208ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z"></path>
+          </svg>
+          <span>Clear All</span>
+        </button>
       </section>
     </div>
 

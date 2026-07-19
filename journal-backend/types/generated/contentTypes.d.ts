@@ -1197,6 +1197,7 @@ export interface PluginUsersPermissionsUser
       Schema.Attribute.DefaultTo<'15m'>;
     ai_provider: Schema.Attribute.Enumeration<['gemini', 'deepseek']> &
       Schema.Attribute.DefaultTo<'gemini'>;
+    ai_reasoning_logs: Schema.Attribute.Text;
     ai_trader_access_users: Schema.Attribute.JSON &
       Schema.Attribute.DefaultTo<[]>;
     ai_trader_environment: Schema.Attribute.Enumeration<['demo', 'real']> &

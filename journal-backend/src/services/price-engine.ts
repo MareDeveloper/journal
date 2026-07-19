@@ -72,6 +72,21 @@ export type RRSource = 'manual' | 'ai_llm_suggested' | 'ai_dynamic_calculated' |
 /**
  * Rezultat LLM poziva (Faza 3).
  */
+/**
+ * Jedan korak u Chain-of-Thought razmišljanju LLM-a.
+ * Prikazuje se u AI Reasoning widgetu na frontendu.
+ */
+export interface ThinkingStep {
+  /** Identifikator koraka: 'zone_analysis' | 'price_action' | 'rule_check' | 'multi_timeframe' | 'final_decision' */
+  step: string;
+  /** Ljudski čitljiv naziv koraka, npr. "Analiza zone", "Price Action", "Provera pravila" */
+  label: string;
+  /** Detaljan tekst razmišljanja LLM-a za ovaj korak */
+  content: string;
+  /** Kratak zaključak koraka, npr. "Zona validna", "Potvrda odbijanja", "Pravilo 2 nije ispunjeno" */
+  conclusion: string;
+}
+
 export interface LLMConfirmation {
   setupValid: boolean;
   direction: 'BUY' | 'SELL' | null;
@@ -83,6 +98,17 @@ export interface LLMConfirmation {
    * Ako je null ili 0 → PE će sam izračunati dinamički RR.
    */
   suggestedRR?: number;
+  /**
+   * Chain-of-Thought koraci razmišljanja.
+   * LLM ispisuje svaki korak pre nego što donese konačnu odluku.
+   */
+  thinkingSteps?: ThinkingStep[];
+  /**
+   * Optional: SL and TP suggested by the LLM (if calculated in CoT steps).
+   * If not provided, PE calculates them dynamically.
+   */
+  stopLoss?: number;
+  takeProfit?: number;
 }
 
 // ================================================
@@ -978,6 +1004,7 @@ export class PriceEngine {
         );
         // Emituj LLM Rejected događaj frontendu
         if (zone.userId) {
+          const fullReasoning = llmResult.reasoning || '';
           this.emitSocketEvent('price-engine:log', {
             userId: zone.userId,
             phase: 'phase3',
@@ -986,8 +1013,22 @@ export class PriceEngine {
             timeframe: zone.timeframe,
             direction: null,
             confidence: 0,
-            reasoning: llmResult.reasoning?.substring(0, 200) || '',
-            message: `❌ LLM rejected setup for ${zone.pair}: ${llmResult.reasoning?.substring(0, 100)}`,
+            reasoning: fullReasoning.substring(0, 200),
+            message: `❌ LLM rejected setup for ${zone.pair}: ${fullReasoning.substring(0, 100)}`,
+            timestamp: Date.now(),
+          });
+          // Emituj poseban ai-reasoning event za Phase 3 (kompletan LLM reasoning)
+          this.emitSocketEvent('price-engine:ai-reasoning', {
+            userId: zone.userId,
+            phase: 'phase3',
+            type: 'llm_rejected',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            direction: null,
+            confidence: 0,
+            reasoning: fullReasoning,
+            summary: `❌ LLM rejected ${zone.pair}: ${fullReasoning.substring(0, 100)}`,
+            thinkingSteps: llmResult.thinkingSteps,
             timestamp: Date.now(),
           });
         }
@@ -1006,6 +1047,7 @@ export class PriceEngine {
 
       // Emituj LLM Confirmed događaj frontendu
       if (zone.userId) {
+        const fullReasoning = llmResult.reasoning || '';
         this.emitSocketEvent('price-engine:log', {
           userId: zone.userId,
           phase: 'phase3',
@@ -1014,8 +1056,28 @@ export class PriceEngine {
           timeframe: zone.timeframe,
           direction: llmResult.direction,
           confidence: llmResult.confidence,
-          reasoning: llmResult.reasoning?.substring(0, 200) || '',
+          reasoning: fullReasoning.substring(0, 200),
           message: `✅ LLM CONFIRMED ${zone.pair} ${llmResult.direction} (${llmResult.confidence}% confidence)`,
+          timestamp: Date.now(),
+        });
+        // Emituj poseban ai-reasoning event za Phase 3 (kompletan LLM reasoning)
+        this.emitSocketEvent('price-engine:ai-reasoning', {
+          userId: zone.userId,
+          phase: 'phase3',
+          type: 'llm_confirmed',
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          direction: llmResult.direction,
+          confidence: llmResult.confidence,
+          reasoning: fullReasoning,
+          summary: `✅ LLM CONFIRMED ${zone.pair} ${llmResult.direction} (${llmResult.confidence}% confidence)`,
+          thinkingSteps: llmResult.thinkingSteps,
+          // Trade data for Suggested Trade card
+          entryZoneMin: zone.entryZoneMin,
+          entryZoneMax: zone.entryZoneMax,
+          stopLoss: llmResult.stopLoss,
+          takeProfit: llmResult.takeProfit,
+          strategyName: zone.strategyName,
           timestamp: Date.now(),
         });
       }
@@ -1176,6 +1238,34 @@ export class PriceEngine {
           if (strategy.autoUpdateZones && result.zones.some((z: any) => z.suggestedMin !== undefined)) {
             await this.applySuggestedZoneUpdates(strapi, userId, strategy, result);
           }
+
+          // Emituj ai-reasoning event za Phase 0 (zone validation)
+          const firstZone = zonesForStrategy[0];
+          const zoneDetails = result.zones.map((z: any) =>
+            `${firstZone.pair} ${z.rating} zone ${z.min}-${z.max}: ${z.reasoning?.substring(0, 100)}`
+          ).join('\n');
+          this.emitSocketEvent('price-engine:ai-reasoning', {
+            userId,
+            phase: 'phase0',
+            type: 'zone_validation',
+            pair: firstZone.pair,
+            timeframe: firstZone.timeframe,
+            strategyName: strategy.title,
+            overallScore: result.overallScore,
+            styleDetected: result.styleDetected,
+            summary: result.summary,
+            zones: result.zones.map((z: any) => ({
+              min: z.min,
+              max: z.max,
+              rating: z.rating,
+              aligned: z.aligned,
+              reasoning: z.reasoning,
+              suggestedMin: z.suggestedMin,
+              suggestedMax: z.suggestedMax,
+            })),
+            reasoning: `📊 Phase 0 - Zone Validation for "${strategy.title}"\n\nOverall Score: ${result.overallScore}/100\nStyle Detected: ${result.styleDetected}\n\nZone Ratings:\n${zoneDetails}\n\nSummary: ${result.summary}`,
+            timestamp: Date.now(),
+          });
         }
       } catch (err: any) {
         this.strapi.log.warn(`[PriceEngine] Phase 0 failed for strategy "${strategy.title}": ${err.message}`);
@@ -1963,13 +2053,58 @@ You MUST check BOTH timeframes before confirming a setup:
 ## TRADER'S STRATEGY RULES (FOLLOW THESE EXACTLY)
 ${strategyDesc}` : ''}
 
+## CHAIN OF THOUGHT — STEP-BY-STEP REASONING
+Before making your final decision, analyze the setup in these steps and include them in your JSON response.
+
+### REQUIRED STEPS (analyze in this order):
+1. **Zone Analysis** — Is the candle inside the entry zone? Did it touch/reject the zone boundary? Is this a valid retest?
+2. **Price Action** — What is the candle structure? Does it match the trader's described pattern (pinbar, engulfing, doji, etc)?
+3. **Multi-Timeframe Check** — Are primary and higher timeframe trends aligned? If not, is the rejection at a key level?
+4. **Rule Check** — Go through the trader's strategy rules one by one. Which pass? Which fail?
+5. **Final Decision** — Based on ALL the above, is the setup valid?
+
+### OUTPUT INSTRUCTION
+You MUST include a "thinkingSteps" array in your JSON with each step's analysis.
+
 Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,
   "direction": "BUY" or "SELL" or null,
   "reasoning": "brief explanation referencing the trader's specific pattern rules",
   "confidence": 0-100${!hasManualRR ? `,
-  "suggestedRR": 2.5 or null (optional, based on candle strength)` : ''}
+  "suggestedRR": 2.5 or null (optional, based on candle strength)` : ''},
+  "thinkingSteps": [
+    {
+      "step": "zone_analysis",
+      "label": "Analiza zone",
+      "content": "Detailed analysis of zone interaction...",
+      "conclusion": "Zone valid / Zone weak"
+    },
+    {
+      "step": "price_action",
+      "label": "Price Action",
+      "content": "Analysis of candle structure...",
+      "conclusion": "Pattern confirmed / Pattern not confirmed"
+    },
+    {
+      "step": "multi_timeframe",
+      "label": "Multi-Timeframe analiza",
+      "content": "HT trend analysis and alignment check...",
+      "conclusion": "Trends aligned / Trends conflicting - rejection at key level"
+    },
+    {
+      "step": "rule_check",
+      "label": "Provera pravila",
+      "content": "Rule-by-rule check...",
+      "conclusion": "X/Y rules passed"
+    },
+    {
+      "step": "final_decision",
+      "label": "Konačna odluka",
+      "content": "Summary of all findings...",
+      "conclusion": "Confirmed or Rejected based on analysis"
+    }
+  ]
 }`;
 
       const userPrompt = `## ENTRY ZONE
@@ -2052,6 +2187,17 @@ If ANY check fails: setupValid=false, explain which check failed.`;
 
       const parsed = JSON.parse(jsonStr);
 
+      // Parsiraj thinkingSteps ako postoje
+      let thinkingSteps: ThinkingStep[] | undefined;
+      if (Array.isArray(parsed.thinkingSteps)) {
+        thinkingSteps = parsed.thinkingSteps.map((step: any) => ({
+          step: String(step.step || 'unknown'),
+          label: String(step.label || 'Korak'),
+          content: String(step.content || ''),
+          conclusion: String(step.conclusion || ''),
+        }));
+      }
+
       return {
         setupValid: parsed.setupValid === true,
         direction: parsed.direction === 'BUY' ? 'BUY' : parsed.direction === 'SELL' ? 'SELL' : null,
@@ -2061,6 +2207,8 @@ If ANY check fails: setupValid=false, explain which check failed.`;
         suggestedRR: parsed.suggestedRR && typeof parsed.suggestedRR === 'number' && parsed.suggestedRR > 0
           ? Math.min(Math.max(parsed.suggestedRR, 1.0), 5.0)
           : undefined,
+        // Chain of Thought koraci
+        thinkingSteps,
       };
     } catch {
       return {

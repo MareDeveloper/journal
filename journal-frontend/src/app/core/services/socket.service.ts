@@ -67,6 +67,37 @@ export interface PriceEngineLogEvent {
   timestamp: number;
 }
 
+export interface AiReasoningEvent {
+  id: string;
+  userId: number;
+  phase: 'phase0' | 'phase3';
+  type: 'zone_validation' | 'llm_confirmed' | 'llm_rejected';
+  pair: string;
+  timeframe?: string;
+  strategyName?: string;
+  direction?: string | null;
+  confidence?: number;
+  overallScore?: number;
+  styleDetected?: string;
+  summary?: string;
+  zones?: any[];
+  reasoning: string;
+  thinkingSteps?: ThinkingStep[];
+  timestamp: number;
+  // Trade data for Suggested Trade card (llm_confirmed only)
+  entryZoneMin?: number;
+  entryZoneMax?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+}
+
+export interface ThinkingStep {
+  step: string;
+  label: string;
+  content: string;
+  conclusion: string;
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -81,6 +112,8 @@ export class SocketService implements OnDestroy {
   private tradeExecutedSubject = new Subject<TradeAlertEvent>();
   /** Subject za price-engine:log događaje */
   private priceEngineLogSubject = new Subject<PriceEngineLogEvent>();
+  /** Subject za price-engine:ai-reasoning događaje */
+  private aiReasoningSubject = new Subject<AiReasoningEvent>();
 
   /** Heartbeat timer za održavanje aktivne sesije */
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -95,6 +128,7 @@ export class SocketService implements OnDestroy {
     this.tradeAlertSubject.complete();
     this.tradeExecutedSubject.complete();
     this.priceEngineLogSubject.complete();
+    this.aiReasoningSubject.complete();
   }
 
   /**
@@ -170,6 +204,10 @@ export class SocketService implements OnDestroy {
         this.priceEngineLogSubject.next(data);
       });
 
+      this.socket.on('price-engine:ai-reasoning', (data: AiReasoningEvent) => {
+        this.aiReasoningSubject.next(data);
+      });
+
     } catch (err: any) {
       this.isConnecting = false;
     }
@@ -218,6 +256,18 @@ export class SocketService implements OnDestroy {
         // Globalni događaji (circuit_breaker sa userId: 0) propuštamo svima
         if (data.userId === 0) return true;
         // Inače samo logovi za trenutnog korisnika
+        return this.userId === null || data.userId === this.userId;
+      })
+    );
+  }
+
+  /**
+   * Observable za price-engine:ai-reasoning događaje (AI thinking/razmišljanje).
+   * Automatski filtrira samo za trenutno ulogovanog korisnika.
+   */
+  onAiReasoning(): Observable<AiReasoningEvent> {
+    return this.aiReasoningSubject.asObservable().pipe(
+      filter(data => {
         return this.userId === null || data.userId === this.userId;
       })
     );

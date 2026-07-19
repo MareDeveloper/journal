@@ -41,6 +41,8 @@ export interface SetupEvaluation {
   suggestedSize?: number;
   riskAmount?: number;
   riskPercentOfAccount?: number;
+  /** True when this setup evaluation came from a notification bell alert (not from mentor chat) */
+  fromAlert?: boolean;
 }
 
 export interface AgentResponse {
@@ -61,6 +63,7 @@ export interface MarketSnapshot {
   trend: 'bullish' | 'bearish' | 'neutral';
   signal: 'buy' | 'sell' | 'wait';
   status?: 'open' | 'closed';
+  locked?: boolean;
 }
 
 export interface ChatMessage {
@@ -117,5 +120,37 @@ export class AgentService {
    */
   clearAuthCache(): Observable<{ message: string }> {
     return this.http.post<{ message: string }>(`${this.apiUrl}/agent/clear-cache`, {});
+  }
+
+  /**
+   * Clear all setup evaluations from the database
+   */
+  clearSetups(): Observable<{ message: string }> {
+    return this.http.delete<{ message: string }>(`${this.apiUrl}/agent/setups`);
+  }
+
+  // ============================================================
+  // AI REASONING LOGS
+  // ============================================================
+
+  /**
+   * Load saved AI reasoning logs
+   */
+  getAiReasoningHistory(): Observable<{ data: any[] }> {
+    return this.http.get<{ data: any[] }>(`${this.apiUrl}/agent/ai-reasoning`);
+  }
+
+  /**
+   * Save AI reasoning logs
+   */
+  saveAiReasoning(logs: any[]): Observable<{ message: string }> {
+    return this.http.post<{ message: string }>(`${this.apiUrl}/agent/ai-reasoning/save`, { logs });
+  }
+
+  /**
+   * Clear all AI reasoning logs
+   */
+  clearAiReasoning(): Observable<{ message: string }> {
+    return this.http.delete<{ message: string }>(`${this.apiUrl}/agent/ai-reasoning`);
   }
 }

@@ -5,6 +5,10 @@ import {
   loadChatMessages,
   saveSetupEvaluations,
   loadSetupEvaluations,
+  deleteSetupEvaluations,
+  saveAiReasoningLogs,
+  loadAiReasoningLogs,
+  deleteAiReasoningLogs,
 } from '../services/chat-storage';
 
 export default ({ strapi }) => ({
@@ -334,6 +338,92 @@ export default ({ strapi }) => ({
     } catch (error: any) {
       strapi.log.error('[Agent] Save failed:', error.message);
       return ctx.internalServerError('Failed to save');
+    }
+  },
+
+  /**
+   * DELETE /api/agent/setups
+   * Clear all setup evaluations for the current user
+   */
+  async clearSetups(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      await deleteSetupEvaluations(strapi, userId);
+      return { message: 'Setup evaluations cleared successfully' };
+    } catch (error: any) {
+      strapi.log.error('[Agent] Setups clear failed:', error.message);
+      return ctx.internalServerError('Failed to clear setups');
+    }
+  },
+
+  /**
+   * GET /api/agent/ai-reasoning
+   * Load saved AI reasoning logs for a user
+   */
+  async aiReasoning(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      const logs = await loadAiReasoningLogs(strapi, userId);
+      return { data: logs };
+    } catch (error: any) {
+      strapi.log.error('[Agent] AI reasoning load failed:', error.message);
+      return ctx.internalServerError('Failed to load AI reasoning logs');
+    }
+  },
+
+  /**
+   * POST /api/agent/ai-reasoning/save
+   * Save AI reasoning logs for a user
+   */
+  async saveAiReasoning(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    const { logs } = ctx.request.body;
+
+    if (!logs || !Array.isArray(logs)) {
+      return ctx.badRequest('Missing required field: logs (must be an array)');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      await saveAiReasoningLogs(strapi, userId, logs);
+      return { message: 'AI reasoning logs saved successfully' };
+    } catch (error: any) {
+      strapi.log.error('[Agent] AI reasoning save failed:', error.message);
+      return ctx.internalServerError('Failed to save AI reasoning logs');
+    }
+  },
+
+  /**
+   * DELETE /api/agent/ai-reasoning
+   * Clear all AI reasoning logs for a user
+   */
+  async clearAiReasoning(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      await deleteAiReasoningLogs(strapi, userId);
+      return { message: 'AI reasoning logs cleared successfully' };
+    } catch (error: any) {
+      strapi.log.error('[Agent] AI reasoning clear failed:', error.message);
+      return ctx.internalServerError('Failed to clear AI reasoning logs');
     }
   },
 

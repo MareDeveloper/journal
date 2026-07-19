@@ -62,11 +62,12 @@
     </ng-template>
 
     <div class="panel-footer" *ngIf="pendingAlerts.length > 0">
-      <!-- Only show Dismiss All if there are non-auto-executed alerts to dismiss -->
-      <button class="dismiss-all-btn" *ngIf="hasDismissableAlerts" (click)="dismissAll()">Dismiss All</button>
-      <span class="auto-info-text" *ngIf="autoExecutedCount > 0">
-        {{ autoExecutedCount }} auto-executed — informational only
-      </span>
+      <button class="clear-all-btn" (click)="clearAll()" title="Clear all notifications">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16px" height="16px" fill="currentColor" viewBox="0 0 256 256">
+          <path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96ZM192,208H64V64H192V208ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z"></path>
+        </svg>
+        <span>Clear All</span>
+      </button>
     </div>
   </div>
 </div>

@@ -196,6 +196,15 @@ export default {
         'api::agent.agent.saveChat',
         'api::agent.agent.clear-cache',
         'api::agent.agent.clearCache',
+        'api::agent.agent.clear-setups',
+        'api::agent.agent.clearSetups',
+        // AI Reasoning
+        'api::agent.agent.ai-reasoning',
+        'api::agent.agent.aiReasoning',
+        'api::agent.agent.save-ai-reasoning',
+        'api::agent.agent.saveAiReasoning',
+        'api::agent.agent.clear-ai-reasoning',
+        'api::agent.agent.clearAiReasoning',
         // Tag API
         'api::tag.tag.create',
         'api::tag.tag.find',
@@ -229,6 +238,8 @@ export default {
         'api::ai-monitor.ai-monitor.update-alert',
         'api::ai-monitor.ai-monitor.triggerCheck',
         'api::ai-monitor.ai-monitor.trigger-check',
+        'api::ai-monitor.ai-monitor.clearAllAlerts',
+        'api::ai-monitor.ai-monitor.clear-all-alerts',
         // User Settings (owner-only, but route needs permission to reach controller)
         'api::user-settings.user-settings.getAllUsers',
         'api::user-settings.user-settings.get-all-users',

@@ -42,6 +42,15 @@ export default {
     },
     {
       method: 'POST',
+      path: '/ai-monitor/clear-all',
+      handler: 'ai-monitor.clearAllAlerts',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
+      method: 'POST',
       path: '/ai-monitor/check',
       handler: 'ai-monitor.triggerCheck',
       config: {
