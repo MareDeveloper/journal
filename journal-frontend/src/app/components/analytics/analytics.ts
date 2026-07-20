@@ -68,63 +68,7 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   userInput: string = '';
   isAnalyzing: boolean = false;
 
-  // ===== USER'S MON
-  tradingStyle: 'swing' | 'day_trading' = 'swing';
-  private styleChangeTimer: any = null;
-
-  /** Callback when user clicks the style toggle */
-  setTradingStyle(style: 'swing' | 'day_trading') {
-    if (this.tradingStyle === style) return;
-    this.tradingStyle = style;
-    localStorage.setItem('mentor_trading_style', style);
-    this.updateQuickPrompts();
-
-    const message =
-      style === 'day_trading'
-        ? '🔄 **Switched to Day Trading mode.** I will now analyze setups using pure price action (supply & demand, market structure) on 1H/15m/5m timeframes.'
-        : '🔄 **Switched to Swing Trading mode.** I will now analyze setups using indicators (EMA, VWAP, RSI) on 4H/1H timeframes.';
-
-    const msgIndex = this.chatMessages.length;
-    this.addMentorMessage(message);
-    this.cdr.detectChanges();
-
-    // Remove the style-switch message after 5 seconds
-    // Note: ne pozivamo persistChatData() jer je ovo privremena poruka
-    // koja ne treba da se čuva u bazi
-    if (this.styleChangeTimer) {
-      clearTimeout(this.styleChangeTimer);
-    }
-    this.styleChangeTimer = setTimeout(() => {
-      // Use saved index to remove the exact message
-      if (msgIndex >= 0 && msgIndex < this.chatMessages.length &&
-          this.chatMessages[msgIndex].role === 'mentor' &&
-          this.chatMessages[msgIndex].text === message) {
-        this.chatMessages.splice(msgIndex, 1);
-        this.cdr.detectChanges();
-      }
-      this.styleChangeTimer = null;
-    }, 5000);
-  }
-
-  /** Update quick prompts based on selected trading style */
-  private updateQuickPrompts() {
-    if (this.tradingStyle === 'day_trading') {
-      this.quickPrompts = [
-        'Analyze XAU/USD on 15m',
-        'Check this demand zone',
-        'Evaluate my S/D setup',
-        'Review my discipline score',
-      ];
-    } else {
-      this.quickPrompts = [
-        'Analyze EUR/USD on 4H',
-        'Is this a good setup?',
-        'What\'s my risk today?',
-        'Review my discipline score',
-      ];
-    }
-  }
-
+  // ===== QUICK PROMPTS =====
   quickPrompts: string[] = [
     'Analyze EUR/USD on 4H',
     'Is this a good setup?',
@@ -172,13 +116,6 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   // LIFECYCLE
   // ==============================
   ngOnInit() {
-    // Restore saved trading style from localStorage
-    const savedStyle = localStorage.getItem('mentor_trading_style');
-    if (savedStyle === 'day_trading' || savedStyle === 'swing') {
-      this.tradingStyle = savedStyle;
-    }
-    this.updateQuickPrompts();
-
     // Restore saved chat messages and setup evaluations from backend
     this.loadSavedData();
 
@@ -225,9 +162,6 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     }
     if (this.tradeRefreshInterval) {
       clearInterval(this.tradeRefreshInterval);
-    }
-    if (this.styleChangeTimer) {
-      clearTimeout(this.styleChangeTimer);
     }
     if (this.alertSub) {
       this.alertSub.unsubscribe();
@@ -318,10 +252,7 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   // CHAT PERSISTENCE — Save/load from Strapi DB
   // ============================================================
   private getWelcomeMessage(): string {
-    if (this.tradingStyle === 'day_trading') {
-      return 'Hello, trader. I am your AI Day Trading Mentor (Pure Price Action). I analyze intraday setups using supply & demand, and support & resistance zones, and market structure on 1H/15m/5m timeframes. I support any instrument: forex, crypto, commodities, and indices. I enforce a strict risk-per-trade rule that you added in Trading Settings, if not, I will be strict with 1%, and will never approve a trade that exceeds it.\n\nHow can I help you today?\n\n• You can ask me for example: Analyze a market: "Analyze BTC/USD on 15m"\n• Evaluate a zone: "Check this demand zone on XAU/USD"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
-    }
-    return 'Hello, trader. I am your AI Trading Mentor. I analyze setups on the 4H and 1H timeframes for any financial instrument: forex, crypto, commodities, and indices. I enforce a strict I enforce a strict risk-per-trade rule that you added in Trading Settings, if not, I will be strict with 1%, and will never approve a trade that exceeds it.\n\nHow can I help you today? You can ask me for example to:\n\n• Analyze a market: "Analyze BTC/USD on 4H"\n• Evaluate a setup: "Is this a good setup?"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
+    return 'Hello, trader. I am your AI Trading Mentor. I analyze any financial instrument: forex, crypto, commodities, indices, and stocks. I use your custom trading strategies (if defined on the Discipline page) as my primary guide for evaluating setups, and fall back to general technical analysis rules otherwise. I enforce a strict risk-per-trade rule that you added in Trading Settings, if not, I will be strict with 1%, and will never approve a trade that exceeds it.\n\nHow can I help you today? You can ask me for example to:\n\n• Analyze a market: "Analyze EUR/USD on 4H"\n• Evaluate a setup: "Is this a good setup?"\n• Check your risk: "What\'s my risk today?"\n• Review discipline: "Review my discipline score"';
   }
 
   private loadSavedData() {
@@ -355,7 +286,6 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       this.agentService.saveChatData({
         messages: this.chatMessages,
         setups: this.setups,
-        tradingStyle: this.tradingStyle,
       }).subscribe({
         error: () => {},
       });
@@ -684,9 +614,6 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   //   - Indices: US500, UK100, GER40
   // ============================================================
   private detectIntent(query: string): AnalysisIntent {
-    // Always use the selected trading style from the toggle
-    const style = this.tradingStyle;
-
     // Step 1: Try to extract any pair name from the query
     // Patterns to detect:
     //   - "xxx/yyy" format (EUR/USD, BTC/USD, ADA/USD, etc.)
@@ -706,32 +633,31 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
         type: 'market_analysis', 
         pair: pairMatch, 
         timeframe: this.extractTimeframe(query), 
-        userThesis: query, 
-        trading_style: style 
+        userThesis: query 
       };
     }
 
     // Step 2: Intent-based classification (no specific pair detected)
     if (query.includes('setup') || query.includes('evaluate') || query.includes('good trade') || query.includes('should i')) {
-      return { type: 'setup_evaluation', pair: null, timeframe: null, userThesis: query, trading_style: style };
+      return { type: 'setup_evaluation', pair: null, timeframe: null, userThesis: query };
     }
     if (query.includes('risk') || query.includes('account') || query.includes('position size') || query.includes('lot size')) {
-      return { type: 'risk_assessment', pair: null, timeframe: null, userThesis: query, trading_style: style };
+      return { type: 'risk_assessment', pair: null, timeframe: null, userThesis: query };
     }
     if (query.includes('discipline') || query.includes('score') || query.includes('review') || query.includes('how am i doing')) {
-      return { type: 'discipline_review', pair: null, timeframe: null, userThesis: query, trading_style: style };
+      return { type: 'discipline_review', pair: null, timeframe: null, userThesis: query };
     }
     if (query.includes('performance') || query.includes('stats') || query.includes('win rate') || query.includes('how am i')) {
-      return { type: 'performance_report', pair: null, timeframe: null, userThesis: query, trading_style: style };
+      return { type: 'performance_report', pair: null, timeframe: null, userThesis: query };
     }
 
     // Step 3: If the user mentions wanting analysis but no specific pair was detected,
     // still send as market_analysis with null pair so LLM can ask what they want
     if (wantsAnalysis) {
-      return { type: 'market_analysis', pair: null, timeframe: this.extractTimeframe(query), userThesis: query, trading_style: style };
+      return { type: 'market_analysis', pair: null, timeframe: this.extractTimeframe(query), userThesis: query };
     }
 
-    return { type: 'help', pair: null, timeframe: null, userThesis: query, trading_style: style };
+    return { type: 'help', pair: null, timeframe: null, userThesis: query };
   }
 
   /**
@@ -813,26 +739,6 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     if (query.includes('1h') || query.includes('1 hour') || query.includes('1hour')) return '1H';
     if (query.includes('daily') || query.includes('1d') || query.includes('1 day')) return '1D';
     return '4H';
-  }
-
-  private describeIntent(intent: AnalysisIntent): string {
-    const style = intent.trading_style === 'day_trading' ? ' (Day Trading - Pure PA)' : '';
-    switch (intent.type) {
-      case 'market_analysis':
-        return `Analyzing ${intent.pair} on ${intent.timeframe}${style}`;
-      case 'setup_evaluation':
-        return `Evaluating your proposed trade setup${style}`;
-      case 'risk_assessment':
-        return `Calculating account risk and position sizing${style}`;
-      case 'discipline_review':
-        return `Reviewing your trading discipline score${style}`;
-      case 'performance_report':
-        return `Summarizing your trading performance${style}`;
-      case 'day_trading':
-        return `Day trading analysis using pure price action (S/D zones, market structure)`;
-      default:
-        return `General mentorship help${style}`;
-    }
   }
 
   private getRecentTradesSummary(): string {

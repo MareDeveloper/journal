@@ -475,10 +475,6 @@ export async function analyzeWithAgent(
 
   const aiConfig = await getUserAiConfig(strapi, userIdNum);
 
-  // 2. Determine trading style from intent
-  const tradingStyle: 'swing' | 'day_trading' =
-    intent.trading_style === 'day_trading' || intent.type === 'day_trading' ? 'day_trading' : 'swing';
-
   // 3. Check if markets are open or closed using market-hours service
   // Pass the pair name so crypto pairs are correctly identified as 24/7 markets
   let marketStatus: { open: boolean; reason?: string; label: string; nextOpen?: string; lastClose?: string } = { open: true, label: 'open' };
@@ -506,7 +502,7 @@ export async function analyzeWithAgent(
             (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H',
             context.traderEnvironment as 'demo' | 'real'
           );
-          marketContextStr = formatMarketContext(marketContext, tradingStyle);
+          marketContextStr = formatMarketContext(marketContext);
         } catch (err: any) {
           strapi.log.warn(`Market data fetch failed: ${err.message}`);
           marketContextStr = `Market data temporarily unavailable for ${intent.pair}. Error: ${err.message}`;
@@ -581,7 +577,7 @@ export async function analyzeWithAgent(
   // use the user's own rules as primary instructions instead of hardcoded defaults.
   // If they DON'T have a plan, the LLM falls back to the default built-in rules
   // (1% risk, R:R 1:1.5, etc.).
-  const systemPrompt = buildSystemPrompt(tradingStyle, tradingPlanText);
+  const systemPrompt = buildSystemPrompt(tradingPlanText);
 
   // Add market status to user prompt context
   let userPromptExtra = '';

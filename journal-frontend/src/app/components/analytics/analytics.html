@@ -61,21 +61,6 @@
         <div class="section-header-row">
           <h2 class="section-title">Mentor Chat</h2>
           <div class="header-right">
-            <!-- Trading Style Toggle -->
-            <div class="trading-style-toggle">
-              <button class="style-btn" [class.active]="tradingStyle === 'swing'" (click)="setTradingStyle('swing')">
-                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                  <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-128v64a8,8,0,0,0,16,0V88a8,8,0,0,0-16,0Z"/>
-                </svg>
-                Swing
-              </button>
-              <button class="style-btn" [class.active]="tradingStyle === 'day_trading'" (click)="setTradingStyle('day_trading')">
-                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 256 256">
-                  <path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,32,32,0,0,1-32-32V112a8,8,0,0,1,16,0v40a16,16,0,0,0,16,16A8,8,0,0,1,144,176Z"/>
-                </svg>
-                Day
-              </button>
-            </div>
             <span class="mentor-status-badge" [class.online]="true">● Online</span>
           </div>
         </div>
@@ -130,9 +115,6 @@
               <button class="quick-prompt-btn" *ngFor="let prompt of quickPrompts" (click)="triggerQuickPrompt(prompt)">
                 {{ prompt }}
               </button>
-              <span class="style-badge" [ngClass]="tradingStyle === 'day_trading' ? 'day-badge' : 'swing-badge'">
-                {{ tradingStyle === 'day_trading' ? 'Pure Price Action' : 'Indicators + PA' }}
-              </span>
             </div>
             <div class="input-row">
               <input 
