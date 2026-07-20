@@ -455,76 +455,8 @@ $border-radius-badge: 0.5rem;
   }
 }
 
-// Trading Style Toggle
-.trading-style-toggle {
-  display: flex;
-  background-color: var(--hover-bg);
-  border-radius: 0.65rem;
-  padding: 2px;
-  border: 1px solid var(--border-color);
-}
 
-.style-btn {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  padding: 0.3rem 0.65rem;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 0.75rem;
-  font-weight: 700;
-  font-family: inherit;
-  cursor: pointer;
-  border-radius: 0.5rem;
-  transition: all 0.2s ease;
-  white-space: nowrap;
 
-  svg {
-    opacity: 0.6;
-  }
-
-  &:hover {
-    color: var(--text-primary);
-  }
-
-  &.active {
-    background-color: var(--bg-card);
-    color: var(--accent);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-
-    svg {
-      opacity: 1;
-    }
-  }
-}
-
-// Style badge inside quick prompts row — same size as quick prompt buttons
-.style-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.35rem 0.75rem;
-  border-radius: 9999px;
-  font-size: 0.75rem;
-  font-weight: 600;
-  white-space: nowrap;
-  border: 1px solid transparent;
-  cursor: default;
-
-  &.swing-badge {
-    background-color: var(--accent-light);
-    color: var(--accent);
-    border-color: var(--accent);
-    opacity: 0.9;
-  }
-
-  &.day-badge {
-    background-color: #fef3c7;
-    color: #d97706;
-    border-color: #fbbf24;
-    opacity: 0.9;
-  }
-}
 
 .mentor-status-badge {
   font-size: 0.8rem;
