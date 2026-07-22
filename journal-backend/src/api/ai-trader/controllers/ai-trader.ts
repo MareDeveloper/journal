@@ -451,10 +451,9 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
-      // Check AI Trader access
-      if (!(await hasAiTraderAccess(strapi, userId))) {
-        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
-      }
+      // availablePairs se koristi i u Settings (Trading Settings) koji je
+      // dostupan svim korisnicima, ne samo onima sa AI Trader access-om.
+      // Zato ne proveravamo hasAiTraderAccess ovde.
 
       const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
       const search = (ctx.query.search || '').toLowerCase();

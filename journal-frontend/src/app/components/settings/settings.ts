@@ -112,8 +112,11 @@ export class Settings implements OnInit {
   ) {}
 
   ngOnInit() {
-    this.isOwner = this.authService.isOwner();
-    this.hasAiTraderAccess = this.authService.hasAiTraderAccess();
+    // Ne oslanjaj se na localStorage za isOwner — može biti stale
+    // (npr. ako se owner prethodno logovao na ovom browser-u).
+    // Uvek čekamo server odgovor u loadUserProfile().
+    this.isOwner = false;
+    this.hasAiTraderAccess = false;
     this.loadUserProfile();
     this.loadMonitorSettings();
     this.loadAvailablePairs();
