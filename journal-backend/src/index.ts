@@ -247,6 +247,8 @@ export default {
         'api::user-settings.user-settings.toggle-auto-execute',
         'api::user-settings.user-settings.toggleAiTraderAccess',
         'api::user-settings.user-settings.toggle-ai-trader-access',
+        'api::user-settings.user-settings.toggleAutoTradeAccess',
+        'api::user-settings.user-settings.toggle-auto-trade-access',
       ];
 
       for (const action of permissionsToGrant) {
@@ -345,5 +347,19 @@ export default {
     setTimeout(async () => {
       await initPriceEngine(strapi);
     }, 5000); // 5 sekundi odlaganja
+
+    // ===============================================================
+    // STEP 6: Auto-Trader (autonomous auto-trade execution)
+    // ===============================================================
+    strapi.log.info('🤖 Initializing Auto-Trader...');
+    setTimeout(async () => {
+      try {
+        const { initializeAutoTrader } = require('./services/auto-trader');
+        await initializeAutoTrader(strapi);
+        strapi.log.info('🤖 Auto-Trader initialized — monitoring auto-trade strategies');
+      } catch (err: any) {
+        strapi.log.warn(`⚠️ Auto-Trader initialization deferred: ${err.message}`);
+      }
+    }, 8000); // 8 sekundi odlaganja (posle Price Engine-a)
   },
 };

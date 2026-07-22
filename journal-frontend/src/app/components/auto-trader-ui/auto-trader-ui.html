@@ -1,0 +1,389 @@
+<div class="auto-trader-container">
+  <navbar title="Auto Trade Monitor"></navbar>
+
+  <div class="error-message" *ngIf="errorMessage">
+    <i class="fa-solid fa-circle-exclamation"></i>
+    {{ errorMessage }}
+  </div>
+
+  <div class="auto-trader-layout" *ngIf="!errorMessage" [class.left-collapsed]="leftColumnCollapsed">
+
+    <button class="left-reveal-btn" *ngIf="leftColumnCollapsed" (click)="toggleLeftColumn()" title="Expand left panel">
+      <i class="fa-solid fa-chevron-right"></i>
+    </button>
+    
+    <!-- LEFT COLUMN -->
+    <div class="left-column">
+      
+      <!-- Engine Logs -->
+      <div class="card engine-log-card">
+        <div class="engine-log-header" (click)="engineLogsCollapsed = !engineLogsCollapsed">
+          <h3 class="card-title">
+            <i class="fa-solid fa-robot"></i>
+            Auto-Trade Status
+            <span class="engine-log-badge" *ngIf="engineLogs.length > 0">{{ engineLogs.length }}</span>
+          </h3>
+          <div class="engine-log-controls">
+            <button class="engine-log-clear" *ngIf="engineLogs.length > 0" (click)="clearEngineLogs(); $event.stopPropagation()" title="Clear logs">
+              <i class="fa-solid fa-eraser"></i>
+            </button>
+            <i class="fa-solid fa-chevron-down" [class.rotated]="!engineLogsCollapsed"></i>
+          </div>
+        </div>
+
+        <div class="engine-log-body" *ngIf="!engineLogsCollapsed">
+          <div class="engine-log-empty" *ngIf="engineLogs.length === 0">
+            <i class="fa-solid fa-robot" style="color: var(--primary-color);"></i>
+            <div class="engine-log-empty-text">
+              <span class="empty-title">Auto-Trade is Active</span>
+              <span class="empty-desc">Waiting for price to enter calculated zones...</span>
+            </div>
+          </div>
+          <div class="engine-log-list" *ngIf="engineLogs.length > 0">
+            <div class="engine-log-item" *ngFor="let log of engineLogs"
+                 [ngClass]="getEngineLogStatusClass(log)">
+              <span class="log-time">{{ formatLogTime(log.timestamp) }}</span>
+              <span class="log-icon" [title]="log.phase">
+                <i class="fa-solid" [ngClass]="getEngineLogIcon(log)"></i>
+              </span>
+              <span class="log-phase-badge">{{ log.phase }}</span>
+              <span class="log-message" [title]="log.message">{{ log.message }}</span>
+              <span class="log-status-icon">
+                <i class="fa-solid" [ngClass]="getEngineLogStatusIcon(log)"></i>
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Account Info -->
+      <div class="card account-card">
+        <h3 class="card-title">
+          <i class="fa-solid fa-wallet"></i>
+          {{ settings.environment === 'demo' ? 'Demo' : 'Real' }} Account
+        </h3>
+        
+        <div class="account-loading" *ngIf="loadingAccount">
+          <div class="spinner"></div>
+          <span>Loading account...</span>
+        </div>
+
+        <div class="account-error" *ngIf="accountError">
+          <i class="fa-solid fa-circle-exclamation"></i>
+          {{ accountError }}
+        </div>
+
+        <div class="account-details" *ngIf="!loadingAccount && accountInfo">
+          <div class="account-row">
+            <span class="label">Balance</span>
+            <span class="value highlight">{{ formatCurrency(accountInfo.balance) }}</span>
+          </div>
+          <div class="account-row">
+            <span class="label">Available</span>
+            <span class="value">{{ formatCurrency(accountInfo.available) }}</span>
+          </div>
+          <div class="account-row">
+            <span class="label">Today's P&amp;L</span>
+            <span class="value" [ngClass]="getPnlClass(accountInfo.profitLoss)">
+              {{ formatCurrency(accountInfo.profitLoss) }}
+            </span>
+          </div>
+          <div class="account-row account-divider">
+            <span class="label">Max Risk/Trade</span>
+            <span class="value warning">
+              {{ formatCurrency((accountInfo.balance * settings.riskPercent) / 100) }}
+              <span class="pct">({{ settings.riskPercent }}%)</span>
+            </span>
+          </div>
+          <div class="account-row">
+            <span class="label">Trades Today</span>
+            <span class="value" [ngClass]="todayTradeCount >= settings.maxDailyTrades ? 'danger' : ''">
+              {{ todayTradeCount }} / {{ settings.maxDailyTrades }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Market Snapshots -->
+      <div class="card market-card">
+        <h3 class="card-title">
+          <i class="fa-solid fa-chart-line"></i>
+          Market Watch
+        </h3>
+
+        <div class="market-loading" *ngIf="loadingMarket">
+          <div class="spinner"></div>
+        </div>
+
+        <div class="market-list" *ngIf="!loadingMarket">
+          <div class="market-item" *ngFor="let pair of pairs">
+            <ng-container *ngIf="getSnapshot(pair) as snap">
+              <div class="market-pair">
+                <span class="pair-name">{{ pair }}</span>
+                <span class="pair-status" [class.open]="snap.status === 'open'" [class.closed]="snap.status === 'closed'">
+                  <ng-container *ngIf="snap.status === 'closed'">
+                    <span class="closed-icon">🌙</span>
+                  </ng-container>
+                  {{ snap.status === 'closed' ? 'Sleeping' : snap.status }}
+                </span>
+              </div>
+              <div class="market-price" [ngClass]="snap.trend">
+                {{ formatPrice(snap.price) }}
+              </div>
+              <div class="market-change" [ngClass]="getPnlClass(snap.changePercent)">
+                {{ snap.changePercent >= 0 ? '+' : '' }}{{ snap.changePercent.toFixed(2) }}%
+              </div>
+            </ng-container>
+            <ng-container *ngIf="!getSnapshot(pair)">
+              <div class="market-item muted">
+                <span>{{ pair }}</span>
+                <span class="text-gray-500">Loading...</span>
+              </div>
+            </ng-container>
+          </div>
+        </div>
+      </div>
+
+      <!-- Open Positions -->
+      <div class="card positions-card">
+        <h3 class="card-title">
+          <i class="fa-solid fa-layer-group"></i>
+          Open Positions
+          <button class="refresh-btn" (click)="loadOpenPositions()" title="Refresh">
+            <i class="fa-solid fa-rotate"></i>
+          </button>
+        </h3>
+
+        <div class="positions-loading" *ngIf="loadingPositions">
+          <div class="spinner"></div>
+        </div>
+
+        <div class="positions-empty" *ngIf="!loadingPositions && openPositions.length === 0">
+          <i class="fa-solid fa-inbox"></i>
+          <p>No open positions</p>
+        </div>
+
+        <div class="positions-list" *ngIf="openPositions.length > 0">
+          <div class="position-item" *ngFor="let pos of openPositions">
+            <div class="pos-header">
+              <span class="pos-pair">{{ pos.pair }}</span>
+              <span class="pos-direction" [ngClass]="pos.direction.toLowerCase()">{{ pos.direction }}</span>
+              <span class="pos-size">{{ pos.size }}</span>
+            </div>
+            <div class="pos-details">
+              <span>Entry: {{ pos.entryLevel }}</span>
+              <span class="pos-pnl" [ngClass]="getPnlClass(pos.pnl)">
+                {{ formatCurrency(pos.pnl) }}
+              </span>
+            </div>
+            <div class="pos-sl-tp">
+              <span *ngIf="pos.stopLoss">SL: {{ pos.stopLoss }}</span>
+              <span *ngIf="pos.takeProfit">TP: {{ pos.takeProfit }}</span>
+            </div>
+            <button class="close-pos-btn" (click)="closeOpenPosition(pos.positionId)">
+              <i class="fa-solid fa-xmark"></i> Close
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Today's Log -->
+      <div class="card log-card">
+        <h3 class="card-title">
+          <i class="fa-solid fa-clock-rotate-left"></i>
+          Today's Trades
+        </h3>
+
+        <div class="log-empty" *ngIf="tradeLog.length === 0">
+          <p>No auto-trades executed today</p>
+        </div>
+
+        <div class="log-list" *ngIf="tradeLog.length > 0">
+          <div class="log-item" *ngFor="let entry of tradeLog">
+            <span class="log-time">{{ entry.time }}</span>
+            <span class="log-pair">{{ entry.pair }}</span>
+            <span class="log-dir" [ngClass]="entry.direction.toLowerCase()">{{ entry.direction }}</span>
+            <span class="log-size">{{ entry.size }}</span>
+            <span class="log-status" [ngClass]="entry.status">{{ entry.status }}</span>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- Resizable divider -->
+    <div class="column-resizer"
+         (mousedown)="startResize($event)"
+         (dblclick)="toggleLeftColumn()"
+         [class.resizing]="isResizing"
+         title="Drag to resize | Double-click to collapse/expand">
+      <div class="resizer-line"></div>
+    </div>
+
+    <!-- RIGHT COLUMN: AI Reasoning -->
+    <div class="right-column">
+
+      <!-- AI Reasoning Logs -->
+      <div class="card ai-reasoning-card">
+        <div class="ai-reasoning-header" (click)="aiReasoningCollapsed = !aiReasoningCollapsed">
+          <h3 class="card-title">
+            <i class="fa-solid fa-brain"></i>
+            AI Reasoning
+            <span class="engine-log-badge" *ngIf="aiReasoningLogs.length > 0">{{ aiReasoningLogs.length }}</span>
+          </h3>
+          <div class="engine-log-controls">
+            <button class="engine-log-clear" *ngIf="aiReasoningLogs.length > 0" (click)="clearAiReasoningLogs(); $event.stopPropagation()" title="Clear reasoning logs">
+              <i class="fa-solid fa-eraser"></i>
+            </button>
+            <i class="fa-solid fa-chevron-down" [class.rotated]="!aiReasoningCollapsed"></i>
+          </div>
+        </div>
+
+        <div class="ai-reasoning-body" *ngIf="!aiReasoningCollapsed">
+          <div class="ai-reasoning-empty" *ngIf="aiReasoningLoading">
+            <i class="fa-solid fa-spinner fa-spin"></i>
+            <div class="ai-reasoning-empty-text">
+              <span class="empty-title">Loading AI reasoning history...</span>
+            </div>
+          </div>
+          <div class="ai-reasoning-empty" *ngIf="!aiReasoningLoading && aiReasoningLogs.length === 0">
+            <i class="fa-solid fa-brain" style="color: var(--accent, #3b82f6); opacity: 0.5;"></i>
+            <div class="ai-reasoning-empty-text">
+              <span class="empty-title">No Auto-Trade Reasoning Yet</span>
+              <span class="empty-desc">AI reasoning will appear here when the Auto-Trader evaluates setups and makes trade decisions.</span>
+            </div>
+          </div>
+          <div class="ai-reasoning-list" *ngIf="aiReasoningLogs.length > 0">
+            <div class="ai-reasoning-item" *ngFor="let entry of aiReasoningLogs"
+                 [ngClass]="getReasoningClass(entry)">
+              <div class="reasoning-header" (click)="toggleReasoningExpand(entry)">
+                <span class="reasoning-time">{{ formatReasoningTime(entry.timestamp) }}</span>
+                <span class="reasoning-icon" [title]="entry.phase">
+                  <i class="fa-solid" [ngClass]="getReasoningIcon(entry)"></i>
+                </span>
+                <span class="reasoning-phase-badge">{{ entry.phase === 'phase0' ? 'Phase 0' : 'Phase 3' }}</span>
+                <span class="reasoning-label">{{ getReasoningLabel(entry) }}</span>
+                <span class="reasoning-pair" *ngIf="entry.pair">{{ entry.pair }}</span>
+                <span class="reasoning-confidence" *ngIf="entry.confidence" [ngClass]="getConfidenceClass(entry.confidence)">
+                  {{ entry.confidence }}%
+                </span>
+                <span class="reasoning-expand-icon">
+                  <i class="fa-solid" [ngClass]="entry.expanded ? 'fa-chevron-up' : 'fa-chevron-down'"></i>
+                </span>
+              </div>
+              <div class="reasoning-body" *ngIf="entry.expanded">
+                <div class="reasoning-detail" *ngIf="entry.strategyName">
+                  <div class="reasoning-detail-item">
+                    <span class="reasoning-detail-label">Strategy:</span>
+                    <span class="reasoning-detail-value">{{ entry.strategyName }}</span>
+                  </div>
+                </div>
+                <div class="reasoning-detail" *ngIf="entry.phase === 'phase3'">
+                  <div class="reasoning-detail-item" *ngIf="entry.direction">
+                    <span class="reasoning-detail-label">Direction:</span>
+                    <span class="reasoning-detail-value direction-badge" [ngClass]="entry.direction.toLowerCase()">{{ entry.direction }}</span>
+                  </div>
+                  <div class="reasoning-detail-item" *ngIf="entry.confidence">
+                    <span class="reasoning-detail-label">Confidence:</span>
+                    <span class="reasoning-detail-value" [ngClass]="getConfidenceClass(entry.confidence)">{{ entry.confidence }}%</span>
+                  </div>
+                </div>
+                <div class="thinking-steps" *ngIf="entry.phase === 'phase3' && entry.thinkingSteps && entry.thinkingSteps.length > 0">
+                  <div class="reasoning-detail-label">LLM Reasoning Steps:</div>
+                  <div class="thinking-step" *ngFor="let step of entry.thinkingSteps; let i = index">
+                    <div class="thinking-step-header">
+                      <span class="thinking-step-number">{{ i + 1 }}</span>
+                      <span class="thinking-step-label">{{ step.label }}</span>
+                      <span class="thinking-step-conclusion" [ngClass]="getStepConclusionClass(step.conclusion)">{{ step.conclusion }}</span>
+                    </div>
+                    <div class="thinking-step-content" *ngIf="step.content">{{ step.content }}</div>
+                  </div>
+                </div>
+                <div class="reasoning-full-text">
+                  <div class="reasoning-detail-label">AI Reasoning:</div>
+                  <div class="reasoning-text-content">{{ entry.reasoning || 'No detailed reasoning available.' }}</div>
+                </div>
+                <div class="reasoning-actions">
+                  <button class="reasoning-ask-btn" (click)="openReasoningDetail(entry); $event.stopPropagation()">
+                    <i class="fa-solid fa-question-circle"></i> Ask AI about this
+                  </button>
+                </div>
+                <div class="reasoning-chat-section" *ngIf="entry.chatMessages && entry.chatMessages.length > 0">
+                  <div class="reasoning-chat-messages">
+                    <div class="reasoning-chat-message" *ngFor="let msg of entry.chatMessages"
+                         [ngClass]="{'message-user': msg.role === 'user', 'message-mentor': msg.role === 'mentor'}">
+                      <div class="reasoning-chat-avatar">
+                        <i class="fa-solid" [ngClass]="msg.role === 'user' ? 'fa-user' : 'fa-robot'"></i>
+                      </div>
+                      <div class="reasoning-chat-bubble">{{ msg.text }}</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- AI Reasoning Detail Modal -->
+      <div class="confirm-overlay" *ngIf="showReasoningDetail && selectedReasoning" (click)="closeReasoningDetail()">
+        <div class="reasoning-detail-modal" (click)="$event.stopPropagation()">
+          <div class="reasoning-modal-header">
+            <div class="reasoning-modal-title">
+              <i class="fa-solid fa-brain"></i>
+              <span>Ask AI about this decision</span>
+            </div>
+            <button class="reasoning-modal-close" (click)="closeReasoningDetail()">
+              <i class="fa-solid fa-xmark"></i>
+            </button>
+          </div>
+          <div class="reasoning-modal-body">
+            <div class="reasoning-modal-context">
+              <div class="reasoning-modal-info">
+                <span class="info-badge" [ngClass]="selectedReasoning.phase">{{ selectedReasoning.phase === 'phase0' ? 'Phase 0 - Zone Validation' : 'Phase 3 - Trade Decision' }}</span>
+                <span class="info-pair">{{ selectedReasoning.pair }}{{ selectedReasoning.timeframe ? ' (' + selectedReasoning.timeframe + ')' : '' }}</span>
+              </div>
+              <div class="thinking-steps" *ngIf="selectedReasoning.phase === 'phase3' && selectedReasoning.thinkingSteps && selectedReasoning.thinkingSteps.length > 0">
+                <div class="thinking-steps-label">LLM Reasoning Steps:</div>
+                <div class="thinking-step" *ngFor="let step of selectedReasoning.thinkingSteps; let i = index">
+                  <div class="thinking-step-header">
+                    <span class="thinking-step-number">{{ i + 1 }}</span>
+                    <span class="thinking-step-label">{{ step.label }}</span>
+                    <span class="thinking-step-conclusion" [ngClass]="getStepConclusionClass(step.conclusion)">{{ step.conclusion }}</span>
+                  </div>
+                  <div class="thinking-step-content" *ngIf="step.content">{{ step.content }}</div>
+                </div>
+              </div>
+              <div class="reasoning-modal-reasoning">
+                <strong>AI Reasoning:</strong>
+                <p>{{ selectedReasoning.reasoning }}</p>
+              </div>
+            </div>
+            <div class="reasoning-modal-chat" *ngIf="selectedReasoning.chatMessages && selectedReasoning.chatMessages.length > 0">
+              <div class="reasoning-chat-messages">
+                <div class="reasoning-chat-message" *ngFor="let msg of selectedReasoning.chatMessages"
+                     [ngClass]="{'message-user': msg.role === 'user', 'message-mentor': msg.role === 'mentor'}">
+                  <div class="reasoning-chat-avatar">
+                    <i class="fa-solid" [ngClass]="msg.role === 'user' ? 'fa-user' : 'fa-robot'"></i>
+                  </div>
+                  <div class="reasoning-chat-bubble">{{ msg.text }}</div>
+                </div>
+              </div>
+            </div>
+            <div class="reasoning-modal-input">
+              <input type="text" 
+                     [(ngModel)]="reasoningChatInput" 
+                     (keyup.enter)="askAboutReasoning()"
+                     placeholder="Ask anything about this AI decision..."
+                     class="chat-input">
+              <button class="send-btn" (click)="askAboutReasoning()" [disabled]="!reasoningChatInput.trim()">
+                <i class="fa-solid fa-paper-plane"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</div>

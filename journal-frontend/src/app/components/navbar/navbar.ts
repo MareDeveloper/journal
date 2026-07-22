@@ -19,6 +19,7 @@ export class Navbar implements OnInit, OnDestroy {
   mobileMenuOpen = false;
   isOwner: boolean = false;
   showAiTraderLink: boolean = false;
+  showAutoTraderLink: boolean = false;
   
   account_type: string = 'all';
   accountTypes: { value: string; label: string }[] = [
@@ -39,6 +40,7 @@ export class Navbar implements OnInit, OnDestroy {
   ngOnInit() {
     this.isOwner = this.authService.isOwner();
     this.showAiTraderLink = this.authService.hasAiTraderAccess();
+    this.showAutoTraderLink = this.authService.hasAutoTradeAccess();
 
     // Listen for AI Trader access changes
     this.authService.aiTraderAccess$.subscribe(

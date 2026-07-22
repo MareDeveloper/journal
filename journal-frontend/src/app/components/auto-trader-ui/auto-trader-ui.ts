@@ -1,0 +1,578 @@
+import { Component, OnInit, OnDestroy, ChangeDetectorRef, Renderer2 } from '@angular/core';
+
+import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
+import { RouterModule } from '@angular/router';
+import { Navbar } from '../navbar/navbar';
+import { AuthService } from '../../core/services/auth.service';
+import { AgentService, MarketSnapshot, ChatMessage } from '../../core/services/agent.service';
+import { AiTraderService, AccountInfo, OpenPosition } from '../../core/services/ai-trader.service';
+import { TradeService } from '../../core/services/trade.service';
+import { AiMonitorService } from '../../core/services/ai-monitor.service';
+import { SocketService, PriceEngineLogEvent, AiReasoningEvent, ThinkingStep } from '../../core/services/socket.service';
+import { Subscription } from 'rxjs';
+
+interface TraderSettings {
+  riskPercent: number;
+  maxDailyTrades: number;
+  environment: 'demo' | 'real';
+}
+
+interface TradeLogEntry {
+  time: string;
+  pair: string;
+  direction: string;
+  size: number;
+  pnl: number;
+  status: 'open' | 'closed' | 'rejected';
+  positionId?: string;
+}
+
+interface AiReasoningEntry {
+  id: string;
+  userId: number;
+  phase: 'phase0' | 'phase3';
+  type: 'zone_validation' | 'llm_confirmed' | 'llm_rejected';
+  pair: string;
+  timeframe?: string;
+  strategyName?: string;
+  direction?: string | null;
+  confidence?: number;
+  overallScore?: number;
+  styleDetected?: string;
+  summary?: string;
+  zones?: any[];
+  reasoning: string;
+  thinkingSteps?: ThinkingStep[];
+  timestamp: number;
+  expanded?: boolean;
+  entryZoneMin?: number;
+  entryZoneMax?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  chatMessages?: ChatMessage[];
+}
+
+@Component({
+  selector: 'app-auto-trader-ui',
+  standalone: true,
+  imports: [CommonModule, FormsModule, RouterModule, Navbar],
+  templateUrl: './auto-trader-ui.html',
+  styleUrl: './auto-trader-ui.scss',
+})
+export class AutoTraderUi implements OnInit, OnDestroy {
+  isOwner: boolean = false;
+
+  settings: TraderSettings = {
+    riskPercent: 1.0,
+    maxDailyTrades: 3,
+    environment: 'demo',
+  };
+
+  accountInfo: AccountInfo | null = null;
+  loadingAccount: boolean = true;
+  accountError: string = '';
+
+  marketSnapshots: MarketSnapshot[] = [];
+  loadingMarket: boolean = true;
+
+  openPositions: OpenPosition[] = [];
+  loadingPositions: boolean = false;
+
+  tradeLog: TradeLogEntry[] = [];
+  todayTradeCount: number = 0;
+
+  pairs: string[] = ['EUR/USD', 'GBP/USD', 'XAU/USD', 'USD/JPY'];
+
+  errorMessage: string = '';
+
+  // Engine logs
+  engineLogs: PriceEngineLogEvent[] = [];
+  engineLogsCollapsed: boolean = false;
+  private readonly MAX_ENGINE_LOGS = 50;
+  private engineLogSub: Subscription | null = null;
+
+  // AI Reasoning
+  aiReasoningLogs: AiReasoningEntry[] = [];
+  aiReasoningCollapsed: boolean = false;
+  private readonly MAX_AI_REASONING_LOGS = 100;
+  private aiReasoningSub: Subscription | null = null;
+  selectedReasoning: AiReasoningEntry | null = null;
+  showReasoningDetail: boolean = false;
+  reasoningChatInput: string = '';
+  aiReasoningLoading: boolean = false;
+
+  private readonly priceLevelLogsSeen: Set<string> = new Set();
+  private readonly MAX_PRICE_LEVELS = 500;
+
+  // Left column resize
+  leftColumnWidth: number = 340;
+  leftColumnCollapsed: boolean = false;
+  isResizing: boolean = false;
+  private readonly MIN_LEFT_WIDTH = 220;
+  private readonly MAX_LEFT_WIDTH = 600;
+  private resizeStartX: number = 0;
+  private resizeStartWidth: number = 0;
+  private resizeRafId: number | null = null;
+
+  private readonly TRADE_LOG_REFRESH_INTERVAL = 60000;
+  private tradeLogRefreshTimer: any = null;
+
+  constructor(
+    private authService: AuthService,
+    private agentService: AgentService,
+    private aiTraderService: AiTraderService,
+    private tradeService: TradeService,
+    private aiMonitorService: AiMonitorService,
+    private socketService: SocketService,
+    private renderer: Renderer2,
+    private cdr: ChangeDetectorRef
+  ) {}
+
+  ngOnInit() {
+    this.isOwner = this.authService.isOwner();
+
+    if (!this.authService.hasAutoTradeAccess()) {
+      this.errorMessage = 'You do not have Auto-Trade access. Contact the app owner to request access.';
+      return;
+    }
+
+    this.loadUserSettings();
+    this.loadMonitorPairs();
+    this.loadMarketData();
+
+    const layoutEl = document.querySelector('.auto-trader-layout') as HTMLElement;
+    if (layoutEl) {
+      layoutEl.style.setProperty('--left-col-width', `${this.leftColumnWidth}px`);
+    }
+    this.loadTodaysLog();
+
+    // Subscribe na engine logove (samo auto-trader)
+    this.engineLogSub = this.socketService.onPriceEngineLog().subscribe((log) => {
+      if ((log as any).source !== 'auto-trader') return;
+
+      if (log.phase === 'phase1' && log.price !== undefined) {
+        const priceLevel = Math.floor(log.price);
+        const levelKey = `${log.pair}:${log.timeframe || '?'}:${priceLevel}`;
+        if (this.priceLevelLogsSeen.has(levelKey)) return;
+        this.priceLevelLogsSeen.add(levelKey);
+        if (this.priceLevelLogsSeen.size > this.MAX_PRICE_LEVELS) {
+          this.priceLevelLogsSeen.clear();
+        }
+      }
+
+      this.engineLogs.unshift(log);
+      if (this.engineLogs.length > this.MAX_ENGINE_LOGS) {
+        this.engineLogs.pop();
+      }
+      this.cdr.detectChanges();
+    });
+
+    // Subscribe na AI reasoning (samo auto-trader)
+    this.aiReasoningSub = this.socketService.onAiReasoning().subscribe((event) => {
+      if ((event as any).source !== 'auto-trader') return;
+
+      const entry: AiReasoningEntry = {
+        ...event,
+        id: event.id || `auto-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+        expanded: false,
+      };
+      this.aiReasoningLogs.unshift(entry);
+      if (this.aiReasoningLogs.length > this.MAX_AI_REASONING_LOGS) {
+        this.aiReasoningLogs.pop();
+      }
+      this.persistAiReasoningLogs();
+      this.cdr.detectChanges();
+    });
+
+    this.tradeLogRefreshTimer = setInterval(() => {
+      this.loadTodaysLog();
+    }, this.TRADE_LOG_REFRESH_INTERVAL);
+
+    this.loadAiReasoningHistory();
+  }
+
+  ngOnDestroy() {
+    if (this.engineLogSub) this.engineLogSub.unsubscribe();
+    if (this.aiReasoningSub) this.aiReasoningSub.unsubscribe();
+    this.persistAiReasoningLogs();
+    if (this.tradeLogRefreshTimer) {
+      clearInterval(this.tradeLogRefreshTimer);
+      this.tradeLogRefreshTimer = null;
+    }
+  }
+
+  loadUserSettings() {
+    this.authService.getCurrentUser().subscribe({
+      next: (user) => {
+        if (user.ai_trader_environment !== undefined) this.settings.environment = user.ai_trader_environment;
+        if (user.ai_trader_risk_percent !== undefined) this.settings.riskPercent = user.ai_trader_risk_percent;
+        if (user.ai_trader_max_daily_trades !== undefined) this.settings.maxDailyTrades = user.ai_trader_max_daily_trades;
+        this.loadAccountInfo();
+        this.loadOpenPositions();
+      },
+      error: () => {
+        this.loadAccountInfo();
+        this.loadOpenPositions();
+      }
+    });
+  }
+
+  loadMonitorPairs() {
+    this.aiMonitorService.getSettings().subscribe({
+      next: (response) => {
+        const monitorPairs = response.data?.pairs || [];
+        if (monitorPairs.length > 0) {
+          this.pairs = monitorPairs;
+        }
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  loadAccountInfo() {
+    this.loadingAccount = true;
+    this.accountError = '';
+    this.aiTraderService.getAccountInfo(this.settings.environment).subscribe({
+      next: (response) => {
+        this.accountInfo = response.data;
+        this.loadingAccount = false;
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.loadingAccount = false;
+        this.accountError = 'Could not fetch account info.';
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  loadMarketData() {
+    this.loadingMarket = true;
+    this.agentService.getMarketOverview().subscribe({
+      next: (response) => {
+        this.marketSnapshots = response.data || [];
+        this.loadingMarket = false;
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.loadingMarket = false;
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  loadOpenPositions() {
+    this.loadingPositions = true;
+    this.aiTraderService.getOpenPositions(this.settings.environment).subscribe({
+      next: (response) => {
+        this.openPositions = response.data || [];
+        this.loadingPositions = false;
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.loadingPositions = false;
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  closeOpenPosition(positionId: string) {
+    if (!confirm('Close this position?')) return;
+    this.aiTraderService.closePosition(positionId, this.settings.environment).subscribe({
+      next: (response) => {
+        if (response.data.status === 'CLOSED') {
+          const logEntry = this.tradeLog.find(l => l.positionId === positionId);
+          if (logEntry) logEntry.status = 'closed';
+          this.loadOpenPositions();
+        }
+      },
+    });
+  }
+
+  loadTodaysLog() {
+    this.authService.getCurrentUser().subscribe({
+      next: () => {
+        const accountType = this.settings.environment === 'real' ? 'real' : 'demo';
+        this.tradeService.getTrades(1, 100, accountType).subscribe({
+          next: (response) => {
+            const trades = response.data || [];
+            const today = new Date();
+            today.setHours(0, 0, 0, 0);
+            const todayTrades = trades.filter((t: any) => {
+              const entryTime = t.entry_time || t.createdAt;
+              if (!entryTime) return false;
+              return new Date(entryTime) >= today;
+            });
+            this.tradeLog = todayTrades.map((t: any) => ({
+              time: new Date(t.entry_time || t.createdAt).toLocaleTimeString(),
+              pair: t.instrument_name || '',
+              direction: t.direction || '',
+              size: t.lot_size || 0,
+              pnl: t.profit_loss || 0,
+              status: t.status_type === 'CLOSED' ? 'closed' as const : 'open' as const,
+              positionId: t.external_id || undefined,
+            }));
+            this.todayTradeCount = todayTrades.length;
+            this.cdr.detectChanges();
+          },
+          error: () => {
+            this.todayTradeCount = 0;
+            this.cdr.detectChanges();
+          },
+        });
+      },
+      error: () => {
+        this.todayTradeCount = 0;
+      },
+    });
+  }
+
+  getSnapshot(pair: string): MarketSnapshot | undefined {
+    return this.marketSnapshots.find(s => s.pair === pair);
+  }
+
+  formatPrice(price: number): string {
+    return price.toFixed(4);
+  }
+
+  formatCurrency(value: number): string {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: this.accountInfo?.currency || 'USD',
+    }).format(value);
+  }
+
+  getPnlClass(pnl: number): string {
+    if (pnl > 0) return 'positive';
+    if (pnl < 0) return 'negative';
+    return '';
+  }
+
+  // Engine log utility
+  getEngineLogIcon(log: PriceEngineLogEvent): string {
+    switch (log.phase) {
+      case 'phase1': return 'fa-location-dot';
+      case 'phase2': return 'fa-chart-simple';
+      case 'phase3': return 'fa-brain';
+      case 'phase4': return 'fa-rocket';
+      case 'cooldown': return 'fa-hourglass-half';
+      default: return 'fa-circle';
+    }
+  }
+
+  getEngineLogStatusIcon(log: PriceEngineLogEvent): string {
+    const success = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed'];
+    const fail = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed'];
+    if (success.includes(log.status)) return 'fa-circle-check';
+    if (fail.includes(log.status)) return 'fa-circle-xmark';
+    if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
+    return 'fa-circle';
+  }
+
+  getEngineLogStatusClass(log: PriceEngineLogEvent): string {
+    const success = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed'];
+    const fail = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed'];
+    if (success.includes(log.status)) return 'log-success';
+    if (fail.includes(log.status)) return 'log-fail';
+    if (log.status === 'llm_calling') return 'log-pending';
+    if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
+    return 'log-info';
+  }
+
+  formatLogTime(timestamp: number): string {
+    return new Date(timestamp).toLocaleTimeString('en-US', { hour12: false });
+  }
+
+  clearEngineLogs() {
+    this.engineLogs = [];
+    this.priceLevelLogsSeen.clear();
+  }
+
+  // AI Reasoning
+  loadAiReasoningHistory() {
+    this.aiReasoningLoading = true;
+    this.agentService.getAiReasoningHistory().subscribe({
+      next: (response) => {
+        if (response?.data && Array.isArray(response.data)) {
+          this.aiReasoningLogs = response.data.map((log: any) => ({ ...log, expanded: false }));
+        }
+        this.aiReasoningLoading = false;
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.aiReasoningLoading = false;
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  persistAiReasoningLogs() {
+    if (this.aiReasoningLogs.length > 0) {
+      this.agentService.saveAiReasoning(this.aiReasoningLogs).subscribe({
+        error: (err) => console.warn('[AutoTrader] Failed to persist AI reasoning logs:', err)
+      });
+    }
+  }
+
+  clearAiReasoningLogs() {
+    this.aiReasoningLogs = [];
+    this.selectedReasoning = null;
+    this.showReasoningDetail = false;
+    this.agentService.clearAiReasoning().subscribe({
+      next: () => this.cdr.detectChanges(),
+      error: (err) => {
+        console.warn('[AutoTrader] Failed to clear AI reasoning logs:', err);
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  openReasoningDetail(entry: AiReasoningEntry) {
+    this.selectedReasoning = entry;
+    this.showReasoningDetail = true;
+    this.reasoningChatInput = '';
+  }
+
+  closeReasoningDetail() {
+    this.showReasoningDetail = false;
+    this.selectedReasoning = null;
+    this.reasoningChatInput = '';
+  }
+
+  askAboutReasoning() {
+    if (!this.selectedReasoning || !this.reasoningChatInput.trim()) return;
+    const context = this.selectedReasoning;
+    const question = this.reasoningChatInput.trim();
+    this.reasoningChatInput = '';
+
+    if (!context.chatMessages) context.chatMessages = [];
+
+    const contextualMessage = `[Question about auto-trade AI reasoning]\n` +
+      `Pair: ${context.pair}${context.timeframe ? ' (' + context.timeframe + ')' : ''}\n` +
+      `Type: ${context.type}\nAI Reasoning: ${context.reasoning?.substring(0, 500)}\n\nMy question: ${question}`;
+
+    context.chatMessages.push({ role: 'user', text: contextualMessage });
+
+    this.agentService.analyze({
+      userId: '',
+      message: contextualMessage,
+      intent: { type: 'market_analysis', pair: context.pair, timeframe: context.timeframe || '15m', userThesis: question },
+      context: {
+        accountBalance: this.accountInfo?.balance || 10000,
+        recentTradesSummary: '',
+        disciplineScore: 80,
+        dailyTradeCount: this.todayTradeCount,
+        dailyMaxTrades: this.settings.maxDailyTrades,
+      },
+    }).subscribe({
+      next: (response) => {
+        context.chatMessages!.push({ role: 'mentor', text: response.analysis || 'Analysis complete.' });
+        this.persistAiReasoningLogs();
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        context.chatMessages!.push({ role: 'mentor', text: '❌ Failed to get answer. Please ensure your AI API key is configured.' });
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  toggleReasoningExpand(entry: AiReasoningEntry) {
+    entry.expanded = !entry.expanded;
+  }
+
+  getReasoningIcon(entry: AiReasoningEntry): string {
+    if (entry.phase === 'phase0') return 'fa-layer-group';
+    if (entry.type === 'llm_confirmed') return 'fa-check-circle';
+    if (entry.type === 'llm_rejected') return 'fa-times-circle';
+    return 'fa-brain';
+  }
+
+  getReasoningClass(entry: AiReasoningEntry): string {
+    if (entry.type === 'llm_confirmed') return 'reasoning-success';
+    if (entry.type === 'llm_rejected') return 'reasoning-fail';
+    if (entry.phase === 'phase0') return 'reasoning-info';
+    return '';
+  }
+
+  getReasoningLabel(entry: AiReasoningEntry): string {
+    if (entry.phase === 'phase0') return 'Zone Analysis';
+    if (entry.type === 'llm_confirmed') return '✅ Trade Approved';
+    if (entry.type === 'llm_rejected') return '❌ Trade Rejected';
+    return 'AI Decision';
+  }
+
+  getConfidenceClass(confidence?: number): string {
+    if (!confidence) return '';
+    if (confidence >= 70) return 'high';
+    if (confidence >= 50) return 'medium';
+    return 'low';
+  }
+
+  getStepConclusionClass(conclusion: string): string {
+    if (!conclusion) return '';
+    const lower = conclusion.toLowerCase();
+    if (lower.includes('valid') || lower.includes('confirmed') || lower.includes('passed') || lower.includes('aligned') || lower.includes('✅')) return 'step-success';
+    if (lower.includes('invalid') || lower.includes('rejected') || lower.includes('failed') || lower.includes('conflicting') || lower.includes('not') || lower.includes('❌')) return 'step-fail';
+    if (lower.includes('weak') || lower.includes('caution') || lower.includes('moderate') || lower.includes('partial') || lower.includes('⚠️')) return 'step-warning';
+    return '';
+  }
+
+  formatReasoningTime(timestamp: number): string {
+    const d = new Date(timestamp);
+    const now = new Date();
+    const diffMs = now.getTime() - d.getTime();
+    const diffMin = Math.floor(diffMs / 60000);
+    if (diffMin < 1) return 'Just now';
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHours = Math.floor(diffMin / 60);
+    if (diffHours < 24) return `${diffHours}h ago`;
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+
+  // Left column resize
+  startResize(event: MouseEvent): void {
+    event.preventDefault();
+    this.isResizing = true;
+    this.resizeStartX = event.clientX;
+    this.resizeStartWidth = this.leftColumnWidth;
+    document.body.classList.add('col-resizing');
+    document.addEventListener('mousemove', this.onMouseMove);
+    document.addEventListener('mouseup', this.onMouseUp);
+  }
+
+  private onMouseMove = (event: MouseEvent): void => {
+    if (!this.isResizing) return;
+    if (this.resizeRafId !== null) return;
+    this.resizeRafId = requestAnimationFrame(() => {
+      this.resizeRafId = null;
+      const delta = event.clientX - this.resizeStartX;
+      const newWidth = this.resizeStartWidth + delta;
+      this.leftColumnWidth = Math.min(this.MAX_LEFT_WIDTH, Math.max(this.MIN_LEFT_WIDTH, newWidth));
+      this.leftColumnCollapsed = false;
+      const layoutEl = document.querySelector('.auto-trader-layout') as HTMLElement;
+      if (layoutEl) layoutEl.style.setProperty('--left-col-width', `${this.leftColumnWidth}px`);
+    });
+  };
+
+  private onMouseUp = (): void => {
+    this.isResizing = false;
+    document.body.classList.remove('col-resizing');
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    document.removeEventListener('mousemove', this.onMouseMove);
+    document.removeEventListener('mouseup', this.onMouseUp);
+  };
+
+  toggleLeftColumn(): void {
+    this.leftColumnCollapsed = !this.leftColumnCollapsed;
+    const layoutEl = document.querySelector('.auto-trader-layout') as HTMLElement;
+    if (layoutEl) layoutEl.style.setProperty('--left-col-width', this.leftColumnCollapsed ? '0px' : `${this.leftColumnWidth}px`);
+  }
+}

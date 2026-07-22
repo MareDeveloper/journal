@@ -19,7 +19,7 @@ import WebSocket from 'ws';
 import axios from 'axios';
 import { CandleBuilderManager } from './candle-builder';
 import { PriceTick } from './price-engine';
-import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-breaker';
+import { SpreadCircuitBreaker } from './spread-circuit-breaker';
 
 // ================================================
 // TIPOVI
@@ -48,6 +48,8 @@ export class CapitalStream {
 
   /** EPIC-ovi na koje smo subscribe-ovani */
   private subscribedEpics: Set<string> = new Set();
+  /** Dodatni tick listeneri (npr. za Auto-Trader) */
+  private extraTickListeners: Array<(tick: PriceTick) => Promise<void>> = [];
 
   /** Timer za heartbeat */
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -207,6 +209,26 @@ export class CapitalStream {
   setCircuitBreaker(breaker: SpreadCircuitBreaker): void {
     this.circuitBreaker = breaker;
     this.log('info', 'SpreadCircuitBreaker attached to CapitalStream');
+  }
+
+  /**
+   * Dodaj dodatni tick listener.
+   * Koristi se za Auto-Trader koji treba da prima iste tickove kao Price Engine.
+   * 
+   * Vraća funkciju za uklanjanje listener-a (cleanup).
+   */
+  addOnTickListener(listener: (tick: PriceTick) => Promise<void>): () => void {
+    this.extraTickListeners.push(listener);
+    this.log('info', `Extra tick listener added (total: ${this.extraTickListeners.length})`);
+
+    // Vrati funkciju za uklanjanje
+    return () => {
+      const index = this.extraTickListeners.indexOf(listener);
+      if (index !== -1) {
+        this.extraTickListeners.splice(index, 1);
+        this.log('info', `Extra tick listener removed (total: ${this.extraTickListeners.length})`);
+      }
+    };
   }
 
   // ================================================
@@ -668,6 +690,13 @@ export class CapitalStream {
     if (this.config.onTick) {
       this.config.onTick(tick).catch((err: any) => {
         this.log('error', 'onTick callback failed: ' + err.message);
+      });
+    }
+
+    // Pozovi dodatne tick listener-e (npr. Auto-Trader)
+    for (const listener of this.extraTickListeners) {
+      listener(tick).catch((err: any) => {
+        this.log('error', 'extra tick listener failed: ' + err.message);
       });
     }
   }

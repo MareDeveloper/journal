@@ -21,6 +21,9 @@
                 <a routerLink="/ai-trader" routerLinkActive="active" *ngIf="showAiTraderLink">
                     <i class="fa-solid fa-robot"></i> AI Trader
                 </a>
+                <a routerLink="/auto-trader" routerLinkActive="active" *ngIf="showAutoTraderLink">
+                    <i class="fa-solid fa-robot"></i> Auto Trade
+                </a>
             </nav>
 
             <!-- Account Type Switcher -->
@@ -54,6 +57,9 @@
                         <a routerLink="/analytics" routerLinkActive="active" (click)="mobileMenuOpen = false">Analytics</a>
                         <a routerLink="/ai-trader" routerLinkActive="active" (click)="mobileMenuOpen = false" *ngIf="showAiTraderLink">
                             <i class="fa-solid fa-robot"></i> AI Trader
+                        </a>
+                        <a routerLink="/auto-trader" routerLinkActive="active" (click)="mobileMenuOpen = false" *ngIf="showAutoTraderLink">
+                            <i class="fa-solid fa-robot"></i> Auto Trade
                         </a>
                         <a routerLink="/settings" routerLinkActive="active" (click)="mobileMenuOpen = false">
                             <i class="fa-solid fa-gear"></i> Settings

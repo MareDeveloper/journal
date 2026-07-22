@@ -91,6 +91,8 @@ export class Settings implements OnInit {
   autoExecuteUserIds: number[] = [];
   /** IDs of users who have AI Trader access */
   aiTraderAccessUserIds: number[] = [];
+  /** IDs of users who have Auto-Trade approval */
+  autoTradeAccessUserIds: number[] = [];
   /** Whether users are being loaded */
   loadingUsers: boolean = false;
   /** Error message */
@@ -568,6 +570,9 @@ export class Settings implements OnInit {
             if (ownerUser.ai_trader_access_users) {
               this.aiTraderAccessUserIds = ownerUser.ai_trader_access_users;
             }
+            if (ownerUser.ai_auto_trade_users) {
+              this.autoTradeAccessUserIds = ownerUser.ai_auto_trade_users;
+            }
             this.cdr.detectChanges();
           },
           error: () => {
@@ -614,6 +619,28 @@ export class Settings implements OnInit {
     this.authService.toggleAiTraderAccess(user.id, allow).subscribe({
       next: (response) => {
         this.aiTraderAccessUserIds = response.accessUsers || [];
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        // Revert the checkbox
+        event.target.checked = !allow;
+        this.usersError = 'Failed to update: ' + (err.message || 'Unknown error');
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  // ===== Auto-Trade Access Management (Owner only) =====
+
+  isAutoTradeEnabled(user: any): boolean {
+    return this.autoTradeAccessUserIds.includes(user.id);
+  }
+
+  toggleUserAutoTrade(user: any, event: any) {
+    const allow = event.target.checked;
+    this.authService.toggleAutoTradeAccess(user.id, allow).subscribe({
+      next: (response) => {
+        this.autoTradeAccessUserIds = response.autoTradeUsers || [];
         this.cdr.detectChanges();
       },
       error: (err) => {

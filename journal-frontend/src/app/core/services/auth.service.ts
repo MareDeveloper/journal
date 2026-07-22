@@ -50,6 +50,12 @@ export class AuthService {
   );
   public aiTraderAccess$ = this.aiTraderAccessSubject.asObservable();
 
+  // BehaviorSubject za Auto-Trade access status
+  private autoTradeAccessSubject = new BehaviorSubject<boolean>(
+    localStorage.getItem('auto_trade_access') === 'true'
+  );
+  public autoTradeAccess$ = this.autoTradeAccessSubject.asObservable();
+
   constructor(private http: HttpClient, private router: Router) {
     // Pokrećemo async potvrdu sa servera, ali localStorage već drži poslednju vrednost
     this.loadInitialAccountType();
@@ -75,6 +81,8 @@ export class AuthService {
     localStorage.removeItem('account_type');
     localStorage.removeItem('user_role');
     localStorage.removeItem('is_owner');
+    localStorage.removeItem('ai_trader_access');
+    localStorage.removeItem('auto_trade_access');
     localStorage.removeItem('mentor_trading_style');
     localStorage.removeItem('journal_theme_mode');
 
@@ -83,6 +91,7 @@ export class AuthService {
     this.userRoleSubject.next('authenticated');
     this.isOwnerSubject.next(false);
     this.aiTraderAccessSubject.next(false);
+    this.autoTradeAccessSubject.next(false);
 
     this.router.navigate(['/login']);
   }
@@ -107,9 +116,14 @@ export class AuthService {
 
   /** Proverava da li korisnik ima AI Trader pristup */
   hasAiTraderAccess(): boolean {
-    // Owner always has access
-    if (this.isOwnerSubject.getValue()) return true;
+    // Owner i ostali - svi moraju biti u ai_trader_access_users listi
     return this.aiTraderAccessSubject.getValue();
+  }
+
+  /** Proverava da li korisnik ima Auto-Trade approval (može da uključi auto-trade na strategijama) */
+  hasAutoTradeAccess(): boolean {
+    // Owner i ostali - svi moraju biti u ai_auto_trade_users listi (BezExeption)
+    return this.autoTradeAccessSubject.getValue();
   }
 
   /** Vraća trenutnu ulogu korisnika */
@@ -145,6 +159,11 @@ export class AuthService {
         if (user && user.hasAiTraderAccess !== undefined) {
           this.aiTraderAccessSubject.next(user.hasAiTraderAccess);
           localStorage.setItem('ai_trader_access', String(user.hasAiTraderAccess));
+        }
+        // Store Auto-Trade access
+        if (user && user.hasAutoTradeAccess !== undefined) {
+          this.autoTradeAccessSubject.next(user.hasAutoTradeAccess);
+          localStorage.setItem('auto_trade_access', String(user.hasAutoTradeAccess));
         }
       })
     );
@@ -212,6 +231,26 @@ export class AuthService {
   /** POST /user-settings/toggle-ai-trader-access - toggle AI Trader page access for a user (owner only) */
   toggleAiTraderAccess(userId: number, allow: boolean): Observable<any> {
     return this.http.post(`${this.apiUrl}/user-settings/toggle-ai-trader-access`, { userId, allow });
+  }
+
+  /** GET auto-trade users from owner's profile — returns the ai_auto_trade_users list */
+  getAutoTradeUsers(): Observable<any> {
+    return this.http.get(`${this.apiUrl}/user-settings/me`).pipe(
+      tap((user: any) => {
+        if (user && user.ai_auto_trade_users) {
+          // Also update the BehaviorSubject if the data includes hasAutoTradeAccess
+          if (user.hasAutoTradeAccess !== undefined) {
+            this.autoTradeAccessSubject.next(user.hasAutoTradeAccess);
+            localStorage.setItem('auto_trade_access', String(user.hasAutoTradeAccess));
+          }
+        }
+      })
+    );
+  }
+
+  /** POST /user-settings/toggle-auto-trade-access - toggle Auto-Trade approval for a user (owner only) */
+  toggleAutoTradeAccess(userId: number, allow: boolean): Observable<any> {
+    return this.http.post(`${this.apiUrl}/user-settings/toggle-auto-trade-access`, { userId, allow });
   }
 
   private loadAccountTypeFromServer(): void {

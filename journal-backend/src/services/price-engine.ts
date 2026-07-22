@@ -27,7 +27,8 @@ import {
   formatZonesForLog,
 } from './zone-parser';
 import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
-import { SpreadCircuitBreaker, getSpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
+import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
+import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR } from './sl-tp-calculator';
 
 // ================================================
 // TIPOVI
@@ -2451,21 +2452,22 @@ If ANY check fails: setupValid=false, explain which check failed.`;
 
   /**
    * Izračunaj jednostavni ATR za SL/TP kalibraciju.
+   * Koristi shared kalkulator iz sl-tp-calculator.ts.
    */
   private calculateSimpleATR(epic: string): number {
-    // Vraća konzervativnu vrednost (0.1% cene) ako nemamo podatke
     const lastPrice = this.lastPrices.get(epic);
+    // Default: 0.1% cene (konzervativno)
     if (!lastPrice) return 0.001; // ~10 pips za EUR/USD
-
-    return lastPrice.mid * 0.001; // 0.1% ATR default
+    return Math.max(lastPrice.mid * 0.001, 0.001);
   }
 
   /**
    * Izračunaj Stop Loss na osnovu smera, cene, ATR-a i opcionog sugerisanog SL nivoa.
    *
-   * Prioritet SL određivanja:
-   *   1. Strukturalni SL — iza candle low (BUY) ili candle high (SELL) close event-a
-   *   2. ATR-based — 1.5× ATR distance (trenutni default)
+   * Prioritet SL određivanja (shared SL-TP kalkulator):
+   *   1. Strukturalni SL — iza nearest support/resistance nivoa (ako je dovoljno udaljen)
+   *   2. ATR-based — 1.5× ATR distance (minimum 1× ATR)
+   *   3. Minimum distance — nikad manje od 1× ATR
    */
   private calculateStopLoss(
     direction: 'BUY' | 'SELL',
@@ -2473,26 +2475,22 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     atr: number,
     candle?: CandleCloseEvent
   ): number {
+    // Ako imamo candle event, koristimo ga za strukturalni context
+    let marketCtxForSL: any = undefined;
     if (candle) {
-      if (direction === 'BUY') {
-        // SL just below the candle low (structural)
-        const structuralSL = candle.candle.low - (candle.candle.low * 0.0001); // 0.01% buffer
-        return Math.round(structuralSL * 10000) / 10000;
-      } else {
-        // SL just above the candle high (structural)
-        const structuralSL = candle.candle.high + (candle.candle.high * 0.0001);
-        return Math.round(structuralSL * 10000) / 10000;
-      }
+      marketCtxForSL = {
+        candles: [candle.candle],
+      };
     }
 
-    // Fallback: ATR-based SL (konzervativni pristup)
-    const slDistance = Math.max(atr, entryPrice * 0.001); // Minimum 0.1%
+    const result = calculateSLTP({
+      direction,
+      entryPrice,
+      atr,
+      marketCtx: marketCtxForSL,
+    });
 
-    if (direction === 'BUY') {
-      return Math.round((entryPrice - slDistance * 1.5) * 10000) / 10000;
-    } else {
-      return Math.round((entryPrice + slDistance * 1.5) * 10000) / 10000;
-    }
+    return result.stopLoss;
   }
 
   /**
@@ -2538,9 +2536,6 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     // NIVO 3: AI DYNAMIC — PE izračunava iz dostupnih podataka
     // ============================================
     const dynamicRR = this.calculateDynamicRR(llmResult, candleEvent, atr, entryPrice);
-    this.strapi.log.info(
-      `[PriceEngine] 📐 Using AI-dynamic RR: 1:${dynamicRR} (confidence: ${llmResult.confidence}%, wick: ${this.getWickRatio(candleEvent)}%)`
-    );
     return { ratio: dynamicRR, source: 'ai_dynamic_calculated' };
 
     // NIVO 4: DEFAULT (1:2) — ovo se nikad ne bi trebalo desiti jer calculateDynamicRR uvek vraća >= 1.0
@@ -2548,7 +2543,7 @@ If ANY check fails: setupValid=false, explain which check failed.`;
 
   /**
    * Izračunaj RR na osnovu LLM confidence-a, wick rejection-a i ATR-a.
-   * Ovo je čista matematika — nema LLM poziva.
+   * Delegira shared kalkulatoru u sl-tp-calculator.ts.
    *
    * Faktori koji utiču na RR:
    *   - Confidence (0-100): viši confidence = viši RR
@@ -2563,63 +2558,13 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     atr: number,
     entryPrice: number
   ): number {
-    let rr = 2.0; // Start from 1:2 default
-
-    // ---- Faktor 1: Confidence (0-100) ----
-    if (llmResult.confidence >= 85) {
-      rr += 0.8; // Very high confidence → 1:2.8
-    } else if (llmResult.confidence >= 70) {
-      rr += 0.5; // High confidence → 1:2.5
-    } else if (llmResult.confidence >= 60) {
-      rr += 0.2; // Moderate confidence → 1:2.2
-    } else if (llmResult.confidence < 50) {
-      rr -= 0.5; // Low confidence → 1:1.5
-    }
-
-    // ---- Faktor 2: Wick rejection strength ----
-    const candle = candleEvent.candle;
-    const candleRange = candle.high - candle.low;
-    const entryZoneWidth = candleEvent.zoneMax - candleEvent.zoneMin;
-
-    if (candleRange > 0) {
-      let rejectionRatio = 0;
-
-      if (llmResult.direction === 'BUY') {
-        // For BUY: look at lower tail (rejection below)
-        const lowerTail = Math.min(candle.open, candle.close) - candle.low;
-        rejectionRatio = lowerTail / candleRange;
-      } else if (llmResult.direction === 'SELL') {
-        // For SELL: look at upper wick (rejection above)
-        const upperWick = candle.high - Math.max(candle.open, candle.close);
-        rejectionRatio = upperWick / candleRange;
-      }
-
-      // Strong rejection (wick > 50% of candle) → larger move expected
-      if (rejectionRatio > 0.6) {
-        rr += 0.5; // Very strong rejection
-      } else if (rejectionRatio > 0.4) {
-        rr += 0.3; // Strong rejection
-      } else if (rejectionRatio > 0.25) {
-        rr += 0.1; // Moderate rejection
-      }
-
-      // Zone width factor: narrow zone = tighter stop = better RR potential
-      const zoneRatio = entryPrice > 0 ? entryZoneWidth / entryPrice : 0;
-      if (zoneRatio < 0.001 && zoneRatio > 0) {
-        rr += 0.3; // Very narrow zone (e.g., scalp setup)
-      }
-    }
-
-    // ---- Faktor 3: ATR volatilnost ----
-    const atrPercent = entryPrice > 0 ? (atr / entryPrice) * 100 : 0;
-    if (atrPercent > 0.5) {
-      rr = Math.min(rr + 0.3, 5.0); // Higher RR for volatile pairs, cap at 1:5
-    } else if (atrPercent < 0.1) {
-      rr = Math.max(rr - 0.3, 1.0); // Lower RR for quiet pairs, min 1:1
-    }
-
-    // Round to 1 decimal place and clamp between 1.0 and 5.0
-    return Math.min(Math.max(Math.round(rr * 10) / 10, 1.0), 5.0);
+    return calculateDynamicRR(
+      llmResult.confidence,
+      candleEvent.candle,
+      llmResult.direction,
+      entryPrice,
+      atr
+    );
   }
 
   /**
@@ -2638,13 +2583,10 @@ If ANY check fails: setupValid=false, explain which check failed.`;
 
   /**
    * Izračunaj Take Profit na osnovu dinamičkog RR (Risk:Reward) umesto fiksnog 1:2.
+   * Koristi shared SL-TP kalkulator za konzistentnost.
    *
    * TP = entryPrice ± (|entryPrice - stopLoss| * riskRewardMultiplier)
-   *
-   * @param direction — BUY ili SELL
-   * @param entryPrice — cena ulaska
-   * @param stopLoss — cena stop loss-a
-   * @param rrMultiplier — Risk:Reward multiplikator (npr. 2.0 = 1:2, 3.0 = 1:3)
+   * Sa zaokruživanjem na "lepe" brojeve.
    */
   private calculateTakeProfit(
     direction: 'BUY' | 'SELL',
@@ -2655,9 +2597,11 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     const priceRisk = Math.abs(entryPrice - stopLoss);
 
     if (direction === 'BUY') {
-      return Math.round((entryPrice + priceRisk * rrMultiplier) * 10000) / 10000;
+      const tp = entryPrice + priceRisk * rrMultiplier;
+      return roundToNicePrice(tp, 'up');
     } else {
-      return Math.round((entryPrice - priceRisk * rrMultiplier) * 10000) / 10000;
+      const tp = entryPrice - priceRisk * rrMultiplier;
+      return roundToNicePrice(tp, 'down');
     }
   }
 

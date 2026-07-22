@@ -87,6 +87,11 @@ export interface Strategy {
    */
   autoUpdateZones?: boolean;
   /**
+   * Da li je auto-trade uključen za ovu strategiju.
+   * Samo jedna strategija može imati ovo uključeno istovremeno.
+   */
+  autoTradeEnabled?: boolean;
+  /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.
    */

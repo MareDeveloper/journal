@@ -1173,6 +1173,7 @@ export interface PluginUsersPermissionsUser
     account_type: Schema.Attribute.Enumeration<['demo', 'real', 'all']> &
       Schema.Attribute.DefaultTo<'all'>;
     ai_api_key: Schema.Attribute.String & Schema.Attribute.Private;
+    ai_auto_trade_users: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
     ai_monitor_auto_execute: Schema.Attribute.Boolean &
       Schema.Attribute.DefaultTo<true>;
     ai_monitor_auto_execute_users: Schema.Attribute.JSON &

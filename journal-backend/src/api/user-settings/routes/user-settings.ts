@@ -48,6 +48,16 @@ export default {
         middlewares: ['global::rate-limiter'],
       },
     },
+    // Owner-only: Toggle Auto-Trade access for a user
+    {
+      method: 'POST',
+      path: '/user-settings/toggle-auto-trade-access',
+      handler: 'user-settings.toggleAutoTradeAccess',
+      config: {
+        policies: [],
+        middlewares: ['global::rate-limiter'],
+      },
+    },
   ],
 };
 
