@@ -149,6 +149,7 @@
                                     <th>User</th>
                                     <th>Email</th>
                                     <th>AI Trader Access</th>
+                                    <th>Auto Trade Approved</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -160,6 +161,14 @@
                                             <input type="checkbox" 
                                                    [checked]="isAiTraderAccessEnabled(user)"
                                                    (change)="toggleUserAiTraderAccess(user, $event)">
+                                            <span class="slider"></span>
+                                        </label>
+                                    </td>
+                                    <td class="user-cell-toggle">
+                                        <label class="toggle-switch">
+                                            <input type="checkbox" 
+                                                   [checked]="isAutoTradeEnabled(user)"
+                                                   (change)="toggleUserAutoTrade(user, $event)">
                                             <span class="slider"></span>
                                         </label>
                                     </td>

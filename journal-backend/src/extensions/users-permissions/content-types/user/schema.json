@@ -175,6 +175,11 @@
       "default": [],
       "private": false
     },
+    "ai_auto_trade_users": {
+      "type": "json",
+      "default": [],
+      "private": false
+    },
     "ai_reasoning_logs": {
       "type": "text",
       "private": false

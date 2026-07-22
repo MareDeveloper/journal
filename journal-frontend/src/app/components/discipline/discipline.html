@@ -141,6 +141,11 @@
                         <div class="card-rr" *ngIf="strategy.riskRewardRatio">
                             <span class="rr-badge">RR: 1:{{ strategy.riskRewardRatio }}</span>
                         </div>
+                        <div class="card-auto-trade" *ngIf="strategy.autoTradeEnabled">
+                            <span class="auto-trade-badge">
+                                <i class="fa-solid fa-robot"></i> Auto Trade
+                            </span>
+                        </div>
                         <div class="card-actions">
                             <button class="btn-icon-sm" (click)="openEditStrategyForm(strategy)" title="Edit">
                                 <i class="fa-solid fa-pen"></i>
@@ -159,6 +164,14 @@
                             <span class="toggle-label" [class.active]="strategy.active !== false">
                                 {{ strategy.active !== false ? 'Active' : 'Inactive' }}
                             </span>
+                            <label class="auto-trade-toggle" *ngIf="autoTradeApproved" title="Enable auto-trade for this strategy (only one at a time)">
+                                <i class="fa-solid fa-robot"></i>
+                                <input type="checkbox" 
+                                       [checked]="strategy.autoTradeEnabled === true"
+                                       (change)="toggleAutoTrade(i, $event)"
+                                       [disabled]="strategy.active === false || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
+                                <span class="toggle-slider"></span>
+                            </label>
                         </div>
                     </div>
                     <div class="card-image" *ngIf="strategy.imageUrl" [style.background-image]="'url(' + strategy.imageUrl + ')'"></div>

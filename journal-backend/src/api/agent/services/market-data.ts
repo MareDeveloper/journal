@@ -40,7 +40,7 @@ interface Candle {
   timestamp: string;
 }
 
-interface MarketContext {
+export interface MarketContext {
   epic: string;
   instrumentName: string;
   price: MarketPrice;

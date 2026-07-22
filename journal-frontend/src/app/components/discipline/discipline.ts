@@ -4,6 +4,7 @@ import { RouterModule, ActivatedRoute, Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Navbar } from '../navbar/navbar';
 import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnalysis, ZoneAnalysisItem, AiZoneAnalysis } from '../../core/services/trading-plan.service';
+import { AuthService } from '../../core/services/auth.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
 import { ToastService } from '../../core/services/toast.service';
 import { ConfirmDialog } from '../confirm-dialog/confirm-dialog';
@@ -105,8 +106,15 @@ export class Discipline implements OnInit {
   /** Zone min/max koje AI sugerise (dolazi iz query parametara sa AI Trader stranice) */
   pendingSuggestedZone: { strategyName: string; min: number; max: number } | null = null;
 
+  /** Auto-Trade approval status (da li je owner odobrio auto-trade za ovog usera) */
+  autoTradeApproved: boolean = false;
+
+  /** Da li je auto-trade trenutno uključen na nekoj strategiji (samo jedna može) */
+  hasAnyAutoTradeEnabled: boolean = false;
+
   constructor(
     private planService: TradingPlanService,
+    private authService: AuthService,
     private aiMonitorService: AiMonitorService,
     private toastService: ToastService,
     private cdr: ChangeDetectorRef,
@@ -138,6 +146,7 @@ export class Discipline implements OnInit {
     this.planService.getMine().subscribe({
       next: (plan) => {
         this.plan = plan;
+        this.checkAutoTradeEnabled();
         this.cdr.detectChanges();
 
         // Ako postoji pendingSuggestedZone sa AI Trader stranice,
@@ -209,6 +218,52 @@ export class Discipline implements OnInit {
         },
       });
     });
+  }
+
+  /**
+   * Check if auto-trade is approved for this user and if any strategy has it enabled.
+   */
+  private checkAutoTradeEnabled() {
+    // Check auto-trade approval status from auth service
+    this.autoTradeApproved = this.authService.hasAutoTradeAccess();
+
+    // Check if any strategy has auto-trade enabled
+    this.hasAnyAutoTradeEnabled = this.plan.strategies.some(s => s.autoTradeEnabled === true);
+  }
+
+  /** Toggle auto-trade on a strategy (mutually exclusive - only one can be enabled) */
+  toggleAutoTrade(index: number, event: any) {
+    const checked = event.target.checked;
+    const strategy = this.plan.strategies[index];
+    if (!strategy) return;
+
+    // Ne dozvoli uključivanje na inaktivnoj strategiji
+    if (checked && strategy.active === false) {
+      this.toastService.error('Activate the strategy first before enabling auto-trade.');
+      event.target.checked = false;
+      return;
+    }
+
+    if (checked) {
+      // Turning ON: disable all others first
+      this.plan.strategies.forEach((s, i) => {
+        if (i !== index) {
+          s.autoTradeEnabled = false;
+        }
+      });
+      strategy.autoTradeEnabled = true;
+    } else {
+      strategy.autoTradeEnabled = false;
+    }
+
+    this.hasAnyAutoTradeEnabled = checked;
+    this.cdr.detectChanges();
+    this.autoSave();
+  }
+
+  /** Get the strategy that has auto-trade enabled (if any) */
+  getAutoTradeStrategy(): Strategy | undefined {
+    return this.plan.strategies.find(s => s.autoTradeEnabled === true);
   }
 
   // ============================================================
@@ -398,6 +453,7 @@ export class Discipline implements OnInit {
               entryZoneMax: undefined,
               riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
               autoUpdateZones: this.strategyFormAutoUpdate || undefined,
+              autoTradeEnabled: this.editingStrategy!.autoTradeEnabled || undefined,
             };
           }
         } else {
@@ -416,6 +472,7 @@ export class Discipline implements OnInit {
             zones: this.buildZonesArray(),
             riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
             autoUpdateZones: this.strategyFormAutoUpdate || undefined,
+            autoTradeEnabled: false, // New strategies start without auto-trade
           });
         }
 
@@ -564,6 +621,7 @@ export class Discipline implements OnInit {
     // Store the index so we can delete after confirmation
     this.pendingConfirmCallback = () => {
       this.plan.strategies.splice(index, 1);
+      this.checkAutoTradeEnabled(); // Refresh after deletion
       this.autoSave();
       this.toastService.success(`Strategy "${strategy.title}" deleted successfully.`);
     };

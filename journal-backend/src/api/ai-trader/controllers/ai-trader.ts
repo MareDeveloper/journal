@@ -41,6 +41,34 @@ async function hasAiTraderAccess(strapi, userId) {
   }
 }
 
+/**
+ * Check if a user has Auto-Trade access (permission to enable auto-trade on strategies).
+ * The owner (JOURNAL_USER_EMAIL) always has access.
+ * Other users must be in the owner's ai_auto_trade_users list.
+ */
+async function hasAutoTradeAccess(strapi, userId) {
+  const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+    where: { id: userId },
+  });
+  if (!dbUser) return false;
+
+  const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+  if (!ownerEmail) return false;
+
+  // Svi (uključujući owner-a) moraju biti u ai_auto_trade_users listi
+  try {
+    const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { email: ownerEmail },
+    });
+    if (!ownerUser) return false;
+    const rawAccess = ownerUser.ai_auto_trade_users;
+    const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
+    return accessUsers.includes(userId);
+  } catch (e) {
+    return false;
+  }
+}
+
 export default ({ strapi }) => ({
   /**
    * GET /api/ai-trader/account-info

@@ -1,0 +1,1244 @@
+/**
+ * Auto-Trade Service
+ *
+ * Samostalan servis koji radi paralelno sa Price Engine-om.
+ *
+ * Ključne karakteristike:
+ * - Ne koristi korisnički-definisane zone (sam računa zone iz cena)
+ * - Koristi WebSocket (capital-stream.ts) umesto polling-a
+ * - Trading style iz strategije određuje broj sveća za kalkulaciju trenda
+ * - Daily limit i risk percent iz Trading Settings korisnika
+ * - 5-minutni cooldown (vs 15 min za AI Monitor)
+ * - Samo strategije sa autoTradeEnabled: true
+ * - Samo jedna strategija po korisniku može biti aktivna (mutual exclusion)
+ */
+
+import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-breaker';
+import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
+import type { MarketContext } from '../api/agent/services/market-data';
+import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR } from './sl-tp-calculator';
+
+// ================================================
+// INTERFEJSI
+// ================================================
+
+export interface AutoTradeConfig {
+  userId: number;
+  strategyId: string;
+  strategyName: string;
+  strategyDescription?: string;
+  style?: string;             // Trading style iz strategije
+  pair: string;               // Npr. "EUR/USD"
+  epic: string;               // Capital.com epic
+  timeframe: string;          // Npr. "15m"
+  environment: 'demo' | 'real';
+  riskPercent: number;        // Iz Trading Settings (risk_percent)
+  maxDailyTrades: number;     // Iz Trading Settings (ai_trader_max_daily_trades)
+  riskRewardRatio?: number;   // Iz strategije
+}
+
+interface AutoTradeState {
+  active: boolean;
+  lastLLMCheck: number;       // Timestamp poslednjeg LLM poziva (cooldown)
+  lastTradeAt: number;        // Timestamp poslednjeg trejda
+  todayTradeCount: number;    // Broj današnjih trejdova
+  lastCandle: any | null;     // Poslednji zatvoreni candle
+  lastZoneCheck: number;      // Timestamp poslednje provere zona
+  lastZoneCount: number;      // Broj pronađenih zona na poslednjoj proveri
+  lastInZone: boolean;        // Da li je cena bila u zoni na poslednjoj proveri
+}
+
+// ================================================
+// Broj sveća po trading style-u za LLM kontekst
+// ================================================
+// Ove vrednosti kontrolišu koliko sveća se prosleđuje LLM-u za analizu.
+// Veći broj = više konteksta, ali i više tokena.
+// Style dolazi iz strategije koju je korisnik selektovao (ne hardkodovano).
+const STYLE_CANDLE_COUNT_LLM: Record<string, number> = {
+  'scalping': 8,       // Brza reakcija, immediate context
+  'day_trading': 20,   // Dnevni kontekst
+  'swing': 30,         // Širi kontekst za swing
+  's_and_r': 20,       // Support & Resistance — kao day_trading
+  's_and_d': 20,       // Supply & Demand — kao day_trading
+  'combined': 20,      // Kombinovano — kao day_trading
+};
+
+// ================================================
+// AUTO TRADER KLASA
+// ================================================
+
+export class AutoTrader {
+  private strapi: any;
+  private configs: Map<string, AutoTradeConfig> = new Map(); // key: `${userId}:${strategyId}`
+  private states: Map<string, AutoTradeState> = new Map();
+  private isRunning: boolean = false;
+  private readonly LLM_COOLDOWN_MS = 5 * 60 * 1000; // 5 minuta
+  private readonly ZONE_CHECK_INTERVAL_MS = 30_000; // Provera zona svakih 30 sekundi (balans: brzina vs rate limit)
+
+  /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
+  private circuitBreaker: SpreadCircuitBreaker | null = null;
+  /** Da li je spread breaker upravo aktivirao (za logovanje bez dupliranja) */
+  private lastBrokenLogged: Map<string, number> = new Map();
+  /** Cleanup funkcija za tick listener (vraćena iz addOnTickListener) */
+  private removeTickListener: (() => void) | null = null;
+
+  constructor(strapi: any) {
+    this.strapi = strapi;
+  }
+
+  // ================================================
+  // PUBLIC API
+  // ================================================
+
+  async start(): Promise<void> {
+    if (this.isRunning) {
+      this.strapi.log.warn('[AutoTrader] Already running');
+      return;
+    }
+
+    this.isRunning = true;
+    this.strapi.log.info('[AutoTrader] 🚀 Starting Auto-Trader...');
+
+    await this.loadConfigs();
+
+    // Dohvati globalni SpreadCircuitBreaker (inicijalizovan u PriceEngine)
+    this.circuitBreaker = getSpreadCircuitBreaker();
+    if (this.circuitBreaker) {
+      this.strapi.log.info('[AutoTrader] ✅ SpreadCircuitBreaker attached');
+    } else {
+      this.strapi.log.warn('[AutoTrader] ⚠️ SpreadCircuitBreaker not available (PriceEngine not initialized?)');
+    }
+
+    // Subscribe na WebSocket tickove za sve aktuelne EPIC-ove
+    await this.subscribeToStreams();
+
+    this.strapi.log.info(`[AutoTrader] ✅ Started with ${this.configs.size} active auto-trade configs`);
+  }
+
+  async stop(): Promise<void> {
+    this.isRunning = false;
+
+    // Ukloni tick listener
+    if (this.removeTickListener) {
+      this.removeTickListener();
+      this.removeTickListener = null;
+    }
+
+    // Unsubscribe sa svih EPIC-ova
+    await this.unsubscribeAllFromStreams();
+
+    this.strapi.log.info('[AutoTrader] 🛑 Stopped');
+  }
+
+  async refresh(): Promise<void> {
+    this.strapi.log.info('[AutoTrader] 🔄 Refreshing auto-trade configs...');
+    const oldEpics = new Set(Array.from(this.configs.values()).map(c => c.epic));
+    await this.loadConfigs();
+    const newEpics = new Set(Array.from(this.configs.values()).map(c => c.epic));
+
+    // Unsubscribe sa EPIC-ova koji više nisu u upotrebi
+    for (const epic of oldEpics) {
+      if (!newEpics.has(epic)) {
+        await this.unsubscribeEpic(epic);
+      }
+    }
+
+    // Subscribe na nove EPIC-ove
+    for (const epic of newEpics) {
+      if (!oldEpics.has(epic)) {
+        await this.subscribeEpic(epic);
+      }
+    }
+
+    this.strapi.log.info(`[AutoTrader] ✅ Refreshed: ${this.configs.size} active auto-trade configs`);
+  }
+
+  getActiveConfigs(): AutoTradeConfig[] {
+    return Array.from(this.configs.values());
+  }
+
+  getStats(): any {
+    return {
+      activeConfigs: this.configs.size,
+      isRunning: this.isRunning,
+      circuitBreaker: this.circuitBreaker ? this.circuitBreaker.getStats() : null,
+      configs: Array.from(this.configs.entries()).map(([key, config]) => ({
+        key,
+        pair: config.pair,
+        strategy: config.strategyName,
+        timeframe: config.timeframe,
+        state: this.states.get(key) ? {
+          active: true,
+          lastLLMCheck: this.states.get(key)!.lastLLMCheck,
+          lastTradeAt: this.states.get(key)!.lastTradeAt,
+          todayTradeCount: this.states.get(key)!.todayTradeCount,
+          hasLastCandle: this.states.get(key)!.lastCandle !== null,
+        } : null,
+      })),
+    };
+  }
+
+  // ================================================
+  // TICK PROCESSING (poziva se iz CapitalStream onTick)
+  // ================================================
+
+  /**
+   * Obradi novi tick sa WebSocket-a.
+   * 
+   * NE koristi CandleBuilderManager direktno - to radi PriceEngine.
+   * Auto-Trader samo pamti poslednju cenu i povremeno proverava
+   * zone putem REST API-ja (market-data.ts).
+   */
+  async processTick(tick: { epic: string; bid: number; ask: number; timestamp: number }): Promise<void> {
+    if (!this.isRunning) return;
+
+    const epic = tick.epic;
+
+    // ================================================
+    // SPREAD CIRCUIT BREAKER — prva linija odbrane
+    // ================================================
+    // Ako je breaker aktivan za ovaj epic, tick se tiho ispušta.
+    // Ovo je redundantna zaštita uz CapitalStream i PriceEngine.
+    if (this.circuitBreaker) {
+      const status = this.circuitBreaker.update(epic, tick.bid, tick.ask);
+      if (status.isBroken) {
+        // Log samo jednom u 5 sekundi po EPIC-u (ne zatrpava log)
+        const lastLog = this.lastBrokenLogged.get(epic) || 0;
+        if (Date.now() - lastLog > 5000) {
+          this.lastBrokenLogged.set(epic, Date.now());
+          this.strapi.log.debug(
+            `[AutoTrader] 🔒 SpreadBreaker ACTIVE for ${epic}: ` +
+            `spread=${status.currentSpread.toFixed(5)} baseline=${status.baselineSpread.toFixed(5)}`
+          );
+        }
+        return; // Tick se tiho ispušta — ne obrađuje se dalje
+      }
+    }
+    // ================================================
+    // KRAJ SPREAD CIRCUIT BREAKER
+    // ================================================
+
+    // Samo ažuriramo poslednju cenu za svaki config koji prati ovaj epic
+    for (const [key, config] of this.configs) {
+      if (config.epic !== epic) continue;
+
+      const state = this.states.get(key);
+      if (!state || !state.active) continue;
+
+      // Resetuj dnevni brojač ako je novi dan
+      this.resetDailyCounterIfNeeded(state);
+
+      // Proveri daily limit
+      if (state.todayTradeCount >= config.maxDailyTrades) continue;
+
+      // Provera zona na svakih ZONE_CHECK_INTERVAL_MS
+      const now = Date.now();
+      if (now - state.lastZoneCheck < this.ZONE_CHECK_INTERVAL_MS) continue;
+      state.lastZoneCheck = now;
+
+      // Proveri cooldown
+      if (now - state.lastLLMCheck < this.LLM_COOLDOWN_MS) continue;
+
+      try {
+        await this.checkSetup(config, state);
+      } catch (err: any) {
+        this.strapi.log.warn(`[AutoTrader] Error checking setup for ${key}: ${err.message}`);
+      }
+
+      // Heartbeat log — jednom u 5 minuta, posle checkSetup (zna da li ima zona)
+      const lastHeartbeat = this.lastBrokenLogged.get(`hb:${key}`) || 0;
+      if (Date.now() - lastHeartbeat >= this.LLM_COOLDOWN_MS) {
+        const zoneStatus = state.lastInZone
+          ? 'price IN zone ✅'
+          : state.lastZoneCount > 0
+            ? `${state.lastZoneCount} zones found, price outside`
+            : 'no zones found';
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'heartbeat',
+          status: 'watching',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] ✅ Heartbeat — watching ${config.pair} @ ${config.timeframe}, ${zoneStatus}`,
+          timestamp: Date.now(),
+        });
+        this.lastBrokenLogged.set(`hb:${key}`, Date.now());
+      }
+      if (now - state.lastLLMCheck < this.LLM_COOLDOWN_MS) continue;
+
+      try {
+        await this.checkSetup(config, state);
+      } catch (err: any) {
+        this.strapi.log.warn(`[AutoTrader] Error checking setup for ${key}: ${err.message}`);
+      }
+    }
+  }
+
+  /**
+   * Proveri da li postoji setup za automatski trejd.
+   * Dohvata sveće putem REST API-ja i računa zone.
+   */
+  private async checkSetup(
+    config: AutoTradeConfig,
+    state: AutoTradeState
+  ): Promise<void> {
+    // Skip ako je market zatvoren (weekend/holiday)
+    try {
+      const { getMarketStatus } = await import('../api/agent/services/market-hours.js');
+      const marketStatus = getMarketStatus(config.pair);
+      if (!marketStatus.open) {
+        // Emituj market_closed log samo jednom u 5 minuta
+        const marketKey = `mc:${config.pair}`;
+        const lastMarketLog = this.lastBrokenLogged.get(marketKey) || 0;
+        if (Date.now() - lastMarketLog > 5 * 60 * 1000) {
+          this.lastBrokenLogged.set(marketKey, Date.now());
+          this.emitSocketEvent('price-engine:log', {
+            userId: config.userId,
+            phase: 'market_closed',
+            status: 'closed',
+            pair: config.pair,
+            timeframe: config.timeframe,
+            message: `[Auto] 🌙 Markets closed for ${config.pair}${marketStatus.reason ? ` (${marketStatus.reason})` : ''}`,
+            timestamp: Date.now(),
+          });
+        }
+        return;
+      }
+    } catch {
+      // market-hours module not available, assume open
+    }
+
+    // ================================================
+    // SPREAD CIRCUIT BREAKER — druga linija odbrane
+    // ================================================
+    // Ovo je redundantna zaštita za slučajeve gde tick prođe kroz
+    // CapitalStream i processTick, ali je spread i dalje abnormalan
+    // u trenutku provere setup-a (npr. news event se desio između).
+    //
+    // Ako je breaker aktivan za ovaj epic, preskačemo proveru setup-a.
+    if (this.circuitBreaker && this.circuitBreaker.isCircuitBroken(config.epic)) {
+      this.strapi.log.debug(
+        `[AutoTrader] SpreadBreaker ACTIVE for ${config.epic}, skipping checkSetup`
+      );
+      return;
+    }
+    // ================================================
+    // KRAJ SPREAD CIRCUIT BREAKER
+    // ================================================
+
+    // Dohvati sveće i izračunaj zone (jedan API poziv umesto dva)
+    const { getMarketContext } = await import('../api/agent/services/market-data.js');
+
+    // Odredi viši timeframe za multi-timeframe trend analizu (isto kao PriceEngine)
+    const higherTimeframeMap: Record<string, '15m' | '1H' | '4H' | '1D' | null> = {
+      '5m': '15m',
+      '15m': '1H',
+      '1H': '4H',
+      '4H': '1D',
+      '1D': null,
+    };
+    const higherTf = higherTimeframeMap[config.timeframe] || undefined;
+
+    const marketCtx: MarketContext | null = await getMarketContext(
+      this.strapi,
+      config.userId,
+      config.pair,
+      config.timeframe as any,
+      config.environment,
+      higherTf
+    ).catch(() => null);
+
+    if (!marketCtx?.candles?.length) {
+      state.lastZoneCount = 0;
+      state.lastInZone = false;
+      return;
+    }
+    const lastCandle = marketCtx.candles[marketCtx.candles.length - 1];
+    const currentPrice = lastCandle.close;
+    state.lastCandle = lastCandle;
+
+    // Izračunaj zone iz već dohvaćenog market context-a
+    const zones = this.calculateZonesFromContext(config, marketCtx, currentPrice);
+    state.lastZoneCount = zones?.length || 0;
+    if (!zones || zones.length === 0) {
+      state.lastInZone = false;
+      return;
+    }
+
+    // Proveri da li je cena u nekoj zoni
+    const matchedZone = zones.find(z => currentPrice >= z.min && currentPrice <= z.max);
+    state.lastInZone = !!matchedZone;
+    if (!matchedZone) return;
+
+    // Emituj engine log: cena u zoni (Phase 1)
+    this.emitSocketEvent('price-engine:log', {
+      userId: config.userId,
+      phase: 'phase1',
+      status: 'price_in_zone',
+      pair: config.pair,
+      timeframe: config.timeframe,
+      price: currentPrice,
+      zoneMin: matchedZone.min,
+      zoneMax: matchedZone.max,
+      message: `[Auto] ${config.pair}: Price ${currentPrice.toFixed(5)} in zone ${matchedZone.min.toFixed(5)}-${matchedZone.max.toFixed(5)} (${matchedZone.direction})`,
+      timestamp: Date.now(),
+    });
+
+    // Emituj engine log: LLM calling (Phase 3)
+    this.emitSocketEvent('price-engine:log', {
+      userId: config.userId,
+      phase: 'phase3',
+      status: 'llm_calling',
+      pair: config.pair,
+      timeframe: config.timeframe,
+      message: `[Auto] Asking AI to confirm ${matchedZone.direction} setup for ${config.pair}...`,
+      timestamp: Date.now(),
+    });
+
+    // Sveže dohvati sveće za LLM kontekst
+    state.lastLLMCheck = Date.now();
+
+    // Pozovi LLM za potvrdu
+    const llmResult = await this.callLLMForConfirmation(config, lastCandle, zones, marketCtx);
+    if (!llmResult.setupValid) {
+      // Emituj engine log: LLM rejected
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'llm_rejected',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message: `[Auto] AI rejected ${config.pair}: ${llmResult.reasoning}`,
+        timestamp: Date.now(),
+      });
+
+      // Emituj AI reasoning event za frontend
+      this.emitSocketEvent('price-engine:ai-reasoning', {
+        userId: config.userId,
+        phase: 'phase3',
+        type: 'llm_rejected',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        strategyName: config.strategyName,
+        direction: llmResult.direction,
+        confidence: llmResult.confidence,
+        reasoning: llmResult.reasoning,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    // Emituj engine log: LLM confirmed
+    this.emitSocketEvent('price-engine:log', {
+      userId: config.userId,
+      phase: 'phase3',
+      status: 'llm_confirmed',
+      pair: config.pair,
+      timeframe: config.timeframe,
+      message: `[Auto] AI confirmed ${llmResult.direction} ${config.pair} (${llmResult.confidence}% confidence)`,
+      timestamp: Date.now(),
+    });
+
+    // Emituj AI reasoning event za frontend
+    this.emitSocketEvent('price-engine:ai-reasoning', {
+      userId: config.userId,
+      phase: 'phase3',
+      type: 'llm_confirmed',
+      pair: config.pair,
+      timeframe: config.timeframe,
+      strategyName: config.strategyName,
+      direction: llmResult.direction,
+      confidence: llmResult.confidence,
+      reasoning: llmResult.reasoning,
+      entryZoneMin: matchedZone.min,
+      entryZoneMax: matchedZone.max,
+      timestamp: Date.now(),
+    });
+
+    // Izvrši trade
+    await this.executeTrade(config, llmResult, matchedZone, marketCtx);
+    state.lastTradeAt = Date.now();
+    state.todayTradeCount++;
+  }
+
+  // ================================================
+  // ZONE CALCULATION (koristi trading style za broj sveća)
+  // ================================================
+
+  /**
+   * Izračunaj zone iz već dohvaćenog market context-a.
+   * NE dohvata ponovo podatke — prima getMarketContext() rezultat.
+   *
+   * Broj sveća zavisi od trading style-a strategije:
+   *   scalping → 96 sveća
+   *   day_trading → 96 sveća
+   *   swing → 168 sveća
+   *   position → 168 sveća
+   *   long_term → 200 sveća
+   */
+  private calculateZonesFromContext(
+    config: AutoTradeConfig,
+    marketCtx: MarketContext,
+    currentPrice: number
+  ): { min: number; max: number; direction: 'BUY' | 'SELL' }[] {
+    const zones: { min: number; max: number; direction: 'BUY' | 'SELL' }[] = [];
+    const candles = marketCtx.candles;
+
+    if (!candles || candles.length < 2) return zones;
+
+    // Style iz strategije koju je korisnik selektovao (ne hardkodovano)
+    // Određuje koliko sveća se koristi za fallback zone kalkulaciju
+    const userStyle = config.style || 'day_trading';
+    const candleCount = STYLE_CANDLE_COUNT_LLM[userStyle] || 20;
+    const relevantCandles = candles.slice(-Math.min(candleCount, candles.length));
+
+    // 1. Supply/Demand zone iz market context-a
+    if (marketCtx.supplyZones && marketCtx.supplyZones.length > 0) {
+      for (const sz of marketCtx.supplyZones) {
+        const zoneMin = Math.min(sz.min, sz.max);
+        const zoneMax = Math.max(sz.min, sz.max);
+        const priceRange = currentPrice * 0.01;
+        if (Math.abs(currentPrice - zoneMin) < priceRange || Math.abs(currentPrice - zoneMax) < priceRange) {
+          zones.push({ min: zoneMin, max: zoneMax, direction: 'SELL' });
+        }
+      }
+    }
+
+    if (marketCtx.demandZones && marketCtx.demandZones.length > 0) {
+      for (const dz of marketCtx.demandZones) {
+        const zoneMin = Math.min(dz.min, dz.max);
+        const zoneMax = Math.max(dz.min, dz.max);
+        const priceRange = currentPrice * 0.01;
+        if (Math.abs(currentPrice - zoneMin) < priceRange || Math.abs(currentPrice - zoneMax) < priceRange) {
+          zones.push({ min: zoneMin, max: zoneMax, direction: 'BUY' });
+        }
+      }
+    }
+
+    // 2. Support/Resistance nivoi
+    if (zones.length === 0) {
+      if (marketCtx.supportLevels && marketCtx.supportLevels.length > 0) {
+        const nearestSupport = marketCtx.supportLevels[marketCtx.supportLevels.length - 1];
+        const priceRange = currentPrice * 0.005;
+        if (Math.abs(currentPrice - nearestSupport) < priceRange) {
+          zones.push({ min: nearestSupport, max: nearestSupport + priceRange, direction: 'BUY' });
+        }
+      }
+      if (marketCtx.resistanceLevels && marketCtx.resistanceLevels.length > 0) {
+        const nearestResistance = marketCtx.resistanceLevels[0];
+        const priceRange = currentPrice * 0.005;
+        if (Math.abs(currentPrice - nearestResistance) < priceRange) {
+          zones.push({ min: nearestResistance - priceRange, max: nearestResistance, direction: 'SELL' });
+        }
+      }
+    }
+
+    // 3. EMA-20 zona (sa prilagođenim brojem sveća za kalkulaciju)
+    if (zones.length === 0 && marketCtx.ema20) {
+      const emaRange = marketCtx.ema20 * 0.002;
+      if (marketCtx.trend === 'bullish') {
+        zones.push({ min: marketCtx.ema20 - emaRange, max: marketCtx.ema20 + emaRange, direction: 'BUY' });
+      } else if (marketCtx.trend === 'bearish') {
+        zones.push({ min: marketCtx.ema20 - emaRange, max: marketCtx.ema20 + emaRange, direction: 'SELL' });
+      }
+    }
+
+    // 4. Krajnji fallback: recent high/low iz relevantnog broja sveća
+    if (zones.length === 0 && relevantCandles.length > 10) {
+      const support = Math.min(...relevantCandles.map((c: any) => c.low));
+      const resistance = Math.max(...relevantCandles.map((c: any) => c.high));
+      const range = resistance - support;
+
+      if (currentPrice - support < range * 0.2) {
+        zones.push({ min: support, max: support + range * 0.1, direction: 'BUY' });
+      }
+      if (resistance - currentPrice < range * 0.2) {
+        zones.push({ min: resistance - range * 0.1, max: resistance, direction: 'SELL' });
+      }
+    }
+
+    return zones;
+  }
+  // ================================================
+
+  private async callLLMForConfirmation(
+    config: AutoTradeConfig,
+    lastCandle: any,
+    zones: any[],
+    marketCtx?: MarketContext | null
+  ): Promise<{ setupValid: boolean; direction: string | null; confidence: number; reasoning: string }> {
+    const { getUserAiConfig, callLLM } = await import('../api/agent/services/agent.js');
+
+    const aiConfig = await getUserAiConfig(this.strapi, config.userId);
+    if (!aiConfig?.apiKey) {
+      return { setupValid: false, direction: null, confidence: 0, reasoning: 'No AI API key' };
+    }
+
+    // Dohvati market context za LLM
+    let marketContextStr = '';
+    let entryPrice = 0;
+    let sltpPreviewStr = '';
+    try {
+      const ctx = marketCtx || await getMarketContextSafe(this.strapi, config);
+      if (ctx) {
+        marketContextStr = `Trend: ${ctx.trend}
+EMA20: ${ctx.ema20?.toFixed(4) || 'N/A'}
+EMA50: ${ctx.ema50?.toFixed(4) || 'N/A'}
+RSI: ${ctx.rsi14?.toFixed(1) || 'N/A'}
+Support: ${ctx.supportLevels?.map((s: number) => s.toFixed(4)).join(', ') || 'N/A'}
+Resistance: ${ctx.resistanceLevels?.map((r: number) => r.toFixed(4)).join(', ') || 'N/A'}
+${ctx.higherTimeframeTrend ? `Higher TF (${ctx.higherTimeframeTrend.timeframe}): ${ctx.higherTimeframeTrend.trend} | EMA20: ${ctx.higherTimeframeTrend.ema20?.toFixed(4) || 'N/A'} EMA50: ${ctx.higherTimeframeTrend.ema50?.toFixed(4) || 'N/A'}` : ''}`;
+
+        // Izračunaj grubi SL/TP preview da LLM vidi risk:reward
+        // Ovo je ISTI kalkulator koji će se koristiti u executeTrade
+        if (zones.length > 0) {
+          const firstZone = zones[0];
+          entryPrice = (firstZone.min + firstZone.max) / 2;
+          const atr = ctx.candles?.length > 1 ? calculateATRFromCandles(ctx.candles, 14) : entryPrice * 0.001;
+          
+          if (atr > 0) {
+            // Odredi RR istom logikom kao Price Engine:
+            //   1. Manual (iz strategije)
+            //   2. Dinamički (confidence + wick + ATR)
+            // Ne koristimo LLM suggested RR u preview-u jer ga još nemamo
+            let rr = config.riskRewardRatio || 0;
+            if (rr <= 0) {
+              // Izračunaj dinamički RR (ista logika kao PriceEngine)
+              const lastCandleForRR = ctx.candles?.[ctx.candles.length - 1] || null;
+              rr = calculateDynamicRR(
+                50, // Neutral confidence za preview (još ne znamo LLM confidence)
+                lastCandleForRR,
+                firstZone.direction as 'BUY' | 'SELL',
+                entryPrice,
+                atr,
+                firstZone.max - firstZone.min // zone width
+              );
+            }
+
+            const sltpPreview = calculateSLTP({
+              direction: firstZone.direction as 'BUY' | 'SELL',
+              entryPrice,
+              atr,
+              marketCtx: ctx,
+              riskRewardRatio: rr,
+            });
+
+            const riskAmount = Math.abs(entryPrice - sltpPreview.stopLoss);
+            const rewardAmount = Math.abs(sltpPreview.takeProfit - entryPrice);
+            const rrRatio = rewardAmount > 0 && riskAmount > 0 ? (rewardAmount / riskAmount).toFixed(2) : 'N/A';
+
+            sltpPreviewStr = `
+## PROJECTED RISK:REWARD (auto-calculated)
+If entry at ~${entryPrice.toFixed(4)}:
+  Stop Loss: ${sltpPreview.stopLoss.toFixed(4)} (risk: ${riskAmount.toFixed(4)})
+  Take Profit: ${sltpPreview.takeProfit.toFixed(4)} (reward: ${rewardAmount.toFixed(4)})
+  Risk:Reward Ratio: 1:${rrRatio}
+  Target RR: 1:${rr.toFixed(1)}
+  SL method: ${sltpPreview.slMethod}
+
+IMPORTANT: Reject this setup if:
+  - Risk:Reward is worse than 1:1.5 (i.e., RR < 1.5)
+  - TP is too close relative to SL (TP gain < 1.5× SL loss)
+  - The calculated Stop Loss is too wide for the expected move`;
+          }
+        }
+      }
+    } catch { /* non-critical */ }
+
+    // Dohvati pre-trade checklist za LLM (samo unchecked items)
+    let checklistStr = '';
+    try {
+      const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: config.userId },
+      });
+      if (user?.trading_plan?.checklistItems?.length > 0) {
+        const uncheckedItems = user.trading_plan.checklistItems.filter((item: any) => !item.checked);
+        const checkedItems = user.trading_plan.checklistItems.filter((item: any) => item.checked);
+        if (uncheckedItems.length > 0 || checkedItems.length > 0) {
+          checklistStr = '\n## PRE-TRADE CHECKLIST\n';
+          checklistStr += 'NOTE: Items marked "[✓ done]" are already satisfied — IGNORE them. ';
+          checklistStr += 'Only consider items marked "[ ] pending" as rules the trader must still follow.\n';
+          user.trading_plan.checklistItems.forEach((item: any, i: number) => {
+            const status = item.checked ? '[✓ done]' : '[ ] pending';
+            checklistStr += `  ${i + 1}. "${item.text}" ${status}\n`;
+          });
+        }
+      }
+    } catch { /* non-critical */ }
+
+    const zonesStr = zones.map((z, i) =>
+      `Zone ${i + 1}: ${z.min} - ${z.max} (${z.direction})`
+    ).join('\n');
+
+    const systemPrompt = `You are a precise auto-trade confirmation AI.
+You analyze candle close data to confirm trade setups.
+You MUST check the projected Risk:Reward — only approve if RR >= 1.5.
+You MUST perform a multi-timeframe trend check — only approve if trends are aligned or rejection at a key level is justified.
+You ONLY respond with JSON. No markdown, no explanation.
+
+Strategy: "${config.strategyName}"
+${config.strategyDescription ? `Strategy description: ${config.strategyDescription}` : ''}
+Trading style: ${config.style || 'Not specified'}
+
+### MULTI-TIMEFRAME CHECKLIST (answer these in your reasoning):
+1. ✅ / ❌ Is the primary timeframe trend aligned with the trade direction?
+2. ✅ / ❌ Is the higher timeframe trend aligned with the trade direction? (If higher TF data is available)
+
+3. ✅ / ❌ If trends contradict, is the rejection at a key level strong enough to justify the trade?
+
+Respond with this EXACT JSON structure:
+{
+  "setupValid": true/false,
+  "direction": "BUY" or "SELL" or null,
+  "confidence": 0-100,
+  "reasoning": "brief explanation including RR assessment and multi-timeframe alignment"
+}`;
+
+    const userPrompt = `## MARKET DATA
+${marketContextStr || 'Market data unavailable'}
+
+## CALCULATED ENTRY ZONES
+${zonesStr}
+
+## LAST CLOSED CANDLE
+Open: ${lastCandle.open}
+High: ${lastCandle.high}
+Low: ${lastCandle.low}
+Close: ${lastCandle.close}
+Volume: ${lastCandle.volume || 'N/A'}
+${checklistStr}
+${sltpPreviewStr}
+## STRATEGY
+Title: ${config.strategyName}
+${config.strategyDescription ? `Description: ${config.strategyDescription}` : ''}
+Style: ${config.style || 'Not specified'}
+Timeframe: ${config.timeframe}
+Pair: ${config.pair}
+
+## DECISION
+Is this a valid auto-trade setup? Check:
+  1. Multi-timeframe trend alignment (primary + higher TF)
+  2. Projected Risk:Reward (reject if RR < 1.5)
+  3. Entry zone quality (rejection strength at key level)
+Respond with JSON only.`;
+
+    try {
+      const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
+      const cleaned = rawResponse.replace(/```json\n?/gi, '').replace(/```\n?/g, '').trim();
+      const parsed = JSON.parse(cleaned);
+
+      return {
+        setupValid: parsed.setupValid === true,
+        direction: parsed.direction === 'BUY' ? 'BUY' : parsed.direction === 'SELL' ? 'SELL' : null,
+        confidence: typeof parsed.confidence === 'number' ? Math.min(100, Math.max(0, parsed.confidence)) : 0,
+        reasoning: parsed.reasoning || 'No reasoning provided',
+      };
+    } catch (err: any) {
+      this.strapi.log.warn(`[AutoTrader] LLM error: ${err.message}${err.response?.status ? ` (HTTP ${err.response.status})` : ''}`);
+      return { setupValid: false, direction: null, confidence: 0, reasoning: `LLM error: ${err.message}` };
+    }
+  }
+
+  // ================================================
+  // TRADE EXECUTION
+  // ================================================
+
+  private async executeTrade(
+    config: AutoTradeConfig,
+    llmResult: any,
+    zone: { min: number; max: number; direction: string },
+    marketCtx?: MarketContext | null
+  ): Promise<void> {
+    // Dodatna provera pre izvršenja - market mora biti otvoren
+    try {
+      const { getMarketStatus } = await import('../api/agent/services/market-hours.js');
+      const marketStatus = getMarketStatus(config.pair);
+      if (!marketStatus.open) {
+        this.strapi.log.warn(`[AutoTrader] ⏭️ SKIPPING trade execution for ${config.pair}: Markets closed (${marketStatus.reason || 'unknown'})`);
+        return;
+      }
+    } catch {
+      // market-hours not available, assume open
+    }
+
+    // ================================================
+    // SPREAD CIRCUIT BREAKER — treća linija odbrane (pre egzekucije)
+    // ================================================
+    // Iako smo već proverili u processTick i checkSetup,
+    // spread se može promeniti u trenutku između LLM poziva i egzekucije.
+    // Ovo je poslednja šansa da sprečimo trade po abnormalnom spread-u.
+    if (this.circuitBreaker && this.circuitBreaker.isCircuitBroken(config.epic)) {
+      this.strapi.log.warn(
+        `[AutoTrader] ⏭️ SKIPPING trade execution for ${config.pair}: SpreadBreaker ACTIVE (spread widened during LLM analysis)`
+      );
+      return;
+    }
+    // ================================================
+    // KRAJ SPREAD CIRCUIT BREAKER
+    // ================================================
+
+    this.strapi.log.info(
+      `[AutoTrader] ⚡ Executing auto-trade: ${config.pair} ${llmResult.direction} | Confidence: ${llmResult.confidence}%`
+    );
+
+    const { getAccountInfo } = await import('../api/ai-trader/services/ai-trader.js');
+
+    // Dobavi account balance
+    let accountBalance: number;
+    try {
+      const accountInfo = await getAccountInfo(this.strapi, config.userId, config.environment);
+      accountBalance = accountInfo?.balance || 0;
+      if (accountBalance <= 0) {
+        this.strapi.log.error(`[AutoTrader] ❌ Cannot trade: balance is 0 for user ${config.userId}`);
+        return;
+      }
+    } catch (err: any) {
+      this.strapi.log.error(`[AutoTrader] ❌ Cannot trade: failed to get balance: ${err.message}`);
+      return;
+    }
+
+    // ================================================
+    // Izračunaj SL/TP koristeći strukturalni SL-TP kalkulator
+    // ================================================
+    const entryPrice = (zone.min + zone.max) / 2;
+
+    // Koristimo već dohvaćeni market context iz checkSetup (ako postoji)
+    let atr = 0;
+    let marketCtxForSL: any = null;
+
+    if (marketCtx?.candles?.length > 1) {
+      atr = calculateATRFromCandles(marketCtx.candles, 14);
+      marketCtxForSL = marketCtx;
+    } else {
+      try {
+        const { getMarketContext } = await import('../api/agent/services/market-data.js');
+        const ctx = await getMarketContext(
+          this.strapi,
+          config.userId,
+          config.pair,
+          config.timeframe as any,
+          config.environment
+        );
+        if (ctx?.candles?.length > 1) {
+          atr = calculateATRFromCandles(ctx.candles, 14);
+          marketCtxForSL = ctx;
+        }
+      } catch {
+        // Fallback
+      }
+    }
+
+    if (atr <= 0) {
+      atr = entryPrice * 0.001;
+    }
+
+    // ================================================
+    // Odredi RR (ista logika kao PriceEngine.determineRiskRewardRatio):
+    //   1. MANUAL: config.riskRewardRatio (iz strategije)
+    //   2. AI_DYNAMIC: confidence + wick + ATR (calculateDynamicRR)
+    // ================================================
+    let rrMultiplier: number;
+    let rrSource: string;
+
+    if (config.riskRewardRatio && config.riskRewardRatio > 0) {
+      rrMultiplier = config.riskRewardRatio;
+      rrSource = 'manual';
+      this.strapi.log.info(`[AutoTrader] 📐 Using MANUAL RR: 1:${rrMultiplier}`);
+    } else {
+      const lastCandleForRR = marketCtx?.candles?.[marketCtx.candles.length - 1] || null;
+      rrMultiplier = calculateDynamicRR(
+        llmResult.confidence || 0,
+        lastCandleForRR,
+        llmResult.direction as 'BUY' | 'SELL',
+        entryPrice,
+        atr,
+        zone.max - zone.min
+      );
+      rrSource = 'ai_dynamic_calculated';
+      this.strapi.log.info(`[AutoTrader] 📐 Using AI-dynamic RR: 1:${rrMultiplier} (confidence: ${llmResult.confidence}%)`);
+    }
+
+    const sltpResult = calculateSLTP({
+      direction: llmResult.direction,
+      entryPrice,
+      atr,
+      marketCtx: marketCtxForSL || undefined,
+      riskRewardRatio: rrMultiplier,
+    });
+
+    const { stopLoss, takeProfit, priceRisk, slMethod, tpMethod } = sltpResult;
+
+    this.strapi.log.info(
+      `[AutoTrader] 📐 SL/TP: ${llmResult.direction} ${config.pair} | ` +
+      `Entry: ${entryPrice.toFixed(5)} SL: ${stopLoss.toFixed(5)} TP: ${takeProfit.toFixed(5)} | ` +
+      `ATR: ${atr.toFixed(5)} SL:${slMethod} TP:${tpMethod} RR:1:${rrMultiplier}(${rrSource}) | Risk: ${priceRisk.toFixed(5)}`
+    );
+
+    const riskAmount = accountBalance * (config.riskPercent / 100);
+    const suggestedSize = priceRisk > 0 ? Math.round((riskAmount / priceRisk) * 100) / 100 : 0;
+    const finalSize = Math.max(0.01, Math.min(suggestedSize, 10)); // Min 0.01 lot
+
+    // Kreiraj alert u bazi
+    let alertId: number | null = null;
+    try {
+      const alertData = {
+        user: config.userId,
+        pair: config.pair,
+        direction: llmResult.direction,
+        entryZone: `${zone.min.toFixed(5)} - ${zone.max.toFixed(5)}`,
+        stopLoss: stopLoss.toFixed(5),
+        takeProfit: takeProfit.toFixed(5),
+        confidence: llmResult.confidence,
+        reasoning: `[AUTO-TRADE] Strategy: ${config.strategyName}\n${llmResult.reasoning}`,
+        type: 'price_engine',
+        timeframe: config.timeframe,
+        status: 'pending_review',
+        suggestedSize: finalSize,
+        riskAmount: Math.round(riskAmount * 100) / 100,
+        accountBalance,
+        riskPercent: config.riskPercent,
+        isAutoExecuted: true,
+        publishedAt: new Date(),
+      };
+
+      const created = await this.strapi.db.query('api::ai-monitor.ai-monitor').create({ data: alertData });
+      alertId = created.id;
+      this.strapi.log.info(`[AutoTrader] ✅ Alert #${alertId} created for ${config.pair} ${llmResult.direction}`);
+    } catch (err: any) {
+      this.strapi.log.warn(`[AutoTrader] Could not create alert: ${err.message}`);
+    }
+
+    // Izvrši trade preko Capital.com API-ja (Auto-Trade uvek izvršava - ne zavisi od ai_monitor_auto_execute)
+    if (alertId) {
+      try {
+        const { getAuthenticatedClient } = await import('../api/agent/services/capital-auth.js');
+        const client = await getAuthenticatedClient(this.strapi, config.userId, config.environment);
+
+        const payload: any = {
+          epic: config.epic,
+          direction: llmResult.direction,
+          size: String(finalSize),
+          orderType: 'MARKET',
+          guaranteedStop: false,
+          forceOpen: true,
+        };
+        if (stopLoss > 0) payload.stopLevel = stopLoss;
+        if (takeProfit > 0) payload.profitLevel = takeProfit;
+
+        await client.post('/positions', payload);
+
+        // Ažuriraj alert na "executed"
+        await this.strapi.db.query('api::ai-monitor.ai-monitor').update({
+          where: { id: alertId },
+          data: { status: 'executed', executedAt: new Date() },
+        });
+
+        this.strapi.log.info(
+          `[AutoTrader] ✅ Trade EXECUTED: ${llmResult.direction} ${finalSize} ${config.pair} @ ${entryPrice}`
+        );
+
+        // Emituj engine log: trade executed
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase4',
+          status: 'trade_executed',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] ✅ ${llmResult.direction} ${finalSize} ${config.pair} @ ${entryPrice.toFixed(5)}`,
+          timestamp: Date.now(),
+        });
+
+        // Emituj trade:executed događaj (isto kao PriceEngine — za notifikacije)
+        this.emitSocketEvent('trade:executed', {
+          type: 'executed',
+          alertId,
+          userId: config.userId,
+          pair: config.pair,
+          direction: llmResult.direction,
+          size: finalSize,
+          entryPrice,
+          stopLoss,
+          takeProfit,
+          strategyName: config.strategyName,
+          confidence: llmResult.confidence,
+          timestamp: Date.now(),
+        });
+      } catch (err: any) {
+        this.strapi.log.error(`[AutoTrader] ❌ Execution failed: ${err.message}`);
+
+        // Emituj engine log: execution failed
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase4',
+          status: 'execution_failed',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] ❌ Execution failed for ${config.pair}: ${err.message}`,
+          timestamp: Date.now(),
+        });
+
+        if (alertId) {
+          await this.strapi.db.query('api::ai-monitor.ai-monitor').update({
+            where: { id: alertId },
+            data: { status: 'failed', reasoning: `[AUTO-TRADE] Execution error: ${err.message}` },
+          });
+        }
+      }
+    }
+  }
+
+  // ================================================
+  // INTERNAL: Load configs, subscribe to streams
+  // ================================================
+
+  /**
+   * Učitaj sve strategije sa autoTradeEnabled: true iz baze.
+   */
+  private async loadConfigs(): Promise<void> {
+    const users = await this.strapi.db.query('plugin::users-permissions.user').findMany({
+      where: { ai_monitor_enabled: true },
+    });
+
+    const newConfigs = new Map<string, AutoTradeConfig>();
+
+    for (const user of users) {
+      try {
+        const tradingPlan = user.trading_plan;
+        if (!tradingPlan?.strategies) continue;
+
+        // Pronađi prvu strategiju sa autoTradeEnabled: true (samo jedna po korisniku)
+        const activeStrategy = tradingPlan.strategies.find(
+          (s: any) => s.autoTradeEnabled === true && s.active !== false && s.title
+        );
+
+        if (!activeStrategy) continue;
+
+        // Odredi parove — SAMO iz strategije, NE iz ai_monitor_pairs
+        let pairs: string[] = [];
+        if (activeStrategy.pairs && activeStrategy.pairs.length > 0) {
+          pairs = activeStrategy.pairs;
+        }
+        if (pairs.length === 0) {
+          this.strapi.log.info(`[AutoTrader] ⏭️ Skipping strategy "${activeStrategy.title}" for user ${user.id}: no pairs defined in strategy`);
+          continue;
+        }
+
+        // Kreiraj poseban config za SVAKI par iz strategije
+        for (const pair of pairs) {
+          // Dinamički resolveEpic iz market-data.ts — koristi Capital.com API
+          // sa runtime cache-om. Podržava bilo koji par (XAU/USD → GOLD, itd.)
+          const epic = await resolveEpicDynamic(this.strapi, user.id, pair, user.account_type || 'demo');
+          if (!epic) {
+            this.strapi.log.warn(`[AutoTrader] ⚠️ Could not resolve EPIC for pair "${pair}", skipping`);
+            continue;
+          }
+
+          const timeframe = activeStrategy.timeframe || user.ai_monitor_timeframe || '15m';
+
+          // Uzmi risk percent i daily limit iz Trading Settings
+          const riskPercent = typeof user.risk_percent === 'number' ? user.risk_percent : 1.0;
+          const maxDailyTrades = typeof user.ai_trader_max_daily_trades === 'number' ? user.ai_trader_max_daily_trades : 0;
+
+          const key = `${user.id}:${activeStrategy.id}:${pair}`;
+          const config: AutoTradeConfig = {
+            userId: user.id,
+            strategyId: activeStrategy.id,
+            strategyName: activeStrategy.title,
+            strategyDescription: activeStrategy.description || undefined,
+            style: activeStrategy.style || undefined,
+            pair,
+            epic,
+            timeframe,
+            environment: user.account_type || 'demo',
+            riskPercent,
+            maxDailyTrades: maxDailyTrades > 0 ? maxDailyTrades : Infinity,
+            riskRewardRatio: activeStrategy.riskRewardRatio || undefined,
+          };
+
+          newConfigs.set(key, config);
+
+          // Inicijalizuj state ako ne postoji
+          if (!this.states.has(key)) {
+            this.states.set(key, {
+              active: true,
+              lastLLMCheck: 0,
+              lastTradeAt: 0,
+              todayTradeCount: 0,
+              lastCandle: null,
+              lastZoneCheck: 0,
+              lastZoneCount: 0,
+              lastInZone: false,
+            });
+          }
+        }
+      } catch (err: any) {
+        this.strapi.log.warn(`[AutoTrader] Error loading user ${user.id}: ${err.message}`);
+      }
+    }
+
+    // Ukloni konfiguracije koje više nisu aktivne
+    for (const key of this.configs.keys()) {
+      if (!newConfigs.has(key)) {
+        this.states.delete(key);
+      }
+    }
+
+    this.configs = newConfigs;
+  }
+
+  /**
+   * Subscribe na WebSocket stream za sve EPIC-ove koje pratimo
+   * i registruj se za tickove preko addOnTickListener.
+   */
+  private async subscribeToStreams(): Promise<void> {
+    const { getCapitalStream } = await import('./capital-stream.js');
+    const stream = getCapitalStream();
+    if (!stream) {
+      this.strapi.log.warn('[AutoTrader] CapitalStream not available - will not receive real-time ticks');
+      return;
+    }
+
+    // Ukloni prethodni tick listener ako postoji (sprečava duple listener-e)
+    if (this.removeTickListener) {
+      this.removeTickListener();
+      this.removeTickListener = null;
+    }
+
+    // Registruj se kao extra tick listener
+    // Ovo osigurava da Auto-Trader dobija iste tickove kao PriceEngine
+    this.removeTickListener = stream.addOnTickListener(async (tick) => {
+      await this.processTick(tick);
+    });
+
+    // Subscribe na sve EPIC-ove
+    for (const config of this.configs.values()) {
+      stream.subscribe(config.epic);
+      this.strapi.log.info(`[AutoTrader] 📡 Subscribed to ${config.epic} for auto-trade`);
+    }
+  }
+
+  /**
+   * Subscribe na jedan EPIC (koristi se nakon refresh-a).
+   */
+  private async subscribeEpic(epic: string): Promise<void> {
+    const { getCapitalStream } = await import('./capital-stream.js');
+    const stream = getCapitalStream();
+    if (stream) {
+      stream.subscribe(epic);
+      this.strapi.log.info(`[AutoTrader] 📡 Subscribed to ${epic}`);
+    }
+  }
+
+  /**
+   * Unsubscribe sa jednog EPIC-a (koristi se nakon refresh-a kad se promeni par).
+   */
+  private async unsubscribeEpic(epic: string): Promise<void> {
+    const { getCapitalStream } = await import('./capital-stream.js');
+    const stream = getCapitalStream();
+    if (stream) {
+      stream.unsubscribe(epic);
+      this.strapi.log.info(`[AutoTrader] 📡 Unsubscribed from ${epic}`);
+    }
+  }
+
+  /**
+   * Unsubscribe sa svih EPIC-ova i ukloni tick listener (koristi se u stop()).
+   */
+  private async unsubscribeAllFromStreams(): Promise<void> {
+    const { getCapitalStream } = await import('./capital-stream.js');
+    const stream = getCapitalStream();
+    if (stream) {
+      for (const config of this.configs.values()) {
+        stream.unsubscribe(config.epic);
+      }
+      this.strapi.log.info(`[AutoTrader] 📡 Unsubscribed from all (${this.configs.size}) EPICs`);
+    }
+  }
+
+  // ================================================
+  // UTILITY
+  // ================================================
+
+  /**
+   * Emituj Socket.io event prema frontendu.
+   * Radi identično kao PriceEngine.emitSocketEvent.
+   */
+  private emitSocketEvent(eventName: string, data: any): void {
+    try {
+      const io = (this.strapi as any).io;
+      if (!io) return;
+
+      // Dodaj source='auto-trader' da frontend može da razlikuje
+      const enriched = { ...data, source: 'auto-trader' };
+
+      if (data.userId && data.userId > 0) {
+        io.to(`user:${data.userId}`).emit(eventName, enriched);
+      } else {
+        io.emit(eventName, enriched);
+      }
+    } catch {
+      // Socket.io nije dostupan
+    }
+  }
+
+  private resetDailyCounterIfNeeded(state: AutoTradeState): void {
+    const now = new Date();
+    const lastTradeDate = new Date(state.lastTradeAt);
+    if (now.getDate() !== lastTradeDate.getDate() ||
+        now.getMonth() !== lastTradeDate.getMonth() ||
+        now.getFullYear() !== lastTradeDate.getFullYear()) {
+      state.todayTradeCount = 0;
+    }
+  }
+
+}
+
+// ================================================
+// SINGLETON INSTANCA
+// ================================================
+
+let instance: AutoTrader | null = null;
+
+/**
+ * Inicijalizuj Auto-Trader (poziva se iz index.ts bootstrap).
+ */
+export async function initializeAutoTrader(strapi: any): Promise<AutoTrader> {
+  if (instance) {
+    strapi.log.warn('[AutoTrader] Already initialized, stopping old instance...');
+    await instance.stop();
+  }
+
+  instance = new AutoTrader(strapi);
+  await instance.start();
+
+  // Sačuvaj instancu u strapi za pristup iz drugih servisa
+  (strapi as any).autoTrader = instance;
+
+  return instance;
+}
+
+/**
+ * Dobavi instancu Auto-Trader-a.
+ */
+export function getAutoTrader(): AutoTrader | null {
+  return instance;
+}
+
+/**
+ * Safe helper za dohvatanje market context-a.
+ * Vraća null ako dohvatanje ne uspe (umesto da baca grešku).
+ */
+async function getMarketContextSafe(strapi: any, config: AutoTradeConfig): Promise<any | null> {
+  try {
+    const { getMarketContext } = await import('../api/agent/services/market-data.js');
+    return await getMarketContext(
+      strapi,
+      config.userId,
+      config.pair,
+      config.timeframe as any,
+      config.environment
+    );
+  } catch {
+    return null;
+  }
+}

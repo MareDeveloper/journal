@@ -75,6 +75,8 @@ export interface ActiveZone {
   aiLastAnalyzed?: number;
   /** Pouzdanost zone (0-100) od strane LLM-a */
   confidenceScore?: number;
+  /** Da li je auto-trade uključen za ovu strategiju (samo jedna može biti aktivna) */
+  autoTradeEnabled?: boolean;
 }
 
 /**
@@ -114,6 +116,11 @@ export interface StrategyRaw {
    * Korisnik mora eksplicitno da uključi (opt-in).
    */
   autoUpdateZones?: boolean;
+  /**
+   * Da li je auto-trade uključen za ovu strategiju.
+   * Samo jedna strategija može imati ovo uključeno istovremeno.
+   */
+  autoTradeEnabled?: boolean;
   /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.
@@ -439,6 +446,7 @@ function parseStrategy(
         autoExecute,
         riskPercent,
         active: true,
+        autoTradeEnabled: strategy.autoTradeEnabled === true,
         // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
         ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
       });

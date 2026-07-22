@@ -62,9 +62,9 @@ export default {
       const ownerEmail = process.env.JOURNAL_USER_EMAIL;
       const isOwner = ownerEmail ? dbUser.email === ownerEmail : false;
 
-      // Check if user has AI Trader access (owner always has access)
-      let hasAiTraderAccess = isOwner;
-      if (!hasAiTraderAccess && ownerEmail) {
+      // Check if user has AI Trader access (i owner mora biti u listi)
+      let hasAiTraderAccess = false;
+      if (ownerEmail) {
         try {
           const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
             where: { email: ownerEmail },
@@ -79,12 +79,30 @@ export default {
         }
       }
 
+      // Check if user has Auto-Trade access (i owner mora biti u listi)
+      let hasAutoTradeAccess = false;
+      if (ownerEmail) {
+        try {
+          const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+            where: { email: ownerEmail },
+          });
+          if (ownerUser) {
+            const rawAccess = ownerUser.ai_auto_trade_users;
+            const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
+            hasAutoTradeAccess = accessUsers.includes(numericId);
+          }
+        } catch (e) {
+          // Default to false on error
+        }
+      }
+
       return {
         ...safeUser,
         hasApiKey: !!dbUser.ai_api_key,
         hasAiApiKey: !!dbUser.ai_api_key,
         isOwner,
         hasAiTraderAccess,
+        hasAutoTradeAccess,
         role: dbUser.role ? {
           id: dbUser.role.id,
           name: dbUser.role.name,
@@ -439,6 +457,85 @@ export default {
       };
     } catch (error) {
       strapi.log.error('Failed to toggle AI Trader access:', error);
+      return ctx.badRequest(error.message);
+    }
+  },
+
+  /**
+   * POST /user-settings/toggle-auto-trade-access
+   * Toggle Auto-Trade approved permission for a user.
+   * Body: { userId: number, allow: boolean }
+   * The owner's user record stores an array of user IDs that are allowed
+   * to enable auto-trade on their strategies.
+   */
+  async toggleAutoTradeAccess(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in');
+    }
+
+    const { userId: targetUserId, allow } = ctx.request.body;
+
+    if (!targetUserId || allow === undefined) {
+      return ctx.badRequest('Missing required fields: userId, allow');
+    }
+
+    try {
+      let numericId;
+      if (typeof user.id === 'number') {
+        numericId = user.id;
+      } else if (typeof user.id === 'string' && /^[0-9]+$/.test(user.id)) {
+        numericId = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id }
+        });
+        if (!userByDocId) return ctx.notFound('User not found');
+        numericId = userByDocId.id;
+      }
+
+      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: numericId },
+      });
+
+      if (!dbUser) {
+        return ctx.notFound('Authenticated user not found');
+      }
+
+      const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+      if (!ownerEmail || dbUser.email !== ownerEmail) {
+        return ctx.forbidden('Only the app owner can manage Auto-Trade access');
+      }
+
+      const rawAccess = dbUser.ai_auto_trade_users;
+      const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
+
+      const targetId = Number(targetUserId);
+
+      let updatedList;
+      if (allow) {
+        if (!accessUsers.includes(targetId)) {
+          updatedList = [...accessUsers, targetId];
+        } else {
+          updatedList = accessUsers;
+        }
+      } else {
+        updatedList = accessUsers.filter(id => id !== targetId);
+      }
+
+      await strapi.db.query('plugin::users-permissions.user').update({
+        where: { id: numericId },
+        data: { ai_auto_trade_users: updatedList },
+      });
+
+      strapi.log.info('[UserSettings] Auto-Trade access ' + (allow ? 'granted' : 'revoked') + ' for user ' + targetUserId + ' by owner (' + ownerEmail + ')');
+
+      return {
+        ok: true,
+        autoTradeUsers: updatedList,
+      };
+    } catch (error) {
+      strapi.log.error('Failed to toggle Auto-Trade access:', error);
       return ctx.badRequest(error.message);
     }
   },
