@@ -202,6 +202,21 @@ export default {
         strapi.log.warn(`[TradingPlan] Background zone refresh failed: ${err.message}`);
       });
 
+      // ============================================
+      // OSVEŽI AUTO-TRADER KONFIGURACIJE (fire-and-forget)
+      // ============================================
+      try {
+        const { getAutoTrader } = require('../../../services/auto-trader');
+        const autoTrader = getAutoTrader();
+        if (autoTrader) {
+          autoTrader.refresh().catch((err: any) => {
+            strapi.log.warn(`[TradingPlan] Auto-Trader refresh failed: ${err.message}`);
+          });
+        }
+      } catch {
+        // auto-trader service nije dostupan
+      }
+
       return {
         ok: true,
         message: 'Trading plan saved successfully',
