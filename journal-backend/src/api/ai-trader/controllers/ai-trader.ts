@@ -85,12 +85,21 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
-      // Check AI Trader access
-      if (!(await hasAiTraderAccess(strapi, userId))) {
-        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      // Proveri da li korisnik ima AI Trader ili Auto-Trade access
+      const aiAccess = await hasAiTraderAccess(strapi, userId);
+      const autoAccess = await hasAutoTradeAccess(strapi, userId);
+      if (!aiAccess && !autoAccess) {
+        return ctx.forbidden('You do not have AI Trader or Auto-Trade access. Contact the app owner.');
       }
 
-      const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
+      // Ako environment nije validan, koristi default iz user profila
+      let environment = ctx.query.environment;
+      if (environment !== 'real' && environment !== 'demo') {
+        const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: userId },
+        });
+        environment = dbUser?.ai_trader_environment || 'demo';
+      }
 
       const info = await getAccountInfo(strapi, userId, environment);
       return { data: info };
@@ -122,9 +131,11 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
-      // Check AI Trader access
-      if (!(await hasAiTraderAccess(strapi, userId))) {
-        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      // Proveri da li korisnik ima AI Trader ili Auto-Trade access
+      const aiAccess = await hasAiTraderAccess(strapi, userId);
+      const autoAccess = await hasAutoTradeAccess(strapi, userId);
+      if (!aiAccess && !autoAccess) {
+        return ctx.forbidden('You do not have AI Trader or Auto-Trade access. Contact the app owner.');
       }
 
       const { pair, direction, size, entryPrice, stopLoss, takeProfit, environment } = ctx.request.body;
@@ -218,12 +229,21 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
-      // Check AI Trader access
-      if (!(await hasAiTraderAccess(strapi, userId))) {
-        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      // Proveri da li korisnik ima AI Trader ili Auto-Trade access
+      const aiAccess = await hasAiTraderAccess(strapi, userId);
+      const autoAccess = await hasAutoTradeAccess(strapi, userId);
+      if (!aiAccess && !autoAccess) {
+        return ctx.forbidden('You do not have AI Trader or Auto-Trade access. Contact the app owner.');
       }
 
-      const environment = ctx.query.environment === 'real' ? 'real' : 'demo';
+      // Ako environment nije validan, koristi default iz user profila
+      let environment = ctx.query.environment;
+      if (environment !== 'real' && environment !== 'demo') {
+        const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: userId },
+        });
+        environment = dbUser?.ai_trader_environment || 'demo';
+      }
 
       const openPositions = await getOpenPositions(strapi, userId, environment);
       return { data: openPositions };
@@ -253,9 +273,11 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
-      // Check AI Trader access
-      if (!(await hasAiTraderAccess(strapi, userId))) {
-        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      // Proveri da li korisnik ima AI Trader ili Auto-Trade access
+      const aiAccess = await hasAiTraderAccess(strapi, userId);
+      const autoAccess = await hasAutoTradeAccess(strapi, userId);
+      if (!aiAccess && !autoAccess) {
+        return ctx.forbidden('You do not have AI Trader or Auto-Trade access. Contact the app owner.');
       }
 
       const { positionId } = ctx.params;
@@ -398,9 +420,11 @@ export default ({ strapi }) => ({
     try {
       const userId = await resolveUserId(strapi, user);
 
-      // Check AI Trader access
-      if (!(await hasAiTraderAccess(strapi, userId))) {
-        return ctx.forbidden('You do not have AI Trader access. Contact the app owner.');
+      // Proveri da li korisnik ima AI Trader ili Auto-Trade access
+      const aiAccess = await hasAiTraderAccess(strapi, userId);
+      const autoAccess = await hasAutoTradeAccess(strapi, userId);
+      if (!aiAccess && !autoAccess) {
+        return ctx.forbidden('You do not have AI Trader or Auto-Trade access. Contact the app owner.');
       }
 
       const { positionId } = ctx.params;

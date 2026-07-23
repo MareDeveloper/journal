@@ -253,10 +253,16 @@
                             <p class="setting-label">Enable Monitoring</p>
                             <p class="setting-desc">When enabled, the AI will periodically check your selected pairs for setups and notify you.</p>
                         </div>
-                        <label class="toggle-switch">
-                            <input type="checkbox" [(ngModel)]="monitorSettings.enabled">
-                            <span class="slider"></span>
-                        </label>
+                        <div class="setting-control">
+                            <label class="toggle-switch" [class.toggle-disabled]="!hasCapitalCredentials">
+                                <input type="checkbox" [(ngModel)]="monitorSettings.enabled" 
+                                       [disabled]="!hasCapitalCredentials">
+                                <span class="slider"></span>
+                            </label>
+                            <p class="setting-warning" *ngIf="!hasCapitalCredentials">
+                                ⚠ Configure Capital.com API credentials in Broker Settings first
+                            </p>
+                        </div>
                     </div>
 
                     <ng-container *ngIf="monitorSettings.enabled">

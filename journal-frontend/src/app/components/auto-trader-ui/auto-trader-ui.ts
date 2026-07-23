@@ -202,10 +202,20 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     }
   }
 
+  /** Vraća validan environment string ('demo' ili 'real'), nikad null/undefined */
+  private getValidEnvironment(): 'demo' | 'real' {
+    return this.settings.environment === 'real' ? 'real' : 'demo';
+  }
+
   loadUserSettings() {
     this.authService.getCurrentUser().subscribe({
       next: (user) => {
-        if (user.ai_trader_environment !== undefined) this.settings.environment = user.ai_trader_environment;
+        // Osiguraj da environment bude validan string, čak i ako je null iz baze
+        if (user.ai_trader_environment === 'real') {
+          this.settings.environment = 'real';
+        } else {
+          this.settings.environment = 'demo'; // fallback
+        }
         if (user.ai_trader_risk_percent !== undefined) this.settings.riskPercent = user.ai_trader_risk_percent;
         if (user.ai_trader_max_daily_trades !== undefined) this.settings.maxDailyTrades = user.ai_trader_max_daily_trades;
         this.loadAccountInfo();
@@ -236,7 +246,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   loadAccountInfo() {
     this.loadingAccount = true;
     this.accountError = '';
-    this.aiTraderService.getAccountInfo(this.settings.environment).subscribe({
+    this.aiTraderService.getAccountInfo(this.getValidEnvironment()).subscribe({
       next: (response) => {
         this.accountInfo = response.data;
         this.loadingAccount = false;
@@ -267,7 +277,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
 
   loadOpenPositions() {
     this.loadingPositions = true;
-    this.aiTraderService.getOpenPositions(this.settings.environment).subscribe({
+    this.aiTraderService.getOpenPositions(this.getValidEnvironment()).subscribe({
       next: (response) => {
         this.openPositions = response.data || [];
         this.loadingPositions = false;
@@ -282,7 +292,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
 
   closeOpenPosition(positionId: string) {
     if (!confirm('Close this position?')) return;
-    this.aiTraderService.closePosition(positionId, this.settings.environment).subscribe({
+    this.aiTraderService.closePosition(positionId, this.getValidEnvironment()).subscribe({
       next: (response) => {
         if (response.data.status === 'CLOSED') {
           const logEntry = this.tradeLog.find(l => l.positionId === positionId);
