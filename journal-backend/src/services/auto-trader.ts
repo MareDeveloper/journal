@@ -275,47 +275,6 @@ export class AutoTrader {
     config: AutoTradeConfig,
     state: AutoTradeState
   ): Promise<void> {
-    // ================================================
-    // HARD LIMIT: Proveri otvorene pozicije pre bilo čega drugog
-    // ================================================
-    // Ako već postoji otvorena pozicija na ovom paru (ili bilo kom paru
-    // na nalogu), blokiramo dalju analizu dok se pozicija ne zatvori.
-    // Ovo je apsolutni prioritet - štiti od duplih trejdova i
-    // Capital.com verifikacionih zahteva.
-    try {
-      const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
-      const openPositions = await getOpenPositions(this.strapi, config.userId, config.environment);
-      
-      if (openPositions.length > 0) {
-        // Proveri da li postoji pozicija na ovom paru
-        const positionOnThisPair = openPositions.find(
-          (pos: any) => pos.pair?.toLowerCase() === config.pair?.toLowerCase() ||
-                        pos.pair?.replace('/', '')?.toLowerCase() === config.epic?.toLowerCase()
-        );
-
-        if (positionOnThisPair) {
-          // Emituj log: čekamo da se pozicija zatvori
-          this.emitSocketEvent('price-engine:log', {
-            userId: config.userId,
-            phase: 'phase0',
-            status: 'position_open',
-            pair: config.pair,
-            timeframe: config.timeframe,
-            message: `[Auto] ⏸️ ${config.pair}: Open position detected (${positionOnThisPair.direction} ${positionOnThisPair.size}) - waiting for close before analyzing`,
-            timestamp: Date.now(),
-          });
-          return;
-        }
-      }
-    } catch (err: any) {
-      // Ako API poziv ne uspe (npr. network error), nastavi sa analizom
-      // jer je bolje probati trade nego propustiti priliku zbog greške
-      this.strapi.log.warn(`[AutoTrader] ⚠️ Failed to check open positions for ${config.pair}: ${err.message}`);
-    }
-    // ================================================
-    // KRAJ HARD LIMIT
-    // ================================================
-
     // Skip ako je market zatvoren (weekend/holiday)
     try {
       const { getMarketStatus } = await import('../api/agent/services/market-hours.js');
@@ -428,6 +387,41 @@ export class AutoTrader {
       message: `[Auto] Asking AI to confirm ${matchedZone.direction} setup for ${config.pair}...`,
       timestamp: Date.now(),
     });
+
+    // ============================================
+    // HARD LIMIT: Proveri otvorene pozicije pre LLM poziva
+    // ============================================
+    // Ako već postoji otvorena pozicija na ovom paru, preskačemo LLM
+    // i čekamo da se pozicija zatvori.
+    try {
+      const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
+      const openPositions = await getOpenPositions(this.strapi, config.userId, config.environment);
+
+      if (openPositions.length > 0) {
+        const positionOnThisPair = openPositions.find(
+          (pos: any) => pos.pair?.toLowerCase() === config.pair?.toLowerCase() ||
+                        pos.pair?.replace('/', '')?.toLowerCase() === config.epic?.toLowerCase()
+        );
+
+        if (positionOnThisPair) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: config.userId,
+            phase: 'phase3',
+            status: 'skipped_position_open',
+            pair: config.pair,
+            timeframe: config.timeframe,
+            message: `[Auto] ⏸️ ${config.pair}: Open position detected - waiting for close`,
+            timestamp: Date.now(),
+          });
+          return;
+        }
+      }
+    } catch (err: any) {
+      this.strapi.log.warn(`[AutoTrader] ⚠️ Failed to check open positions: ${err.message}`);
+    }
+    // ============================================
+    // KRAJ HARD LIMIT
+    // ============================================
 
     // Sveže dohvati sveće za LLM kontekst
     state.lastLLMCheck = Date.now();
