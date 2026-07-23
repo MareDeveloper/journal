@@ -339,12 +339,20 @@ export class AiTrader implements OnInit, OnDestroy {
     });
   }
 
+  /** Vraća validan environment string ('demo' ili 'real'), nikad null/undefined */
+  private getValidEnvironment(): 'demo' | 'real' {
+    return this.settings.environment === 'real' ? 'real' : 'demo';
+  }
+
   loadUserSettings() {
     // Load user settings first, then fetch account info with correct environment
     this.authService.getCurrentUser().subscribe({
       next: (user) => {
-        if (user.ai_trader_environment !== undefined) {
-          this.settings.environment = user.ai_trader_environment;
+        // Osiguraj da environment bude validan string, čak i ako je null iz baze
+        if (user.ai_trader_environment === 'real') {
+          this.settings.environment = 'real';
+        } else {
+          this.settings.environment = 'demo'; // fallback
         }
         if (user.ai_trader_risk_percent !== undefined) {
           this.settings.riskPercent = user.ai_trader_risk_percent;
@@ -401,7 +409,7 @@ export class AiTrader implements OnInit, OnDestroy {
     this.loadingAccount = true;
     this.accountError = '';
 
-    this.aiTraderService.getAccountInfo(this.settings.environment).subscribe({
+    this.aiTraderService.getAccountInfo(this.getValidEnvironment()).subscribe({
       next: (response) => {
         this.accountInfo = response.data;
         this.loadingAccount = false;
@@ -796,7 +804,7 @@ export class AiTrader implements OnInit, OnDestroy {
       entryPrice, // <-- send entry price for journal
       stopLoss: this.editableStopLoss,
       takeProfit: this.editableTakeProfit,
-      environment: this.settings.environment,
+      environment: this.getValidEnvironment(),
     };
 
     this.aiTraderService.executeTrade(request).subscribe({
@@ -863,7 +871,7 @@ export class AiTrader implements OnInit, OnDestroy {
   loadOpenPositions() {
     this.loadingPositions = true;
 
-    this.aiTraderService.getOpenPositions(this.settings.environment).subscribe({
+    this.aiTraderService.getOpenPositions(this.getValidEnvironment()).subscribe({
       next: (response) => {
         this.openPositions = response.data || [];
         this.loadingPositions = false;
@@ -879,7 +887,7 @@ export class AiTrader implements OnInit, OnDestroy {
   closeOpenPosition(positionId: string) {
     if (!confirm('Close this position?')) return;
 
-    this.aiTraderService.closePosition(positionId, this.settings.environment).subscribe({
+    this.aiTraderService.closePosition(positionId, this.getValidEnvironment()).subscribe({
       next: (response) => {
         if (response.data.status === 'CLOSED') {
           // Update log

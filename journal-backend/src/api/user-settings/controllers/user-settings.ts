@@ -100,6 +100,7 @@ export default {
         ...safeUser,
         hasApiKey: !!dbUser.ai_api_key,
         hasAiApiKey: !!dbUser.ai_api_key,
+        hasCapitalCredentials: dbUser.trading_provider === 'Capital' && !!dbUser.api_key && !!dbUser.api_identifier && !!dbUser.api_password,
         isOwner,
         hasAiTraderAccess,
         hasAutoTradeAccess,

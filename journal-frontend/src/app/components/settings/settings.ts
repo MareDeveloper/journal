@@ -37,6 +37,8 @@ export class Settings implements OnInit {
   ai_api_key: string = '';
   /** Whether user has an API key stored (backend returns hasApiKey) */
   hasAiApiKey: boolean = false;
+  /** Whether user has valid Capital.com API credentials configured */
+  hasCapitalCredentials: boolean = false;
   /** Static placeholder - no getter to avoid ExpressionChangedAfterItHasBeenCheckedError */
   aiApiKeyPlaceholder: string = 'Enter your Gemini or DeepSeek API Key';
 
@@ -162,6 +164,7 @@ export class Settings implements OnInit {
         this.account_type = user.account_type || 'all';
         this.ai_provider = user.ai_provider || 'gemini';
         this.hasAiApiKey = user.hasApiKey || false;
+        this.hasCapitalCredentials = user.hasCapitalCredentials || false;
 
         // Load AI Trader settings
         if (user.ai_trader_risk_percent !== undefined) {

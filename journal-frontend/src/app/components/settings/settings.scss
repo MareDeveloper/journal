@@ -355,6 +355,32 @@
     transform: translateX(20px);
 }
 
+/* Disabled toggle state (when Capital API credentials are missing) */
+.toggle-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+
+  .slider {
+    cursor: not-allowed !important;
+  }
+}
+
+/* Setting control wrapper (toggle + warning, vertically stacked) */
+.setting-control {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.35rem;
+}
+
+.setting-warning {
+  font-size: 0.75rem;
+  color: var(--danger-color, #e74c3c);
+  margin: 0;
+  line-height: 1.3;
+  text-align: right;
+}
+
 /* Slider control (range) */
 .slider-control {
     width: 100%;

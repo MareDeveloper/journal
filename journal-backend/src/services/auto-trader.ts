@@ -264,13 +264,6 @@ export class AutoTrader {
         });
         this.lastBrokenLogged.set(`hb:${key}`, Date.now());
       }
-      if (now - state.lastLLMCheck < this.LLM_COOLDOWN_MS) continue;
-
-      try {
-        await this.checkSetup(config, state);
-      } catch (err: any) {
-        this.strapi.log.warn(`[AutoTrader] Error checking setup for ${key}: ${err.message}`);
-      }
     }
   }
 
@@ -454,6 +447,15 @@ export class AutoTrader {
       entryZoneMax: matchedZone.max,
       timestamp: Date.now(),
     });
+
+    // Proveri daily limit PRE izvršenja trejda (dodatna sigurnosna provera)
+    if (state.todayTradeCount >= config.maxDailyTrades) {
+      this.strapi.log.warn(
+        `[AutoTrader] ⏭️ SKIPPING trade execution for ${config.pair}: ` +
+        `daily limit reached (${state.todayTradeCount}/${config.maxDailyTrades})`
+      );
+      return;
+    }
 
     // Izvrši trade
     await this.executeTrade(config, llmResult, matchedZone, marketCtx);
@@ -1036,7 +1038,7 @@ Respond with JSON only.`;
           const timeframe = activeStrategy.timeframe || user.ai_monitor_timeframe || '15m';
 
           // Uzmi risk percent i daily limit iz Trading Settings
-          const riskPercent = typeof user.risk_percent === 'number' ? user.risk_percent : 1.0;
+          const riskPercent = typeof user.ai_trader_risk_percent === 'number' ? user.ai_trader_risk_percent : 1.0;
           const maxDailyTrades = typeof user.ai_trader_max_daily_trades === 'number' ? user.ai_trader_max_daily_trades : 0;
 
           const key = `${user.id}:${activeStrategy.id}:${pair}`;
