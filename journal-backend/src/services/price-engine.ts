@@ -993,6 +993,43 @@ export class PriceEngine {
         });
       }
 
+      // ============================================
+      // HARD LIMIT: Proveri otvorene pozicije pre LLM poziva
+      // ============================================
+      try {
+        const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
+        const openPositions = await getOpenPositions(this.strapi, zone.userId, zone.environment);
+
+        if (openPositions.length > 0) {
+          const positionOnThisPair = openPositions.find(
+            (pos: any) => pos.pair?.toLowerCase() === zone.pair?.toLowerCase() ||
+                          pos.pair?.replace('/', '')?.toLowerCase() === zone.epic?.toLowerCase()
+          );
+
+          if (positionOnThisPair) {
+            this.strapi.log.info(`[PriceEngine] ⏸️ ${zone.pair}: Open position detected (${positionOnThisPair.direction} ${positionOnThisPair.size}) - skipping LLM`);
+
+            if (zone.userId) {
+              this.emitSocketEvent('price-engine:log', {
+                userId: zone.userId,
+                phase: 'phase3',
+                status: 'skipped_position_open',
+                pair: zone.pair,
+                timeframe: zone.timeframe,
+                message: `⏸️ ${zone.pair}: Open position detected - waiting for close`,
+                timestamp: Date.now(),
+              });
+            }
+            continue;
+          }
+        }
+      } catch (err: any) {
+        this.strapi.log.warn(`[PriceEngine] ⚠️ Failed to check open positions: ${err.message}`);
+      }
+      // ============================================
+      // KRAJ HARD LIMIT
+      // ============================================
+
       const llmResult = await this.callLLMForConfirmation(
         zone, candleEvent
       );
@@ -1110,6 +1147,43 @@ export class PriceEngine {
         }
         // ============================================
         // KRAJ DAILY TRADE LIMIT CHECK
+        // ============================================
+
+        // ============================================
+        // HARD LIMIT: Ponovo proveri otvorene pozicije pre egzekucije
+        // ============================================
+        // Iako smo već proverili pre LLM poziva, pozicija se mogla
+        // otvoriti u međuvremenu (dok je LLM analizirao).
+        try {
+          const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
+          const openPositionsCheck = await getOpenPositions(this.strapi, zone.userId, zone.environment);
+
+          if (openPositionsCheck.length > 0) {
+            const positionOnThisPair = openPositionsCheck.find(
+              (pos: any) => pos.pair?.toLowerCase() === zone.pair?.toLowerCase() ||
+                            pos.pair?.replace('/', '')?.toLowerCase() === zone.epic?.toLowerCase()
+            );
+            if (positionOnThisPair) {
+              this.strapi.log.warn(`[PriceEngine] ⏭️ ABORTING trade for ${zone.pair}: position opened during LLM analysis`);
+              if (zone.userId) {
+                this.emitSocketEvent('price-engine:log', {
+                  userId: zone.userId,
+                  phase: 'phase4',
+                  status: 'aborted_position_open',
+                  pair: zone.pair,
+                  timeframe: zone.timeframe,
+                  message: `⏭️ Aborted ${zone.pair}: position opened during analysis`,
+                  timestamp: Date.now(),
+                });
+              }
+              continue;
+            }
+          }
+        } catch {
+          // Ignoruj - nastavi sa egzekucijom
+        }
+        // ============================================
+        // KRAJ HARD LIMIT
         // ============================================
 
         await this.executeTrade(
