@@ -73,7 +73,7 @@ export class AutoTrader {
   private states: Map<string, AutoTradeState> = new Map();
   private isRunning: boolean = false;
   private readonly LLM_COOLDOWN_MS = 5 * 60 * 1000; // 5 minuta
-  private readonly ZONE_CHECK_INTERVAL_MS = 30_000; // Provera zona svakih 30 sekundi (balans: brzina vs rate limit)
+  private readonly ZONE_CHECK_INTERVAL_MS = 2 * 60 * 1000; // Provera zona svakih 2 minuta — dovoljno često za 15m timeframe, smanjuje opterećenje API i LLM
 
   /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
   private circuitBreaker: SpreadCircuitBreaker | null = null;
