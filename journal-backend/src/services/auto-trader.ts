@@ -378,17 +378,6 @@ export class AutoTrader {
       timestamp: Date.now(),
     });
 
-    // Emituj engine log: LLM calling (Phase 3)
-    this.emitSocketEvent('price-engine:log', {
-      userId: config.userId,
-      phase: 'phase3',
-      status: 'llm_calling',
-      pair: config.pair,
-      timeframe: config.timeframe,
-      message: `[Auto] Asking AI to confirm ${matchedZone.direction} setup for ${config.pair}...`,
-      timestamp: Date.now(),
-    });
-
     // ============================================
     // HARD LIMIT: Proveri otvorene pozicije pre LLM poziva
     // ============================================
@@ -434,11 +423,21 @@ export class AutoTrader {
     // KRAJ HARD LIMIT
     // ============================================
 
+    // Emituj engine log: LLM calling (Phase 3) — sada smo sigurni da nema
+    // otvorene pozicije i da je candle promenjen
+    this.emitSocketEvent('price-engine:log', {
+      userId: config.userId,
+      phase: 'phase3',
+      status: 'llm_calling',
+      pair: config.pair,
+      timeframe: config.timeframe,
+      message: `[Auto] Asking AI to confirm ${matchedZone.direction} setup for ${config.pair}...`,
+      timestamp: Date.now(),
+    });
+
     // ============================================
     // CANDLE CHANGE CHECK — ne pozivaj LLM ako se sveća nije promenila
     // ============================================
-    // Ako je poslednji analizirani candle isti kao trenutni, LLM će dati
-    // isti odgovor. Preskačemo LLM poziv do sledeće zatvorene sveće.
     const currentCandleKey = `${lastCandle.open}-${lastCandle.close}-${lastCandle.timestamp}`;
     if (state.lastAnalyzedCandleKey === currentCandleKey) {
       this.emitSocketEvent('price-engine:log', {
