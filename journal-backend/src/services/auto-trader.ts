@@ -399,9 +399,19 @@ export class AutoTrader {
       const openPositions = await getOpenPositions(this.strapi, config.userId, config.environment);
 
       if (openPositions.length > 0) {
+        // Poredimo po EPIC-u (Capital-ov interni kod) jer je to jedinstven
+        // i isti je u config.epic i u position.epic.
+        // Poredimo i po instrumentName (npr. "Gold" → "XAU/USD") za svaki slučaj.
+        const epicLower = config.epic?.toLowerCase();
+        const pairLower = config.pair?.toLowerCase().replace('/', '');
         const positionOnThisPair = openPositions.find(
-          (pos: any) => pos.pair?.toLowerCase() === config.pair?.toLowerCase() ||
-                        pos.pair?.replace('/', '')?.toLowerCase() === config.epic?.toLowerCase()
+          (pos: any) => {
+            const posEpic = (pos.pair || '').toLowerCase();
+            return posEpic === epicLower || 
+                   posEpic === pairLower ||
+                   posEpic.includes(pairLower || '') ||
+                   (pairLower || '').includes(posEpic);
+          }
         );
 
         if (positionOnThisPair) {
@@ -826,9 +836,16 @@ ${checklistStr}
       const openPositions = await getOpenPositions(this.strapi, config.userId, config.environment);
       
       if (openPositions.length > 0) {
+        const epicLower = config.epic?.toLowerCase();
+        const pairLower = config.pair?.toLowerCase().replace('/', '');
         const positionOnThisPair = openPositions.find(
-          (pos: any) => pos.pair?.toLowerCase() === config.pair?.toLowerCase() ||
-                        pos.pair?.replace('/', '')?.toLowerCase() === config.epic?.toLowerCase()
+          (pos: any) => {
+            const posEpic = (pos.pair || '').toLowerCase();
+            return posEpic === epicLower || 
+                   posEpic === pairLower ||
+                   posEpic.includes(pairLower || '') ||
+                   (pairLower || '').includes(posEpic);
+          }
         );
 
         if (positionOnThisPair) {
