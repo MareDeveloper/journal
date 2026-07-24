@@ -707,28 +707,38 @@ IMPORTANT: Reject this setup if:
       `Zone ${i + 1}: ${z.min} - ${z.max} (${z.direction})`
     ).join('\n');
 
-    const systemPrompt = `You are a precise auto-trade confirmation AI.
-You analyze candle close data to confirm trade setups.
-You MUST check the projected Risk:Reward — only approve if RR >= 1.5.
-You MUST perform a multi-timeframe trend check — only approve if trends are aligned or rejection at a key level is justified.
+    const systemPrompt = `You are a precise auto-trade confirmation AI. You analyze candle close data to confirm trade setups.
 You ONLY respond with JSON. No markdown, no explanation.
+
+## ABSOLUTE RULES (must pass before checking strategy)
+These are HARD requirements — reject the setup if any of these fail:
+
+1. ✅ / ❌ TREND ALIGNMENT — HARD REQUIREMENT
+   - Is the primary timeframe trend aligned with the trade direction?
+   - Is the higher timeframe trend aligned with the trade direction? (If higher TF data is available)
+   - REJECT if BOTH primary AND higher TF are against the trade direction.
+   - If primary is aligned but higher TF is neutral → APPROVE (neutral is not against).
+   - If primary is aligned and higher TF is also aligned → STRONG APPROVE.
+
+2. ✅ / ❌ RISK:REWARD — HARD REQUIREMENT
+   - Reject if projected RR < 1:1.5.
+
+3. ✅ / ❌ POSITION SIZE SAFETY
+   - Reject if the calculated Stop Loss is wider than 2× the zone width (risk too large relative to setup).
+
+## TRADER'S STRATEGY & CHECKLIST
+After passing the absolute rules above, evaluate the trader's strategy and checklist below.
 
 Strategy: "${config.strategyName}"
 ${config.strategyDescription ? `Strategy description: ${config.strategyDescription}` : ''}
 Trading style: ${config.style || 'Not specified'}
-
-### MULTI-TIMEFRAME CHECKLIST (answer these in your reasoning):
-1. ✅ / ❌ Is the primary timeframe trend aligned with the trade direction?
-2. ✅ / ❌ Is the higher timeframe trend aligned with the trade direction? (If higher TF data is available)
-
-3. ✅ / ❌ If trends contradict, is the rejection at a key level strong enough to justify the trade?
 
 Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,
   "direction": "BUY" or "SELL" or null,
   "confidence": 0-100,
-  "reasoning": "brief explanation including RR assessment and multi-timeframe alignment"
+  "reasoning": "First state trend alignment (primary + higher TF), then RR assessment, then checklist evaluation. Example: 'Primary 15m bullish, 1H neutral → trend OK. RR 1:2.0 OK. Trader checklist: PA candle pending → rejected.'"
 }`;
 
     const userPrompt = `## MARKET DATA
@@ -743,7 +753,6 @@ High: ${lastCandle.high}
 Low: ${lastCandle.low}
 Close: ${lastCandle.close}
 Volume: ${lastCandle.volume || 'N/A'}
-${checklistStr}
 ${sltpPreviewStr}
 ## STRATEGY
 Title: ${config.strategyName}
@@ -751,13 +760,8 @@ ${config.strategyDescription ? `Description: ${config.strategyDescription}` : ''
 Style: ${config.style || 'Not specified'}
 Timeframe: ${config.timeframe}
 Pair: ${config.pair}
-
-## DECISION
-Is this a valid auto-trade setup? Check:
-  1. Multi-timeframe trend alignment (primary + higher TF)
-  2. Projected Risk:Reward (reject if RR < 1.5)
-  3. Entry zone quality (rejection strength at key level)
-Respond with JSON only.`;
+${checklistStr}
+`;
 
     try {
       const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
