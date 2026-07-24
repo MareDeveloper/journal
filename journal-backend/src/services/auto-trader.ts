@@ -46,6 +46,7 @@ interface AutoTradeState {
   lastZoneCheck: number;      // Timestamp poslednje provere zona
   lastZoneCount: number;      // Broj pronađenih zona na poslednjoj proveri
   lastInZone: boolean;        // Da li je cena bila u zoni na poslednjoj proveri
+  lastAnalyzedCandleKey: string | null; // Ključ poslednje analizirane sveće (sprečava duple LLM pozive za isti candle)
 }
 
 // ================================================
@@ -423,11 +424,36 @@ export class AutoTrader {
     // KRAJ HARD LIMIT
     // ============================================
 
+    // ============================================
+    // CANDLE CHANGE CHECK — ne pozivaj LLM ako se sveća nije promenila
+    // ============================================
+    // Ako je poslednji analizirani candle isti kao trenutni, LLM će dati
+    // isti odgovor. Preskačemo LLM poziv do sledeće zatvorene sveće.
+    const currentCandleKey = `${lastCandle.open}-${lastCandle.close}-${lastCandle.timestamp}`;
+    if (state.lastAnalyzedCandleKey === currentCandleKey) {
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'skipped_same_candle',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message: `[Auto] ⏭️ ${config.pair}: Same candle as last analysis - skipping LLM`,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    // ============================================
+    // KRAJ CANDLE CHANGE CHECK
+    // ============================================
+
     // Sveže dohvati sveće za LLM kontekst
     state.lastLLMCheck = Date.now();
 
     // Pozovi LLM za potvrdu
     const llmResult = await this.callLLMForConfirmation(config, lastCandle, zones, marketCtx);
+    
+    // Upamti koji candle smo analizirali (i za rejected i za confirmed)
+    state.lastAnalyzedCandleKey = currentCandleKey;
     if (!llmResult.setupValid) {
       // Emituj engine log: LLM rejected
       this.emitSocketEvent('price-engine:log', {
@@ -1149,6 +1175,7 @@ ${checklistStr}
               lastZoneCheck: 0,
               lastZoneCount: 0,
               lastInZone: false,
+              lastAnalyzedCandleKey: null,
             });
           }
         }
