@@ -73,8 +73,32 @@ export class AutoTrader {
   private configs: Map<string, AutoTradeConfig> = new Map(); // key: `${userId}:${strategyId}`
   private states: Map<string, AutoTradeState> = new Map();
   private isRunning: boolean = false;
-  private readonly LLM_COOLDOWN_MS = 5 * 60 * 1000; // 5 minuta
-  private readonly ZONE_CHECK_INTERVAL_MS = 2 * 60 * 1000; // Provera zona svakih 2 minuta — dovoljno često za 15m timeframe, smanjuje opterećenje API i LLM
+
+  /**
+   * Prilagodi intervale na osnovu timeframe-a strategije.
+   * Manji timeframe = češće provere, veći timeframe = ređe (štedi AI tokene).
+   */
+  private getZoneCheckInterval(timeframe: string): number {
+    const map: Record<string, number> = {
+      '5m': 3 * 60 * 1000,
+      '15m': 9 * 60 * 1000,
+      '1H': 15 * 60 * 1000,
+      '4H': 30 * 60 * 1000,
+      '1D': 60 * 60 * 1000,
+    };
+    return map[timeframe] || 5 * 60 * 1000;
+  }
+
+  private getLLMCooldown(timeframe: string): number {
+    const map: Record<string, number> = {
+      '5m': 3 * 60 * 1000,
+      '15m': 9 * 60 * 1000,
+      '1H': 30 * 60 * 1000,
+      '4H': 60 * 60 * 1000,
+      '1D': 120 * 60 * 1000, // 2 sata
+    };
+    return map[timeframe] || 15 * 60 * 1000;
+  }
 
   /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
   private circuitBreaker: SpreadCircuitBreaker | null = null;
@@ -232,13 +256,15 @@ export class AutoTrader {
       // Proveri daily limit
       if (state.todayTradeCount >= config.maxDailyTrades) continue;
 
-      // Provera zona na svakih ZONE_CHECK_INTERVAL_MS
+      // Provera zona — interval zavisi od timeframe-a
       const now = Date.now();
-      if (now - state.lastZoneCheck < this.ZONE_CHECK_INTERVAL_MS) continue;
+      const zoneInterval = this.getZoneCheckInterval(config.timeframe);
+      if (now - state.lastZoneCheck < zoneInterval) continue;
       state.lastZoneCheck = now;
 
-      // Proveri cooldown
-      if (now - state.lastLLMCheck < this.LLM_COOLDOWN_MS) continue;
+      // Proveri cooldown — zavisi od timeframe-a
+      const llmCooldown = this.getLLMCooldown(config.timeframe);
+      if (now - state.lastLLMCheck < llmCooldown) continue;
 
       try {
         await this.checkSetup(config, state);
@@ -246,9 +272,9 @@ export class AutoTrader {
         this.strapi.log.warn(`[AutoTrader] Error checking setup for ${key}: ${err.message}`);
       }
 
-      // Heartbeat log — jednom u 5 minuta, posle checkSetup (zna da li ima zona)
+      // Heartbeat log — prati interval cooldown-a za ovaj timeframe
       const lastHeartbeat = this.lastBrokenLogged.get(`hb:${key}`) || 0;
-      if (Date.now() - lastHeartbeat >= this.LLM_COOLDOWN_MS) {
+      if (Date.now() - lastHeartbeat >= llmCooldown) {
         const zoneStatus = state.lastInZone
           ? 'price IN zone ✅'
           : state.lastZoneCount > 0
@@ -379,6 +405,28 @@ export class AutoTrader {
     });
 
     // ============================================
+    // CANDLE CHANGE CHECK — ne pozivaj LLM ako se sveća nije promenila
+    // ============================================
+    // OVA PROVERA MORA DA BUDE PRE HARD LIMIT-a (provere open positions)
+    // jer je jeftinija (ne zahteva API poziv ka Capital.com) i brža.
+    const currentCandleKey = `${lastCandle.open}-${lastCandle.close}-${lastCandle.timestamp}`;
+    if (state.lastAnalyzedCandleKey === currentCandleKey) {
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'skipped_same_candle',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message: `[Auto] ⏭️ ${config.pair}: Same candle as last analysis - skipping LLM`,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    // ============================================
+    // KRAJ CANDLE CHANGE CHECK
+    // ============================================
+
+    // ============================================
     // HARD LIMIT: Proveri otvorene pozicije pre LLM poziva
     // ============================================
     // Ako već postoji otvorena pozicija na ovom paru, preskačemo LLM
@@ -434,26 +482,6 @@ export class AutoTrader {
       message: `[Auto] Asking AI to confirm ${matchedZone.direction} setup for ${config.pair}...`,
       timestamp: Date.now(),
     });
-
-    // ============================================
-    // CANDLE CHANGE CHECK — ne pozivaj LLM ako se sveća nije promenila
-    // ============================================
-    const currentCandleKey = `${lastCandle.open}-${lastCandle.close}-${lastCandle.timestamp}`;
-    if (state.lastAnalyzedCandleKey === currentCandleKey) {
-      this.emitSocketEvent('price-engine:log', {
-        userId: config.userId,
-        phase: 'phase3',
-        status: 'skipped_same_candle',
-        pair: config.pair,
-        timeframe: config.timeframe,
-        message: `[Auto] ⏭️ ${config.pair}: Same candle as last analysis - skipping LLM`,
-        timestamp: Date.now(),
-      });
-      return;
-    }
-    // ============================================
-    // KRAJ CANDLE CHANGE CHECK
-    // ============================================
 
     // Sveže dohvati sveće za LLM kontekst
     state.lastLLMCheck = Date.now();
