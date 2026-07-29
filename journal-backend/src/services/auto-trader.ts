@@ -131,6 +131,15 @@ export class AutoTrader {
   /** Cleanup funkcija za tick listener (vraćena iz addOnTickListener) */
   private removeTickListener: (() => void) | null = null;
 
+  /**
+   * Watchdog timer — proverava da li Capital stream i dalje radi.
+   * Ako nema tick-ova duže od WATCHDOG_TIMEOUT_MS, restartuje stream.
+   */
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private lastTickTimestamp: number = 0;
+  private readonly WATCHDOG_INTERVAL_MS = 30 * 1000;  // Proverava svakih 30s
+  private readonly WATCHDOG_TIMEOUT_MS = 3 * 60 * 1000; // Smatra mrtvim ako nema tick-a 3 min
+
   constructor(strapi: any) {
     this.strapi = strapi;
   }
@@ -161,11 +170,41 @@ export class AutoTrader {
     // Subscribe na WebSocket tickove za sve aktuelne EPIC-ove
     await this.subscribeToStreams();
 
+    // ⚡ Pokreni watchdog timer — proverava da li Capital stream i dalje radi
+    this.startWatchdog();
+
     this.strapi.log.info(`[AutoTrader] ✅ Started with ${this.configs.size} active auto-trade configs`);
+  }
+
+  /**
+   * Watchdog: restartuje stream ako nema tick-ova duže od WATCHDOG_TIMEOUT_MS.
+   */
+  private startWatchdog(): void {
+    this.lastTickTimestamp = Date.now();
+    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.watchdogTimer = setInterval(() => {
+      const elapsed = Date.now() - this.lastTickTimestamp;
+      if (elapsed > this.WATCHDOG_TIMEOUT_MS) {
+        this.strapi.log.warn(
+          `[AutoTrader] ⚠️ Watchdog: no ticks for ${Math.round(elapsed / 1000)}s. Restarting stream subscription...`
+        );
+        this.subscribeToStreams().catch(err => {
+          this.strapi.log.error(`[AutoTrader] Watchdog restart failed: ${err.message}`);
+        });
+        this.lastTickTimestamp = Date.now();
+      }
+    }, this.WATCHDOG_INTERVAL_MS);
+    if (this.watchdogTimer) this.watchdogTimer.unref();
   }
 
   async stop(): Promise<void> {
     this.isRunning = false;
+
+    // Zaustavi watchdog timer
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
 
     // Ukloni tick listener
     if (this.removeTickListener) {
@@ -240,6 +279,9 @@ export class AutoTrader {
    */
   async processTick(tick: { epic: string; bid: number; ask: number; timestamp: number }): Promise<void> {
     if (!this.isRunning) return;
+
+    // ⚡ Watchdog: ažuriraj vreme poslednjeg tick-a
+    this.lastTickTimestamp = Date.now();
 
     const epic = tick.epic;
 
