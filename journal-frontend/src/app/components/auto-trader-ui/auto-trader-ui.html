@@ -51,6 +51,13 @@
               <span class="log-status-icon">
                 <i class="fa-solid" [ngClass]="getEngineLogStatusIcon(log)"></i>
               </span>
+              <!-- Zone details for heartbeat logs -->
+              <div class="log-zones" *ngIf="log.phase === 'heartbeat' && log.zones && log.zones.length > 0">
+                <span class="zone-chip" *ngFor="let z of log.zones"
+                      [ngClass]="z.direction === 'BUY' ? 'zone-buy' : 'zone-sell'">
+                  {{ z.direction }} {{ z.min | number:'1.1-1' }} - {{ z.max | number:'1.1-1' }}
+                </span>
+              </div>
             </div>
           </div>
         </div>

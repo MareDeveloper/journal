@@ -134,7 +134,7 @@ export class PriceEngine {
    * Key: `${userId}:${strategyId}`, Value: timestamp (ms)
    */
   private lastLLMCheck: Map<string, number> = new Map();
-  private readonly LLM_COOLDOWN_MS = 15 * 60 * 1000; // 15 minuta
+  private readonly LLM_COOLDOWN_MS = 60 * 1000; // 1 minut (bilo 15 min)
 
   /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
   public circuitBreaker: SpreadCircuitBreaker | null = null;
@@ -857,7 +857,7 @@ export class PriceEngine {
       // ============================================
       // FAZA 2: Da li se sveća zatvorila u zoni?
       // ============================================
-      const candleEvent = this.candleManager.processTick(
+      let candleEvent = this.candleManager.processTick(
         tick.epic, tick.bid, tick.ask, tick.timestamp,
         zone.timeframe, zone.entryZoneMin, zone.entryZoneMax
       );
@@ -889,7 +889,37 @@ export class PriceEngine {
           });
         }
       } else {
-        continue; // Sveća se nije zatvorila — čekamo sledeći tick
+        // ⚡ FAZA 2b — Intra-candle zone touch (ne čekamo zatvaranje sveće)
+        // Ako se sveća nije zatvorila, ali je cena u zoni, ipak idemo dalje
+        // ka Fazi 3 (LLM) umesto da čekamo zatvaranje sveće.
+        // Ovo detektuje proboje zone unutar sveće i omogućava brži entry.
+        //
+        // Ne emitujemo poseban log frontendu — samo interni log.
+        this.strapi.log.debug(
+          `[PriceEngine] ⚡ Intra-candle: ${zone.pair} price=${(tick.bid + tick.ask) / 2} in zone [${zone.entryZoneMin}-${zone.entryZoneMax}], continuing to Phase 3`
+        );
+
+        // Napravi virtuelni candleEvent sa trenutnim podacima za LLM
+        // da ne bismo menjadi ostatak Faze 3/4 koji očekuje candleEvent
+        const midPrice = (tick.bid + tick.ask) / 2;
+        candleEvent = {
+          epic: tick.epic,
+          resolutionMinutes: CandleBuilder.parseTimeframe(zone.timeframe),
+          candle: {
+            open: midPrice,
+            high: midPrice,
+            low: midPrice,
+            close: midPrice,
+            volume: 1,
+            openTime: tick.timestamp,
+            closeTime: tick.timestamp,
+            isComplete: false,
+          },
+          closeMid: midPrice,
+          isInZone: true,
+          zoneMin: zone.entryZoneMin,
+          zoneMax: zone.entryZoneMax,
+        };
       }
 
       // Proveri da li je close cena u zoni (sa tolerancijom)

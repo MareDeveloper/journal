@@ -77,33 +77,57 @@ export class AutoTrader {
   /**
    * Prilagodi intervale na osnovu timeframe-a strategije.
    * Manji timeframe = češće provere, veći timeframe = ređe (štedi AI tokene).
+   *
+   * ⚡ OPTIMIZOVANO: Sada proveravamo na svaki WebSocket tick (1 sekunda).
+   * Cene dolaze tick-by-tick preko WebSocket-a, provera zone je O(1) matematika
+   * bez API poziva — nema razloga da čekamo. Intra-candle "touch detection"
+   * dodatno ubrzava detekciju proboja zone.
    */
-  private getZoneCheckInterval(timeframe: string): number {
-    const map: Record<string, number> = {
-      '5m': 3 * 60 * 1000,
-      '15m': 9 * 60 * 1000,
-      '1H': 15 * 60 * 1000,
-      '4H': 30 * 60 * 1000,
-      '1D': 60 * 60 * 1000,
-    };
-    return map[timeframe] || 5 * 60 * 1000;
+  private getZoneCheckInterval(_timeframe: string): number {
+    return 1000; // 1 sekunda — proveri na svaki WebSocket tick
   }
 
-  private getLLMCooldown(timeframe: string): number {
-    const map: Record<string, number> = {
-      '5m': 3 * 60 * 1000,
-      '15m': 9 * 60 * 1000,
-      '1H': 30 * 60 * 1000,
-      '4H': 60 * 60 * 1000,
-      '1D': 120 * 60 * 1000, // 2 sata
-    };
-    return map[timeframe] || 15 * 60 * 1000;
+  /**
+   * Cooldown između LLM poziva za istu strategiju.
+   *
+   * ⚡ OPTIMIZOVANO: Smanjeno na 1 minut uniformno. LLM troškovi su prihvatljivi,
+   * a brže donošenje odluka je prioritet. Capital.com API rate limit (3 req/s)
+   * nije pogođen jer LLM pozivi idu direktno na Gemini/OpenAI API.
+   */
+  private getLLMCooldown(_timeframe: string): number {
+    return 60 * 1000; // 1 minut — uniformno za sve timeframe-ove
   }
 
   /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
   private circuitBreaker: SpreadCircuitBreaker | null = null;
   /** Da li je spread breaker upravo aktivirao (za logovanje bez dupliranja) */
   private lastBrokenLogged: Map<string, number> = new Map();
+
+  /** 
+   * Keš zona za intra-candle touch detection.
+   * Popunjava se u checkSetup(), koristi u processTick() za brzu proveru
+   * da li je cena u zoni bez REST API poziva.
+   * key: `${userId}:${strategyId}`, value: zona[] 
+   */
+  private cachedZones: Map<string, Array<{ min: number; max: number; direction: string }>> = new Map();
+
+  /**
+   * Keš pre-trade checkliste — izbegava DB query na svaki tick.
+   * Pošto se checklista menja samo kada korisnik ručno edituje trading plan,
+   * dovoljno je da je keširamo na duži period.
+   * key: `${userId}`, value: { checklistStr: string, timestamp: number }
+   */
+  private checklistCache: Map<string, { checklistStr: string; timestamp: number }> = new Map();
+  private readonly CHECKLIST_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minuta
+
+  /**
+   * Keš za MarketContext (cene, sveće, trend) — izbegava Capital.com API rate limit.
+   * Pošto se sveće formiraju na 5-15 minuta, nema potrebe za dohvatanjem češće od 30s.
+   * key: `${userId}:${pair}:${timeframe}`, value: { marketCtx, timestamp }
+   */
+  private marketContextCache: Map<string, { marketCtx: any; timestamp: number }> = new Map();
+  private readonly MARKET_CTX_CACHE_TTL_MS = 30 * 1000; // 30 sekundi
+
   /** Cleanup funkcija za tick listener (vraćena iz addOnTickListener) */
   private removeTickListener: (() => void) | null = null;
 
@@ -256,8 +280,46 @@ export class AutoTrader {
       // Proveri daily limit
       if (state.todayTradeCount >= config.maxDailyTrades) continue;
 
-      // Provera zona — interval zavisi od timeframe-a
       const now = Date.now();
+
+      // ================================================
+      // ⚡ INTRA-CANDLE TOUCH DETECTION
+      // ================================================
+      // Pre nego što proverimo zone interval i cooldown, 
+      // proveravamo da li je mid cena upravo ušla u zonu.
+      // Ovo detektuje proboje zone unutar sveće (ne čekamo zatvaranje).
+      //
+      // Provera je O(1) — samo matematika, nema API poziva.
+      // Ako cena nije u zoni, samo nastavljamo regularnim putem.
+      // ================================================
+      const midPrice = (tick.bid + tick.ask) / 2;
+      const wasPriceInZone = state.lastInZone;
+
+      // Proveri da li je cena u zoni KORISTEĆI poslednje sačuvane zone
+      // (iz checkSetup-a). Ovo je brza provera bez REST API poziva.
+      if (state.lastZoneCount > 0 && state.lastCandle) {
+        const zones = this.cachedZones.get(key);
+        if (zones && zones.length > 0) {
+          const priceInZone = zones.some(z => midPrice >= z.min && midPrice <= z.max);
+
+          if (priceInZone && !wasPriceInZone) {
+            // ⚡ Cena je upravo UŠLA u zonu! Odmah pokreni checkSetup
+            // bez obzira na zone interval (ali poštujemo LLM cooldown).
+            this.strapi.log.info(
+              `[AutoTrader] ⚡ Intra-candle zone touch detected for ${config.pair} @ ${config.timeframe}: price=${midPrice.toFixed(5)}`
+            );
+            state.lastZoneCheck = 0; // Resetuj da prođe zone interval
+          }
+
+          // Ažuriraj lastInZone za sledeći tick
+          state.lastInZone = priceInZone;
+        }
+      }
+      // ================================================
+      // KRAJ INTRA-CANDLE TOUCH DETECTION
+      // ================================================
+
+      // Provera zona — interval zavisi od timeframe-a
       const zoneInterval = this.getZoneCheckInterval(config.timeframe);
       if (now - state.lastZoneCheck < zoneInterval) continue;
       state.lastZoneCheck = now;
@@ -280,13 +342,25 @@ export class AutoTrader {
           : state.lastZoneCount > 0
             ? `${state.lastZoneCount} zones found, price outside`
             : 'no zones found';
+
+        // Dohvati keširane zone za prikaz na frontendu
+        const cached = this.cachedZones.get(key) || [];
+        const zonesDetail = cached.length > 0
+          ? cached.map(z => `${z.direction} ${z.min.toFixed(1)}-${z.max.toFixed(1)}`).join(', ')
+          : '';
+
         this.emitSocketEvent('price-engine:log', {
           userId: config.userId,
           phase: 'heartbeat',
           status: 'watching',
           pair: config.pair,
           timeframe: config.timeframe,
-          message: `[Auto] ✅ Heartbeat — watching ${config.pair} @ ${config.timeframe}, ${zoneStatus}`,
+          zones: zonesDetail ? cached.map(z => ({
+            direction: z.direction,
+            min: z.min,
+            max: z.max,
+          })) : undefined,
+          message: `[Auto] ✅ Heartbeat — watching ${config.pair} @ ${config.timeframe}, ${zoneStatus}${zonesDetail ? ` | Zones: ${zonesDetail}` : ''}`,
           timestamp: Date.now(),
         });
         this.lastBrokenLogged.set(`hb:${key}`, Date.now());
@@ -359,14 +433,28 @@ export class AutoTrader {
     };
     const higherTf = higherTimeframeMap[config.timeframe] || undefined;
 
-    const marketCtx: MarketContext | null = await getMarketContext(
-      this.strapi,
-      config.userId,
-      config.pair,
-      config.timeframe as any,
-      config.environment,
-      higherTf
-    ).catch(() => null);
+    // ⚡ Keširan MarketContext — izbegava Capital.com API rate limit (429)
+    // Sveće se formiraju na 5-15 minuta, dovoljno je da ih osvežimo na 30s.
+    const marketCtxKey = `${config.userId}:${config.pair}:${config.timeframe}`;
+    const cachedCtx = this.marketContextCache.get(marketCtxKey);
+    let marketCtx: MarketContext | null = null;
+
+    if (cachedCtx && Date.now() - cachedCtx.timestamp < this.MARKET_CTX_CACHE_TTL_MS) {
+      marketCtx = cachedCtx.marketCtx;
+    } else {
+      marketCtx = await getMarketContext(
+        this.strapi,
+        config.userId,
+        config.pair,
+        config.timeframe as any,
+        config.environment,
+        higherTf
+      ).catch(() => null);
+
+      if (marketCtx) {
+        this.marketContextCache.set(marketCtxKey, { marketCtx, timestamp: Date.now() });
+      }
+    }
 
     if (!marketCtx?.candles?.length) {
       state.lastZoneCount = 0;
@@ -380,6 +468,15 @@ export class AutoTrader {
     // Izračunaj zone iz već dohvaćenog market context-a
     const zones = this.calculateZonesFromContext(config, marketCtx, currentPrice);
     state.lastZoneCount = zones?.length || 0;
+
+    // ⚡ Ažuriraj keš zona za intra-candle touch detection
+    const key = `${config.userId}:${config.strategyId}`;
+    this.cachedZones.set(key, zones?.map(z => ({
+      min: z.min,
+      max: z.max,
+      direction: z.direction,
+    })) || []);
+
     if (!zones || zones.length === 0) {
       state.lastInZone = false;
       return;
@@ -452,15 +549,21 @@ export class AutoTrader {
         );
 
         if (positionOnThisPair) {
-          this.emitSocketEvent('price-engine:log', {
-            userId: config.userId,
-            phase: 'phase3',
-            status: 'skipped_position_open',
-            pair: config.pair,
-            timeframe: config.timeframe,
-            message: `[Auto] ⏸️ ${config.pair}: Open position detected - waiting for close`,
-            timestamp: Date.now(),
-          });
+          // ⚡ Log samo jednom u 60 sekundi dok je pozicija otvorena
+          const positionLogKey = `open_pos:${config.userId}:${config.pair}`;
+          const lastPosLog = this.lastBrokenLogged.get(positionLogKey) || 0;
+          if (Date.now() - lastPosLog > 60 * 1000) {
+            this.lastBrokenLogged.set(positionLogKey, Date.now());
+            this.emitSocketEvent('price-engine:log', {
+              userId: config.userId,
+              phase: 'phase3',
+              status: 'skipped_position_open',
+              pair: config.pair,
+              timeframe: config.timeframe,
+              message: `[Auto] ⏸️ ${config.pair}: Open position detected - waiting for close`,
+              timestamp: Date.now(),
+            });
+          }
           return;
         }
       }
@@ -737,7 +840,6 @@ If entry at ~${entryPrice.toFixed(4)}:
   SL method: ${sltpPreview.slMethod}
 
 IMPORTANT: Reject this setup if:
-  - Risk:Reward is worse than 1:1.5 (i.e., RR < 1.5)
   - TP is too close relative to SL (TP gain < 1.5× SL loss)
   - The calculated Stop Loss is too wide for the expected move`;
           }
@@ -746,31 +848,40 @@ IMPORTANT: Reject this setup if:
     } catch { /* non-critical */ }
 
     // Dohvati pre-trade checklist za LLM (samo unchecked items)
+    // ⚡ Keširano: DB poziv samo jednom u 5 minuta umesto na svaki tick
     let checklistStr = '';
-    try {
-      const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
-        where: { id: config.userId },
-      });
-      if (user?.trading_plan?.checklistItems?.length > 0) {
-        const uncheckedItems = user.trading_plan.checklistItems.filter((item: any) => !item.checked);
-        const checkedItems = user.trading_plan.checklistItems.filter((item: any) => item.checked);
-        if (uncheckedItems.length > 0 || checkedItems.length > 0) {
-          checklistStr = '\n## PRE-TRADE CHECKLIST\n';
-          checklistStr += 'NOTE: Items marked "[✓ done]" are already satisfied — IGNORE them. ';
-          checklistStr += 'Only consider items marked "[ ] pending" as rules the trader must still follow.\n';
-          user.trading_plan.checklistItems.forEach((item: any, i: number) => {
-            const status = item.checked ? '[✓ done]' : '[ ] pending';
-            checklistStr += `  ${i + 1}. "${item.text}" ${status}\n`;
-          });
+    const checklistCacheKey = `${config.userId}`;
+    const cached = this.checklistCache.get(checklistCacheKey);
+    if (cached && Date.now() - cached.timestamp < this.CHECKLIST_CACHE_TTL_MS) {
+      checklistStr = cached.checklistStr;
+    } else {
+      try {
+        const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: config.userId },
+        });
+        if (user?.trading_plan?.checklistItems?.length > 0) {
+          const uncheckedItems = user.trading_plan.checklistItems.filter((item: any) => !item.checked);
+          const checkedItems = user.trading_plan.checklistItems.filter((item: any) => item.checked);
+          if (uncheckedItems.length > 0 || checkedItems.length > 0) {
+            checklistStr = '\n## PRE-TRADE CHECKLIST\n';
+            checklistStr += 'NOTE: Items marked "[✓ done]" are already satisfied — IGNORE them. ';
+            checklistStr += 'Only consider items marked "[ ] pending" as rules the trader must still follow.\n';
+            user.trading_plan.checklistItems.forEach((item: any, i: number) => {
+              const status = item.checked ? '[✓ done]' : '[ ] pending';
+              checklistStr += `  ${i + 1}. "${item.text}" ${status}\n`;
+            });
+          }
         }
-      }
-    } catch { /* non-critical */ }
+        // Ažuriraj keš
+        this.checklistCache.set(checklistCacheKey, { checklistStr, timestamp: Date.now() });
+      } catch { /* non-critical — nastavi bez checkliste */ }
+    }
 
     const zonesStr = zones.map((z, i) =>
       `Zone ${i + 1}: ${z.min} - ${z.max} (${z.direction})`
     ).join('\n');
 
-    const systemPrompt = `You are a precise auto-trade confirmation AI. You analyze candle close data to confirm trade setups.
+    const systemPrompt = `You are a precise professional trader. You analyze candle close data to confirm trade setups.
 You ONLY respond with JSON. No markdown, no explanation.
 
 ## ABSOLUTE RULES (must pass before checking strategy)
@@ -784,10 +895,12 @@ These are HARD requirements — reject the setup if any of these fail:
    - If primary is aligned and higher TF is also aligned → STRONG APPROVE.
 
 2. ✅ / ❌ RISK:REWARD — HARD REQUIREMENT
-   - Reject if projected RR < 1:1.5.
+   - Reject if projected RR < 1:1
 
 3. ✅ / ❌ POSITION SIZE SAFETY
    - Reject if the calculated Stop Loss is wider than 2× the zone width (risk too large relative to setup).
+   - APPROVE if Stop Loss can be set below the zone but not to risk more then 1% of the traders capital, 
+      if this is not possible, then strictly follow the user's target Risk:Reward Ratio specified below.
 
 ## TRADER'S STRATEGY & CHECKLIST
 After passing the absolute rules above, evaluate the trader's strategy and checklist below.
@@ -795,13 +908,14 @@ After passing the absolute rules above, evaluate the trader's strategy and check
 Strategy: "${config.strategyName}"
 ${config.strategyDescription ? `Strategy description: ${config.strategyDescription}` : ''}
 Trading style: ${config.style || 'Not specified'}
+Target Risk:Reward Ratio: 1:${config.riskRewardRatio || 2.0} ${config.riskRewardRatio ? '(from strategy)' : '(default 1:2)'}
 
 Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,
   "direction": "BUY" or "SELL" or null,
   "confidence": 0-100,
-  "reasoning": "First state trend alignment (primary + higher TF), then RR assessment, then checklist evaluation. Example: 'Primary 15m bullish, 1H neutral → trend OK. RR 1:2.0 OK. Trader checklist: PA candle pending → rejected.'"
+  "reasoning": "First state trend alignment (primary + higher TF), then RR assessment, then checklist evaluation. Example: 'Primary 15m bullish, 1H neutral → trend OK. RR 1:2.0 within strategy target 1:2 → OK. Trader checklist: PA candle pending → rejected.'"
 }`;
 
     const userPrompt = `## MARKET DATA
@@ -823,6 +937,7 @@ ${config.strategyDescription ? `Description: ${config.strategyDescription}` : ''
 Style: ${config.style || 'Not specified'}
 Timeframe: ${config.timeframe}
 Pair: ${config.pair}
+Target Risk:Reward Ratio: 1:${config.riskRewardRatio || 2.0}
 ${checklistStr}
 `;
 

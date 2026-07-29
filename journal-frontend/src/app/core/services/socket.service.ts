@@ -42,7 +42,7 @@ export interface TradeAlertEvent {
 
 export interface PriceEngineLogEvent {
   userId: number;
-  phase: 'phase1' | 'phase2' | 'phase3' | 'phase4' | 'session' | 'cooldown' | 'circuit_breaker';
+  phase: 'phase1' | 'phase2' | 'phase3' | 'phase4' | 'session' | 'cooldown' | 'circuit_breaker' | 'heartbeat' | 'daily_limit' | 'market_closed';
   status: string;
   pair: string;
   timeframe?: string;
@@ -50,6 +50,11 @@ export interface PriceEngineLogEvent {
   close?: number;
   zoneMin?: number;
   zoneMax?: number;
+  zones?: Array<{
+    direction: string;
+    min: number;
+    max: number;
+  }>;
   candle?: {
     open: number;
     high: number;
