@@ -370,6 +370,9 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       case 'phase3': return 'fa-brain';
       case 'phase4': return 'fa-rocket';
       case 'cooldown': return 'fa-hourglass-half';
+      case 'heartbeat': return 'fa-heart-pulse';
+      case 'market_closed': return 'fa-moon';
+      case 'daily_limit': return 'fa-ban';
       default: return 'fa-circle';
     }
   }
@@ -380,6 +383,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     if (success.includes(log.status)) return 'fa-circle-check';
     if (fail.includes(log.status)) return 'fa-circle-xmark';
     if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
+    if (log.status === 'watching') return 'fa-eye';
     return 'fa-circle';
   }
 
@@ -390,6 +394,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     if (fail.includes(log.status)) return 'log-fail';
     if (log.status === 'llm_calling') return 'log-pending';
     if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
+    if (log.status === 'watching') return 'log-info';
     return 'log-info';
   }
 
