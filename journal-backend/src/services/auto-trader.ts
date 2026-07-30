@@ -17,6 +17,7 @@ import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-
 import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR } from './sl-tp-calculator';
+import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
 // ================================================
 // INTERFEJSI
@@ -37,6 +38,22 @@ export interface AutoTradeConfig {
   riskRewardRatio?: number;   // Iz strategije
 }
 
+interface ZoneRetestInfo {
+  retestCount: number;
+  lastRetestAt: number;
+}
+
+/** Proširena zona sa metrikama snage za LLM kontekst */
+interface ExtendedZone {
+  min: number;
+  max: number;
+  direction: 'BUY' | 'SELL';
+  strength: 'strong' | 'moderate' | 'weak';
+  candleCount: number;        // Broj high-volume sveća koje formiraju zonu
+  avgVolumeRatio: number;     // Prosečan volume ratio (× median)
+  source: string;             // Odakle je zona: 'supply_demand' | 'support_resistance' | 'ema20' | 'high_low'
+}
+
 interface AutoTradeState {
   active: boolean;
   lastLLMCheck: number;       // Timestamp poslednjeg LLM poziva (cooldown)
@@ -47,6 +64,8 @@ interface AutoTradeState {
   lastZoneCount: number;      // Broj pronađenih zona na poslednjoj proveri
   lastInZone: boolean;        // Da li je cena bila u zoni na poslednjoj proveri
   lastAnalyzedCandleKey: string | null; // Ključ poslednje analizirane sveće (sprečava duple LLM pozive za isti candle)
+  /** Runtime tracking retesta zona — ključ: `${pair}:${zoneMin}-${zoneMax}`, vrednost: broj retesta i vreme */
+  zoneRetestTracker: Map<string, ZoneRetestInfo>;
 }
 
 // ================================================
@@ -84,7 +103,7 @@ export class AutoTrader {
    * dodatno ubrzava detekciju proboja zone.
    */
   private getZoneCheckInterval(_timeframe: string): number {
-    return 1000; // 1 sekunda — proveri na svaki WebSocket tick
+    return 2000; // 3 sekunde — proveri na svaki WebSocket tick
   }
 
   /**
@@ -363,14 +382,21 @@ export class AutoTrader {
 
       // Provera zona — interval zavisi od timeframe-a
       const zoneInterval = this.getZoneCheckInterval(config.timeframe);
-      if (now - state.lastZoneCheck < zoneInterval) continue;
+      if (now - state.lastZoneCheck < zoneInterval) {
+        this.strapi.log.debug(`[AutoTrader] ⏭️ zoneInterval skip for ${key}: ${now - state.lastZoneCheck}ms < ${zoneInterval}ms`);
+        continue;
+      }
       state.lastZoneCheck = now;
 
       // Proveri cooldown — zavisi od timeframe-a
       const llmCooldown = this.getLLMCooldown(config.timeframe);
-      if (now - state.lastLLMCheck < llmCooldown) continue;
+      if (now - state.lastLLMCheck < llmCooldown) {
+        this.strapi.log.debug(`[AutoTrader] ⏭️ cooldown skip for ${key}: ${now - state.lastLLMCheck}ms < ${llmCooldown}ms`);
+        continue;
+      }
 
       try {
+        this.strapi.log.debug(`[AutoTrader] 🔄 Calling checkSetup for ${key} (epic=${epic})`);
         await this.checkSetup(config, state);
       } catch (err: any) {
         this.strapi.log.warn(`[AutoTrader] Error checking setup for ${key}: ${err.message}`);
@@ -388,7 +414,12 @@ export class AutoTrader {
         // Dohvati keširane zone za prikaz na frontendu
         const cached = this.cachedZones.get(key) || [];
         const zonesDetail = cached.length > 0
-          ? cached.map(z => `${z.direction} ${z.min.toFixed(1)}-${z.max.toFixed(1)}`).join(', ')
+          ? cached.map(z => {
+              const zoneKey = `${config.pair}:${z.min.toFixed(5)}-${z.max.toFixed(5)}:${z.direction}`;
+              const retestInfo = state?.zoneRetestTracker.get(zoneKey);
+              const retestStr = retestInfo ? ` [retested ${retestInfo.retestCount}x]` : '';
+              return `${z.direction} ${z.min.toFixed(1)}-${z.max.toFixed(1)}${retestStr}`;
+            }).join(', ')
           : '';
 
         this.emitSocketEvent('price-engine:log', {
@@ -397,6 +428,7 @@ export class AutoTrader {
           status: 'watching',
           pair: config.pair,
           timeframe: config.timeframe,
+          source: 'auto-trader',
           zones: zonesDetail ? cached.map(z => ({
             direction: z.direction,
             min: z.min,
@@ -519,6 +551,16 @@ export class AutoTrader {
       direction: z.direction,
     })) || []);
 
+    // Očisti retest tracker — ukloni zone koje više ne postoje (da ne gomilamo)
+    const activeZoneKeys = new Set(
+      (zones || []).map(z => `${config.pair}:${z.min.toFixed(5)}-${z.max.toFixed(5)}:${z.direction}`)
+    );
+    for (const trackerKey of state.zoneRetestTracker.keys()) {
+      if (!activeZoneKeys.has(trackerKey)) {
+        state.zoneRetestTracker.delete(trackerKey);
+      }
+    }
+
     if (!zones || zones.length === 0) {
       state.lastInZone = false;
       return;
@@ -544,21 +586,78 @@ export class AutoTrader {
     });
 
     // ============================================
+    // CANDLE KEY — definišemo rano jer ga koriste retest tracking i candle check
+    // ============================================
+    const currentCandleKey = `${lastCandle.open}-${lastCandle.timestamp}`;
+
+    // ============================================
+    // ZONE RETEST TRACKING — preskoči ako je zona već 2+ puta retestirana
+    // ============================================
+    // Pamtimo koliko puta je cena ušla u svaku zonu. Ako je već 2 puta
+    // retestirana, zona slabi i ignorišemo je (verovatno će probiti).
+    const zoneKey = `${config.pair}:${matchedZone.min.toFixed(5)}-${matchedZone.max.toFixed(5)}:${matchedZone.direction}`;
+    const retestInfo = state.zoneRetestTracker.get(zoneKey) || { retestCount: 0, lastRetestAt: 0 };
+    
+    // Inkrementiraj retest count (cena je u zoni)
+    retestInfo.retestCount++;
+    retestInfo.lastRetestAt = Date.now();
+    state.zoneRetestTracker.set(zoneKey, retestInfo);
+
+    this.strapi.log.debug(
+      `[AutoTrader] 📊 Zone retest #${retestInfo.retestCount} for ${config.pair}: ` +
+      `${matchedZone.min.toFixed(5)}-${matchedZone.max.toFixed(5)} (${matchedZone.direction}, ${matchedZone.strength})`
+    );
+
+    if (retestInfo.retestCount >= 2) {
+      // ⚡ Throttle: emituj retest log max jednom u 5 minuta
+      const retestLogKey = `retested_zone:${key}`;
+      const lastRetestLog = this.lastBrokenLogged.get(retestLogKey) || 0;
+      if (Date.now() - lastRetestLog > 300000) {
+        this.lastBrokenLogged.set(retestLogKey, Date.now());
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'skipped_retested_zone',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          zoneMin: matchedZone.min,
+          zoneMax: matchedZone.max,
+          retestCount: retestInfo.retestCount,
+          message: `[Auto] ⏭️ ${config.pair}: Zone ${matchedZone.min.toFixed(5)}-${matchedZone.max.toFixed(5)} already retested ${retestInfo.retestCount}x - skipping`,
+          timestamp: Date.now(),
+        });
+      }
+      state.lastAnalyzedCandleKey = currentCandleKey; // označi kao analiziran da ne bi ponovo pokušavao
+      return;
+    }
+    // ============================================
+    // KRAJ ZONE RETEST TRACKING
+    // ============================================
+
+    // ============================================
     // CANDLE CHANGE CHECK — ne pozivaj LLM ako se sveća nije promenila
     // ============================================
     // OVA PROVERA MORA DA BUDE PRE HARD LIMIT-a (provere open positions)
     // jer je jeftinija (ne zahteva API poziv ka Capital.com) i brža.
-    const currentCandleKey = `${lastCandle.open}-${lastCandle.close}-${lastCandle.timestamp}`;
+    // ⚡ Koristimo samo open + timestamp za candle key.
+    // Close se menja dok se sveća formira (na svaki tick), što bi izazvalo
+    // lažne detekcije "nove sveće" i duple LLM pozive.
     if (state.lastAnalyzedCandleKey === currentCandleKey) {
-      this.emitSocketEvent('price-engine:log', {
-        userId: config.userId,
-        phase: 'phase3',
-        status: 'skipped_same_candle',
-        pair: config.pair,
-        timeframe: config.timeframe,
-        message: `[Auto] ⏭️ ${config.pair}: Same candle as last analysis - skipping LLM`,
-        timestamp: Date.now(),
-      });
+      // ⚡ Throttle: emituj "same candle" log max jednom u 60 sekundi
+      const skipLogKey = `skip_candle:${key}`;
+      const lastSkipLog = this.lastBrokenLogged.get(skipLogKey) || 0;
+      if (Date.now() - lastSkipLog > 30000) {
+        this.lastBrokenLogged.set(skipLogKey, Date.now());
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'skipped_same_candle',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] ⏭️ ${config.pair}: Same candle as last analysis - skipping LLM`,
+          timestamp: Date.now(),
+        });
+      }
       return;
     }
     // ============================================
@@ -577,16 +676,25 @@ export class AutoTrader {
       if (openPositions.length > 0) {
         // Poredimo po EPIC-u (Capital-ov interni kod) jer je to jedinstven
         // i isti je u config.epic i u position.epic.
-        // Poredimo i po instrumentName (npr. "Gold" → "XAU/USD") za svaki slučaj.
+        // getOpenPositions vraća pair kao market.instrumentName (npr. "EUR/USD")
+        // i positionId koji sadrži epic. Poredimo oba načina.
         const epicLower = config.epic?.toLowerCase();
-        const pairLower = config.pair?.toLowerCase().replace('/', '');
+        const pairNormalized = config.pair?.toLowerCase().replace('/', '');
+        
         const positionOnThisPair = openPositions.find(
           (pos: any) => {
-            const posEpic = (pos.pair || '').toLowerCase();
-            return posEpic === epicLower || 
-                   posEpic === pairLower ||
-                   posEpic.includes(pairLower || '') ||
-                   (pairLower || '').includes(posEpic);
+            const posPair = (pos.pair || '').toLowerCase().replace(/\s/g, '');
+            const posPairNormalized = posPair.replace('/', '');
+            const posEpic = (pos.positionId || '').toLowerCase();
+            
+            // Pokušaj match EPIC-a (via positionId)
+            if (epicLower && (posEpic.includes(epicLower) || epicLower.includes(posEpic))) return true;
+            
+            // Pokušaj match normalized pair name (bez "/")
+            if (pairNormalized && posPairNormalized.includes(pairNormalized)) return true;
+            
+            // Pokušaj match originalnog posPair (Capital name)
+            return pairNormalized && (posPair.includes(pairNormalized) || posPairNormalized.includes(pairNormalized));
           }
         );
 
@@ -616,6 +724,8 @@ export class AutoTrader {
     // KRAJ HARD LIMIT
     // ============================================
 
+    this.strapi.log.info(`[AutoTrader] 🎯 LLM CALL for ${key}: candle=${currentCandleKey}, lastAnalyzed=${state.lastAnalyzedCandleKey}, lastLLMCheck=${state.lastLLMCheck}`);
+    
     // Emituj engine log: LLM calling (Phase 3) — sada smo sigurni da nema
     // otvorene pozicije i da je candle promenjen
     this.emitSocketEvent('price-engine:log', {
@@ -632,7 +742,7 @@ export class AutoTrader {
     state.lastLLMCheck = Date.now();
 
     // Pozovi LLM za potvrdu
-    const llmResult = await this.callLLMForConfirmation(config, lastCandle, zones, marketCtx);
+    const llmResult = await this.callLLMForConfirmation(config, lastCandle, zones, marketCtx, state);
     
     // Upamti koji candle smo analizirali (i za rejected i za confirmed)
     state.lastAnalyzedCandleKey = currentCandleKey;
@@ -725,8 +835,8 @@ export class AutoTrader {
     config: AutoTradeConfig,
     marketCtx: MarketContext,
     currentPrice: number
-  ): { min: number; max: number; direction: 'BUY' | 'SELL' }[] {
-    const zones: { min: number; max: number; direction: 'BUY' | 'SELL' }[] = [];
+  ): ExtendedZone[] {
+    const zones: ExtendedZone[] = [];
     const candles = marketCtx.candles;
 
     if (!candles || candles.length < 2) return zones;
@@ -744,7 +854,15 @@ export class AutoTrader {
         const zoneMax = Math.max(sz.min, sz.max);
         const priceRange = currentPrice * 0.01;
         if (Math.abs(currentPrice - zoneMin) < priceRange || Math.abs(currentPrice - zoneMax) < priceRange) {
-          zones.push({ min: zoneMin, max: zoneMax, direction: 'SELL' });
+          zones.push({
+            min: zoneMin,
+            max: zoneMax,
+            direction: 'SELL',
+            strength: sz.strength || 'moderate',
+            candleCount: 1,
+            avgVolumeRatio: sz.strength === 'strong' ? 3.0 : 2.5,
+            source: 'supply_demand',
+          });
         }
       }
     }
@@ -755,7 +873,15 @@ export class AutoTrader {
         const zoneMax = Math.max(dz.min, dz.max);
         const priceRange = currentPrice * 0.01;
         if (Math.abs(currentPrice - zoneMin) < priceRange || Math.abs(currentPrice - zoneMax) < priceRange) {
-          zones.push({ min: zoneMin, max: zoneMax, direction: 'BUY' });
+          zones.push({
+            min: zoneMin,
+            max: zoneMax,
+            direction: 'BUY',
+            strength: dz.strength || 'moderate',
+            candleCount: 1,
+            avgVolumeRatio: dz.strength === 'strong' ? 3.0 : 2.5,
+            source: 'supply_demand',
+          });
         }
       }
     }
@@ -766,14 +892,30 @@ export class AutoTrader {
         const nearestSupport = marketCtx.supportLevels[marketCtx.supportLevels.length - 1];
         const priceRange = currentPrice * 0.005;
         if (Math.abs(currentPrice - nearestSupport) < priceRange) {
-          zones.push({ min: nearestSupport, max: nearestSupport + priceRange, direction: 'BUY' });
+          zones.push({
+            min: nearestSupport,
+            max: nearestSupport + priceRange,
+            direction: 'BUY',
+            strength: 'moderate',
+            candleCount: 1,
+            avgVolumeRatio: 1.0,
+            source: 'support_resistance',
+          });
         }
       }
       if (marketCtx.resistanceLevels && marketCtx.resistanceLevels.length > 0) {
         const nearestResistance = marketCtx.resistanceLevels[0];
         const priceRange = currentPrice * 0.005;
         if (Math.abs(currentPrice - nearestResistance) < priceRange) {
-          zones.push({ min: nearestResistance - priceRange, max: nearestResistance, direction: 'SELL' });
+          zones.push({
+            min: nearestResistance - priceRange,
+            max: nearestResistance,
+            direction: 'SELL',
+            strength: 'moderate',
+            candleCount: 1,
+            avgVolumeRatio: 1.0,
+            source: 'support_resistance',
+          });
         }
       }
     }
@@ -782,9 +924,25 @@ export class AutoTrader {
     if (zones.length === 0 && marketCtx.ema20) {
       const emaRange = marketCtx.ema20 * 0.002;
       if (marketCtx.trend === 'bullish') {
-        zones.push({ min: marketCtx.ema20 - emaRange, max: marketCtx.ema20 + emaRange, direction: 'BUY' });
+        zones.push({
+          min: marketCtx.ema20 - emaRange,
+          max: marketCtx.ema20 + emaRange,
+          direction: 'BUY',
+          strength: 'weak',
+          candleCount: 1,
+          avgVolumeRatio: 1.0,
+          source: 'ema20',
+        });
       } else if (marketCtx.trend === 'bearish') {
-        zones.push({ min: marketCtx.ema20 - emaRange, max: marketCtx.ema20 + emaRange, direction: 'SELL' });
+        zones.push({
+          min: marketCtx.ema20 - emaRange,
+          max: marketCtx.ema20 + emaRange,
+          direction: 'SELL',
+          strength: 'weak',
+          candleCount: 1,
+          avgVolumeRatio: 1.0,
+          source: 'ema20',
+        });
       }
     }
 
@@ -795,10 +953,26 @@ export class AutoTrader {
       const range = resistance - support;
 
       if (currentPrice - support < range * 0.2) {
-        zones.push({ min: support, max: support + range * 0.1, direction: 'BUY' });
+        zones.push({
+          min: support,
+          max: support + range * 0.1,
+          direction: 'BUY',
+          strength: 'weak',
+          candleCount: 1,
+          avgVolumeRatio: 1.0,
+          source: 'high_low',
+        });
       }
       if (resistance - currentPrice < range * 0.2) {
-        zones.push({ min: resistance - range * 0.1, max: resistance, direction: 'SELL' });
+        zones.push({
+          min: resistance - range * 0.1,
+          max: resistance,
+          direction: 'SELL',
+          strength: 'weak',
+          candleCount: 1,
+          avgVolumeRatio: 1.0,
+          source: 'high_low',
+        });
       }
     }
 
@@ -809,8 +983,9 @@ export class AutoTrader {
   private async callLLMForConfirmation(
     config: AutoTradeConfig,
     lastCandle: any,
-    zones: any[],
-    marketCtx?: MarketContext | null
+    zones: ExtendedZone[],
+    marketCtx?: MarketContext | null,
+    state?: AutoTradeState
   ): Promise<{ setupValid: boolean; direction: string | null; confidence: number; reasoning: string }> {
     const { getUserAiConfig, callLLM } = await import('../api/agent/services/agent.js');
 
@@ -919,9 +1094,11 @@ IMPORTANT: Reject this setup if:
       } catch { /* non-critical — nastavi bez checkliste */ }
     }
 
-    const zonesStr = zones.map((z, i) =>
-      `Zone ${i + 1}: ${z.min} - ${z.max} (${z.direction})`
-    ).join('\n');
+    const zonesStr = zones.map((z, i) => {
+      const retestInfo = state?.zoneRetestTracker.get(`${config.pair}:${z.min.toFixed(5)}-${z.max.toFixed(5)}:${z.direction}`);
+      const retestStr = retestInfo ? `, retested ${retestInfo.retestCount}x` : ', fresh zone (0 retests)';
+      return `Zone ${i + 1}: ${z.min} - ${z.max} (${z.direction}, ${z.strength}${retestStr})`;
+    }).join('\n');
 
     const systemPrompt = `You are a precise professional trader. You analyze candle close data to confirm trade setups.
 You ONLY respond with JSON. No markdown, no explanation.
@@ -938,11 +1115,6 @@ These are HARD requirements — reject the setup if any of these fail:
 
 2. ✅ / ❌ RISK:REWARD — HARD REQUIREMENT
    - Reject if projected RR < 1:1
-
-3. ✅ / ❌ POSITION SIZE SAFETY
-   - Reject if the calculated Stop Loss is wider than 2× the zone width (risk too large relative to setup).
-   - APPROVE if Stop Loss can be set below the zone but not to risk more then 1% of the traders capital, 
-      if this is not possible, then strictly follow the user's target Risk:Reward Ratio specified below.
 
 ## TRADER'S STRATEGY & CHECKLIST
 After passing the absolute rules above, evaluate the trader's strategy and checklist below.
@@ -1021,14 +1193,21 @@ ${checklistStr}
       
       if (openPositions.length > 0) {
         const epicLower = config.epic?.toLowerCase();
-        const pairLower = config.pair?.toLowerCase().replace('/', '');
+        const pairNormalized = config.pair?.toLowerCase().replace('/', '');
         const positionOnThisPair = openPositions.find(
           (pos: any) => {
-            const posEpic = (pos.pair || '').toLowerCase();
-            return posEpic === epicLower || 
-                   posEpic === pairLower ||
-                   posEpic.includes(pairLower || '') ||
-                   (pairLower || '').includes(posEpic);
+            const posPair = (pos.pair || '').toLowerCase().replace(/\s/g, '');
+            const posPairNormalized = posPair.replace('/', '');
+            const posEpic = (pos.positionId || '').toLowerCase();
+            
+            // Pokušaj match EPIC-a (via positionId)
+            if (epicLower && (posEpic.includes(epicLower) || epicLower.includes(posEpic))) return true;
+            
+            // Pokušaj match normalized pair name (bez "/")
+            if (pairNormalized && posPairNormalized.includes(pairNormalized)) return true;
+            
+            // Pokušaj match originalnog posPair (Capital name)
+            return pairNormalized && (posPair.includes(pairNormalized) || posPairNormalized.includes(pairNormalized));
           }
         );
 
@@ -1183,8 +1362,52 @@ ${checklistStr}
     );
 
     const riskAmount = accountBalance * (config.riskPercent / 100);
-    const suggestedSize = priceRisk > 0 ? Math.round((riskAmount / priceRisk) * 100) / 100 : 0;
-    const finalSize = Math.max(0.01, Math.min(suggestedSize, 10)); // Min 0.01 lot
+    // ================================================
+    // Izračunaj tačan lot size koristeći pip value sa Capital.com
+    // ================================================
+    // 1. Dohvati dealing rules i pip value za instrument
+    // 2. Izračunaj SL distancu u pipovima
+    // 3. Izračunaj koliko lotova = željeni rizik
+    // 4. Prilagodi dealing rules (minDealSize, increment)
+    let finalSize: number;
+    try {
+      const { resolveEpic } = await import('../api/agent/services/market-data.js');
+      const epic = config.epic || await resolveEpic(this.strapi, config.userId, config.pair);
+      
+      // Dohvati dealing rules i pip value sa Capital.com API
+      const { getDealingRules } = await import('../api/ai-trader/services/ai-trader.js');
+      const rules = await getDealingRules(this.strapi, config.userId, config.environment, epic);
+      
+      // Pip size — Capital.com API vraća pip u dealing rules
+      // Koristimo pip vrednost direktno iz API-ja za izračun SL u pipovima
+      const pip = rules.pip; // pip size direktno sa Capital.com API
+      
+      // SL distanca u pipovima
+      const slDistanceInPips = pip > 0 ? priceRisk / pip : priceRisk * 10000; // fallback ako pip nije dostupan
+      
+      // Rizik po 1 lotu = SL u pipovima × pip value po lotu
+      const riskPerLot = slDistanceInPips * rules.pipValue;
+      
+      // Koliko lotova za željeni rizik?
+      let calculatedSize = riskPerLot > 0 ? riskAmount / riskPerLot : 0;
+      
+      // Prilagodi dealing rules
+      const { adjustedSize } = adjustSizeForDealingRules(calculatedSize, rules.minDealSize, rules.increment);
+      finalSize = adjustedSize;
+      
+      this.strapi.log.info(
+        `[AutoTrader] 📐 Position size: balance=$${accountBalance.toFixed(2)}, ` +
+        `risk=${config.riskPercent}% ($${riskAmount.toFixed(2)}), ` +
+        `SL=${priceRisk.toFixed(5)} (${slDistanceInPips.toFixed(1)}pips), ` +
+        `pipValue=$ ${rules.pipValue.toFixed(2)}/lot, ` +
+        `size=${finalSize.toFixed(4)} lots`
+      );
+    } catch (err: any) {
+      // Fallback ako ne možemo dohvatiti dealing rules
+      this.strapi.log.warn(`[AutoTrader] ⚠️ Could not fetch dealing rules, using safe fallback: ${err.message}`);
+      const safeSize = riskAmount > 0 && priceRisk > 0 ? riskAmount / (priceRisk * 10000) : 0.01;
+      finalSize = Math.max(0.01, Math.min(safeSize, 10));
+    }
 
     // Kreiraj alert u bazi
     let alertId: number | null = null;
@@ -1216,24 +1439,21 @@ ${checklistStr}
       this.strapi.log.warn(`[AutoTrader] Could not create alert: ${err.message}`);
     }
 
-    // Izvrši trade preko Capital.com API-ja (Auto-Trade uvek izvršava - ne zavisi od ai_monitor_auto_execute)
+    // Izvrši trade koristeći ai-trader service (sa dealing rules, size adjustment, itd.)
     if (alertId) {
       try {
-        const { getAuthenticatedClient } = await import('../api/agent/services/capital-auth.js');
-        const client = await getAuthenticatedClient(this.strapi, config.userId, config.environment);
-
-        const payload: any = {
-          epic: config.epic,
-          direction: llmResult.direction,
-          size: String(finalSize),
-          orderType: 'MARKET',
-          guaranteedStop: false,
-          forceOpen: true,
-        };
-        if (stopLoss > 0) payload.stopLevel = stopLoss;
-        if (takeProfit > 0) payload.profitLevel = takeProfit;
-
-        await client.post('/positions', payload);
+        const result = await executeTradeOnCapital(
+          this.strapi,
+          config.userId,
+          config.environment,
+          {
+            pair: config.pair,
+            direction: llmResult.direction,
+            size: finalSize,
+            stopLoss: stopLoss > 0 ? stopLoss : undefined,
+            takeProfit: takeProfit > 0 ? takeProfit : undefined,
+          }
+        );
 
         // Ažuriraj alert na "executed"
         await this.strapi.db.query('api::ai-monitor.ai-monitor').update({
@@ -1242,7 +1462,7 @@ ${checklistStr}
         });
 
         this.strapi.log.info(
-          `[AutoTrader] ✅ Trade EXECUTED: ${llmResult.direction} ${finalSize} ${config.pair} @ ${entryPrice}`
+          `[AutoTrader] ✅ Trade EXECUTED: ${llmResult.direction} ${result.actualSize || finalSize} ${config.pair} @ ${entryPrice} (dealRef: ${result.dealReference})`
         );
 
         // Emituj engine log: trade executed
@@ -1252,7 +1472,7 @@ ${checklistStr}
           status: 'trade_executed',
           pair: config.pair,
           timeframe: config.timeframe,
-          message: `[Auto] ✅ ${llmResult.direction} ${finalSize} ${config.pair} @ ${entryPrice.toFixed(5)}`,
+          message: `[Auto] ✅ ${llmResult.direction} ${result.actualSize || finalSize} ${config.pair} @ ${entryPrice.toFixed(5)}`,
           timestamp: Date.now(),
         });
 
@@ -1263,7 +1483,7 @@ ${checklistStr}
           userId: config.userId,
           pair: config.pair,
           direction: llmResult.direction,
-          size: finalSize,
+          size: result.actualSize || finalSize,
           entryPrice,
           stopLoss,
           takeProfit,
@@ -1377,6 +1597,7 @@ ${checklistStr}
               lastZoneCount: 0,
               lastInZone: false,
               lastAnalyzedCandleKey: null,
+              zoneRetestTracker: new Map(),
             });
           }
         }
@@ -1531,6 +1752,30 @@ export async function initializeAutoTrader(strapi: any): Promise<AutoTrader> {
  */
 export function getAutoTrader(): AutoTrader | null {
   return instance;
+}
+
+/**
+ * Odredi pip size (minimalni pokret cene) na osnovu instrumenta.
+ * 
+ * Za forex sa 4 decimale (EUR/USD): 0.0001
+ * Za JPY parove sa 3 decimale (USD/JPY): 0.001
+ * Za XAU/USD (Gold): 0.01
+ * Za XAG/USD (Silver): 0.001
+ * Za indekse: 1.0
+ */
+/**
+ * Prilagodi veličinu trejda dealing rules-ima (isto kao u ai-trader.ts).
+ */
+function adjustSizeForDealingRules(
+  requestedSize: number,
+  minDealSize: number,
+  increment: number
+): { adjustedSize: number; wasAdjusted: boolean } {
+  let adjustedSize = requestedSize;
+  const rounded = Math.round(adjustedSize / increment) * increment;
+  adjustedSize = Math.max(rounded, minDealSize);
+  const wasAdjusted = Math.abs(adjustedSize - requestedSize) > 0.0000001;
+  return { adjustedSize, wasAdjusted };
 }
 
 /**

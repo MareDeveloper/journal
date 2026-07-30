@@ -19,7 +19,7 @@ import {
 import { resolveEpic } from '../../agent/services/market-data';
 
 // In-memory cache for dealing rules per epic (survives the session lifetime)
-const dealingRulesCache = new Map<string, { minDealSize: number; increment: number }>();
+const dealingRulesCache = new Map<string, { minDealSize: number; increment: number; pipValue: number; pip: number }>();
 
 /**
  * Check if the user is the app owner
@@ -49,20 +49,21 @@ async function resolveUserId(strapi: any, user: any): Promise<number> {
 }
 
 /**
- * Fetch dealing rules for a specific epic from Capital.com.
+ * Fetch dealing rules and pip value for a specific epic from Capital.com.
  *
  * Calls GET /markets/{epic} and extracts:
  *   - minDealSize: minimum position size for this instrument
  *   - increment:   the step size (e.g. 0.01 for most forex)
+ *   - pipValue:    pip value per lot (from snapshot or instrument info)
  *
  * Results are cached in-memory so we only call the API once per epic per session.
  */
-async function getDealingRules(
+export async function getDealingRules(
   strapi: any,
   userId: number,
   environment: 'demo' | 'real',
   epic: string
-): Promise<{ minDealSize: number; increment: number }> {
+): Promise<{ minDealSize: number; increment: number; pipValue: number; pip: number }> {
   const cacheKey = epic.toUpperCase();
   const cached = dealingRulesCache.get(cacheKey);
   if (cached) return cached;
@@ -84,15 +85,80 @@ async function getDealingRules(
     // so default to 0.01 which covers most instruments
     const increment = dealingRules.increment?.value ?? 0.01;
 
-    strapi.log.info(`[AITrader] Dealing rules for ${epic}: minDealSize=${minDealSize}, increment=${increment}`);
+    // pip — Capital.com API vraća pip vrednost instrumenta direktno
+    // (npr. 0.0001 za EUR/USD, 0.01 za USD/JPY, 0.01 za XAU/USD)
+    // Ovo je NAJTAČNIJI način da znamo pip size.
+    const instrument = marketDetail.instrument || {};
+    const pip = instrument.pip ?? 0;
+    const instrumentType = marketDetail.instrumentType || marketDetail.type || '';
+    
+    // pipValue: vrednost 1 pipa u account currency (USD) po standardnom lotu
+    // Capital.com API ne vraća pipValue direktno, računamo ga:
+    //   Za forex: 1 pip na standardnom lotu = $10 za USD parove
+    //   Za ostalo: koristimo snapshot cenu i pip da procenimo
+    let pipValue = 0;
+    const snapshot = data.snapshot || {};
+    const bidPrice = snapshot?.bid || 0;
+    const offerPrice = snapshot?.offer || 0;
+    const midPrice = (bidPrice + offerPrice) / 2 || 0;
 
-    const result = { minDealSize, increment };
+    if (pip > 0) {
+      // Izračunaj pip value na osnovu pip-a i tipa instrumenta
+      // Za forex: 1 lot = 100,000 jedinica base currency
+      // pipValue = pip × 100,000 / (exchange_rate ako je USD quote)
+      const instrumentName = (marketDetail.instrumentName || marketDetail.name || epic || '').toUpperCase();
+      const isForex = instrumentType?.toLowerCase() === 'currencies' || 
+                       instrumentType?.toLowerCase() === 'fx' ||
+                       instrumentType?.toLowerCase() === 'forex' ||
+                       (!instrumentType && /^[A-Z]{3}\/[A-Z]{3}$/.test(marketDetail.instrumentName || ''));
+      
+      if (isForex) {
+        // Standard forex: pip value = pip × 100,000
+        // Ako je quote currency USD (EUR/USD, GBP/USD): pipValue = pip × 100,000 / 1 = 10
+        // Ako je base currency USD (USD/JPY): pipValue = pip × 100,000 / (bid ili 1)
+        if (instrumentName.startsWith('USD/') || instrumentName.startsWith('USD')) {
+          pipValue = (pip * 100000) / (midPrice || 1);
+        } else {
+          pipValue = pip * 100000;
+        }
+      } else if (instrumentType?.toLowerCase() === 'commodities' || 
+                 instrumentType?.toLowerCase() === 'commodity' ||
+                 instrumentName.includes('XAU') || instrumentName.includes('XAG') ||
+                 instrumentName.includes('GOLD') || instrumentName.includes('SILVER')) {
+        // Commodities: 1 lot = 100 oz (gold), pip value ≈ $10
+        pipValue = pip * 1000; // Approximate
+        if (pipValue < 1) pipValue = 10.0; // Minimum $10
+      } else if (instrumentType?.toLowerCase() === 'indices' || 
+                 instrumentType?.toLowerCase().includes('index')) {
+        // Indices: pip = 1.0, pip value ≈ $5-10
+        pipValue = pip * 10;
+        if (pipValue < 1) pipValue = 5.0;
+      } else {
+        // Crypto, other: use pip × mid price
+        pipValue = pip * 1000;
+        if (pipValue < 0.1) pipValue = 1.0;
+      }
+    }
+
+    // Fallback ako nismo mogli da izračunamo pip value
+    if (pipValue <= 0) {
+      const isCrypto = instrumentType?.toLowerCase() === 'cryptocurrencies' ||
+                        instrumentType?.toLowerCase() === 'crypto';
+      pipValue = isCrypto ? 1.0 : 10.0;
+    }
+
+    strapi.log.info(
+      `[AITrader] Dealing rules for ${epic}: minDealSize=${minDealSize}, ` +
+      `increment=${increment}, pip=${pip}, pipValue=${pipValue.toFixed(2)}, type=${instrumentType}`
+    );
+
+    const result = { minDealSize, increment, pipValue, pip };
     dealingRulesCache.set(cacheKey, result);
     return result;
   } catch (error: any) {
     // Cannot reach Capital or market not found — use safe defaults
     strapi.log.warn(`[AITrader] Failed to fetch dealing rules for ${epic}: ${error.message}. Using safe defaults.`);
-    const defaults = { minDealSize: 0.01, increment: 0.01 };
+    const defaults = { minDealSize: 0.01, increment: 0.01, pipValue: 10.0, pip: 0.0001 };
     dealingRulesCache.set(cacheKey, defaults);
     return defaults;
   }
