@@ -1224,6 +1224,8 @@ export interface PluginUsersPermissionsUser
     api_identifier: Schema.Attribute.String & Schema.Attribute.Private;
     api_key: Schema.Attribute.String & Schema.Attribute.Private;
     api_password: Schema.Attribute.String & Schema.Attribute.Private;
+    auto_trade_runs_logged_out: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<true>;
     blocked: Schema.Attribute.Boolean & Schema.Attribute.DefaultTo<false>;
     confirmationToken: Schema.Attribute.String & Schema.Attribute.Private;
     confirmed: Schema.Attribute.Boolean & Schema.Attribute.DefaultTo<false>;

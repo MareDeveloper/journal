@@ -122,7 +122,7 @@ export default {
       return ctx.unauthorized('You must be logged in');
     }
 
-    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_max_daily_trades, ai_trader_environment, ai_monitor_auto_execute } = ctx.request.body;
+    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_max_daily_trades, ai_trader_environment, ai_monitor_auto_execute, auto_trade_runs_logged_out } = ctx.request.body;
 
     // Only allow updating specific fields
     const updateData: any = {};
@@ -137,6 +137,7 @@ export default {
     if (ai_trader_max_daily_trades !== undefined) updateData.ai_trader_max_daily_trades = ai_trader_max_daily_trades;
     if (ai_trader_environment !== undefined) updateData.ai_trader_environment = ai_trader_environment;
     if (ai_monitor_auto_execute !== undefined) updateData.ai_monitor_auto_execute = ai_monitor_auto_execute;
+    if (auto_trade_runs_logged_out !== undefined) updateData.auto_trade_runs_logged_out = auto_trade_runs_logged_out;
 
     if (Object.keys(updateData).length === 0) {
       return ctx.badRequest('No valid fields to update');
@@ -226,6 +227,21 @@ export default {
           } catch (e: any) {
             strapi.log.warn(`[UserSettings] Could not refresh Price Engine zones: ${e.message}`);
           }
+        }
+      }
+
+      // Ako je auto_trade_runs_logged_out promenjen, osveži auto-trader konfiguracije
+      // da nova podešavanja "radi dok sam izlogovan" odmah stupe na snagu
+      if (auto_trade_runs_logged_out !== undefined) {
+        try {
+          const { getAutoTrader } = require('../../../services/auto-trader');
+          const autoTrader = getAutoTrader();
+          if (autoTrader && typeof autoTrader.refresh === 'function') {
+            await autoTrader.refresh();
+            strapi.log.info(`[UserSettings] Refreshed Auto-Trader configs after "run while logged out" toggle for user ${numericId}`);
+          }
+        } catch (e: any) {
+          strapi.log.warn(`[UserSettings] Could not refresh Auto-Trader configs: ${e.message}`);
         }
       }
 

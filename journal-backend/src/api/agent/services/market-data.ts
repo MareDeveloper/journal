@@ -716,7 +716,8 @@ export async function getMarketContext(
   pair: string,
   timeframe: '5m' | '15m' | '1H' | '4H' | '1D' = '4H',
   environment: 'demo' | 'real' = 'demo',
-  higherTimeframe?: '15m' | '1H' | '4H' | '1D'
+  higherTimeframe?: '15m' | '1H' | '4H' | '1D',
+  styleLookback?: number
 ): Promise<MarketContext> {
   const epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
   if (!epic) {
@@ -759,9 +760,19 @@ export async function getMarketContext(
   const ema50 = calculateEMA(closes, 50);
   const vwap = calculateVWAP(candles);
   const rsi14 = calculateRSI(closes, 14);
-  const { support, resistance } = detectLevels(candles);
+  // Zone se grade isključivo iz stil-okvira (najnovijih sveća) — ne iz svih
+  // dohvaćenih (96/168). Inače bi S/D zona iz "duboke" istorije (npr. pre 3h na
+  // 5m chartu) formirala preveliku zonu i razvukla SL/TP ($0.97 SL na 5m).
+  // Kada je styleLookback prosleđen, koristimo samo taj broj najnovijih sveća
+  // za S/D zone i support/resistance. Težnju (EMA/VWAP/RSI/trend) i dalje
+  // računamo iz svih sveća — one ne stvaraju "široke zone".
+  const zoneCandles = (styleLookback && styleLookback > 0)
+    ? candles.slice(-Math.min(styleLookback, candles.length))
+    : candles;
+
+  const { support, resistance } = detectLevels(zoneCandles);
   const trend = determineTrend(closes, ema20, ema50);
-  const { supplyZones, demandZones, highVolumeCandles } = detectSupplyDemandZones(candles);
+  const { supplyZones, demandZones, highVolumeCandles } = detectSupplyDemandZones(zoneCandles);
 
   // Fetch higher timeframe trend analysis if requested
   let higherTimeframeTrend: MarketContext['higherTimeframeTrend'] = undefined;
@@ -801,7 +812,13 @@ export async function getMarketContext(
     epic,
     instrumentName: pair,
     price,
-    candles: candles.slice(-20), // Last 20 candles for context (not all 168)
+    // Broj sveća koje vratimo definiše "kontekst" koji i node i LLM koriste.
+    // Kada je styleLookback prosleđen (iz trading style-a), vraćamo isti broj
+    // najnovijih sveća kao što ga koriste S/D zone — da LLM vidi isti kontekst
+    // na kojem su izgrađene zone. Inače (bez stila) ostajemo na 20 sveća.
+    candles: styleLookback
+      ? candles.slice(-Math.min(styleLookback, candles.length))
+      : candles.slice(-20),
     ema20,
     ema50,
     vwap,

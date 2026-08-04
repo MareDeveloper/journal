@@ -28,7 +28,7 @@ import {
 } from './zone-parser';
 import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
 import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
-import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR } from './sl-tp-calculator';
+import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
 
 // ================================================
 // TIPOVI
@@ -1031,9 +1031,40 @@ export class PriceEngine {
         const openPositions = await getOpenPositions(this.strapi, zone.userId, zone.environment);
 
         if (openPositions.length > 0) {
+          // Poredimo po EPIC-u (Capital-ov interni kod) jer je to jedinstven
+          // i isti je u zone.epic i position.epic.
+          // getOpenPositions sada vraća `epic` (instrument epic) i `pair`
+          // (market.instrumentName) i `positionId` (dealId — samo kao fallback).
+          const epicLower = zone.epic?.toLowerCase();
+          const pairNormalized = zone.pair?.toLowerCase().replace('/', '');
+
+          // Normalizuj epic za uporedjivanje (ukloni CS.D. prefiks, .TODAY/.SPOT sufiks)
+          const normalizeEpic = (epic: string): string =>
+            epic.toUpperCase().replace(/^CS\.D\./, '').replace(/\.(?:TODAY|SPOT|WEEKLY|MONTHLY)\..+$/, '');
+
           const positionOnThisPair = openPositions.find(
-            (pos: any) => pos.pair?.toLowerCase() === zone.pair?.toLowerCase() ||
-                          pos.pair?.replace('/', '')?.toLowerCase() === zone.epic?.toLowerCase()
+            (pos: any) => {
+              const posEpic = normalizeEpic(pos.epic || '');
+              const posPair = (pos.pair || '').toLowerCase().replace(/\s/g, '');
+              const posPairNormalized = posPair.replace('/', '');
+              const posDealId = (pos.positionId || '').toLowerCase();
+
+              // 1. PRVI POKUŠAJ: match epic (najpouzdanije)
+              if (epicLower && posEpic) {
+                const zoneEpicNorm = normalizeEpic(zone.epic || '');
+                if (zoneEpicNorm === posEpic) return true;
+                if (zoneEpicNorm.includes(posEpic) || posEpic.includes(zoneEpicNorm)) return true;
+              }
+
+              // 2. Match normalized pair name (bez "/")
+              if (pairNormalized && posPairNormalized.includes(pairNormalized)) return true;
+
+              // 3. Fallback: match original posPair i dealId
+              if (pairNormalized && (posPair.includes(pairNormalized) || posPairNormalized.includes(pairNormalized))) return true;
+              if (epicLower && (posDealId.includes(epicLower) || epicLower.includes(posDealId))) return true;
+
+              return false;
+            }
           );
 
           if (positionOnThisPair) {
@@ -1189,9 +1220,36 @@ export class PriceEngine {
           const openPositionsCheck = await getOpenPositions(this.strapi, zone.userId, zone.environment);
 
           if (openPositionsCheck.length > 0) {
+            const epicLower = zone.epic?.toLowerCase();
+            const pairNormalized = zone.pair?.toLowerCase().replace('/', '');
+
+            // Normalizuj epic za uporedjivanje (ukloni CS.D. prefiks, .TODAY/.SPOT sufiks)
+            const normalizeEpic = (epic: string): string =>
+              epic.toUpperCase().replace(/^CS\.D\./, '').replace(/\.(?:TODAY|SPOT|WEEKLY|MONTHLY)\..+$/, '');
+
             const positionOnThisPair = openPositionsCheck.find(
-              (pos: any) => pos.pair?.toLowerCase() === zone.pair?.toLowerCase() ||
-                            pos.pair?.replace('/', '')?.toLowerCase() === zone.epic?.toLowerCase()
+              (pos: any) => {
+                const posEpic = normalizeEpic(pos.epic || '');
+                const posPair = (pos.pair || '').toLowerCase().replace(/\s/g, '');
+                const posPairNormalized = posPair.replace('/', '');
+                const posDealId = (pos.positionId || '').toLowerCase();
+
+                // 1. PRVI POKUŠAJ: match epic (najpouzdanije)
+                if (epicLower && posEpic) {
+                  const zoneEpicNorm = normalizeEpic(zone.epic || '');
+                  if (zoneEpicNorm === posEpic) return true;
+                  if (zoneEpicNorm.includes(posEpic) || posEpic.includes(zoneEpicNorm)) return true;
+                }
+
+                // 2. Match normalized pair name (bez "/")
+                if (pairNormalized && posPairNormalized.includes(pairNormalized)) return true;
+
+                // 3. Fallback: match original posPair i dealId
+                if (pairNormalized && (posPair.includes(pairNormalized) || posPairNormalized.includes(pairNormalized))) return true;
+                if (epicLower && (posDealId.includes(epicLower) || epicLower.includes(posDealId))) return true;
+
+                return false;
+              }
             );
             if (positionOnThisPair) {
               this.strapi.log.warn(`[PriceEngine] ⏭️ ABORTING trade for ${zone.pair}: position opened during LLM analysis`);
@@ -1441,7 +1499,8 @@ export class PriceEngine {
           pair,
           (timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
           firstZone.environment,
-          higherTf || undefined
+          higherTf || undefined,
+          STYLE_CANDLE_COUNT[(firstZone.style || '').toLowerCase()] || DEFAULT_STYLE_CANDLE_COUNT
         );
       } catch (err: any) {
         strapi.log.warn(`[PriceEngine] Phase 0: Could not fetch market context: ${err.message}`);
@@ -1949,11 +2008,11 @@ Respond with this EXACT JSON structure. No other text:
       // Trading style određuje količinu konteksta i instrukcije za LLM
       const style = zone.style || 'day_trading';
       // Broj prethodnih sveća koje šaljemo LLM-u zavisi od stila:
-      // - Scalping: 8 sveća (brza reakcija, samo immediate context)
-      // - Day Trading: 20 sveća (balans brzine i analize)
-      // - Swing: 30 sveća (širi kontekst, više potvrda)
-      // - s_and_r / s_and_d / combined: 20 sveća (kao day_trading)
-      const styleCandleCount = style === 'scalping' ? 8 : style === 'swing' ? 30 : 20;
+      // Broj sveća za LLM kontekst — centralna STYLE_CANDLE_COUNT tabela
+      // (scalping=20, day_trading=50, swing=100, position=150, long_term=200).
+      // Isti broj se koristi i za S/D zone (node), pa su LLM i node konzistentni.
+      const styleKey = (style || '').toLowerCase();
+      const styleCandleCount = STYLE_CANDLE_COUNT[styleKey] || DEFAULT_STYLE_CANDLE_COUNT;
 
       // Zone boundary touch detection
       const touchedUpperBoundary = candle.high >= zone.entryZoneMax;
@@ -1984,7 +2043,8 @@ Respond with this EXACT JSON structure. No other text:
           zone.pair,
           (zone.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
           zone.environment,
-          higherTf  // ← Prosleđujemo viši timeframe za multi-timeframe trend analizu
+          higherTf,  // ← Viši timeframe za multi-timeframe trend analizu
+          STYLE_CANDLE_COUNT[styleKey] || DEFAULT_STYLE_CANDLE_COUNT // ← S/D zone ograničene na stil-okvir
         );
 
         if (marketCtx) {
@@ -2020,7 +2080,8 @@ Demand Zones (high-volume bullish candles = support): ${marketCtx.demandZones.le
 High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.length > 0 ? marketCtx.highVolumeCandles.map((c: any) => `${c.direction} @ ${c.price.toFixed(4)} (vol: ${c.volume})`).join(', ') : 'N/A'}${higherTfStr}`;
 
           //           Poslednjih N sveća (pre zatvorene) za trend kontekst
-          //           Broj zavisi od trading style-a: scalping=8, day_trading=20, swing=30
+          //           Broj = STYLE_CANDLE_COUNT po stilu (scalping=20, day_trading=50, swing=100...)
+          //           Isti broj koristi i node za S/D zone — LLM vidi isti kontekst.
           const recentCandles = marketCtx.candles || [];
           if (recentCandles.length > 1) {
             // Uzmi poslednjih styleCandleCount, ali isključi trenutnu (close) candle
@@ -2348,7 +2409,7 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     const atr = this.calculateSimpleATR(zone.epic);
 
     // Izračunaj Stop Loss — strukturalni (iza candle) ili ATR-based
-    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent);
+    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style);
 
     // Odredi Risk:Reward ratio — dinamički, na osnovu prioriteta:
     //   1. zone.riskRewardRatio (manual, user-set)
@@ -2577,7 +2638,8 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     direction: 'BUY' | 'SELL',
     entryPrice: number,
     atr: number,
-    candle?: CandleCloseEvent
+    candle?: CandleCloseEvent,
+    tradingStyle?: string
   ): number {
     // Ako imamo candle event, koristimo ga za strukturalni context
     let marketCtxForSL: any = undefined;
@@ -2592,8 +2654,16 @@ If ANY check fails: setupValid=false, explain which check failed.`;
       entryPrice,
       atr,
       marketCtx: marketCtxForSL,
+      tradingStyle, // Stil iz zone/strategije — upravlja SL cap (× ATR)
     });
 
+    // PE koristi uski kontekst (poslednja sveća), pa reject ovde praktično nikad
+    // ne nastupi. Ipak, iz tip-sigurnosti: ako SL/TP nisu definisani, padnemo
+    // na ATR-based SL (1.5× ATR) — isto što i "nema strukture" grana.
+    if (result.rejected || !result.stopLoss) {
+      const fallback = atr * 1.5;
+      return direction === 'BUY' ? entryPrice - fallback : entryPrice + fallback;
+    }
     return result.stopLoss;
   }
 

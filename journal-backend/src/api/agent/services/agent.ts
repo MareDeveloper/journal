@@ -13,6 +13,7 @@
 import axios from 'axios';
 import 'dotenv/config';
 import { getMarketContext, getMarketSnapshots } from './market-data';
+import { STYLE_CANDLE_COUNT } from '../../../services/sl-tp-calculator';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext } from './prompts';
 
 // ================================================
@@ -500,7 +501,9 @@ export async function analyzeWithAgent(
             userIdNum,
             intent.pair,
             (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H',
-            context.traderEnvironment as 'demo' | 'real'
+            context.traderEnvironment as 'demo' | 'real',
+            undefined,
+            intent.trading_style ? STYLE_CANDLE_COUNT[intent.trading_style.toLowerCase()] || 50 : undefined
           );
           marketContextStr = formatMarketContext(marketContext);
         } catch (err: any) {

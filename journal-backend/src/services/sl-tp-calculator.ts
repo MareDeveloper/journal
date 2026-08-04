@@ -34,15 +34,45 @@ export interface SLTPInput {
     demandZones?: { min: number; max: number }[];
   };
   riskRewardRatio?: number;       // Iz strategije (opciono, default 2.0)
+  /**
+   * Trading style korisnika (npr. 'scalping', 'day_trading', 'swing', 's_and_d'...).
+   * Određuje koliko daleko SL sme da bude u odnosu na ATR timeframe-a.
+   * Scalping = najuži cap, swing (dugoročni) = najširi cap.
+   */
+  tradingStyle?: string;
+  /**
+   * Maksimalna dozvoljena SL distanca od ulaza (u jedinicama cene).
+   * Ako bi trejd završio sa SL distancom većom od ovog praga (npr. jer je
+   * jedina dostupna struktura/demand-sveća predaleko od ulaza i ne pristaje
+   * datoj timeframu), SL/TP se NE postavlja — umesto toga `calculateSLTP`
+   * vraća `rejected: true`.
+   *
+   * Ovo sprečava "rastegnute" trejdove (npr. SL od $0.97 na 5m scalping chartu)
+   * koji traju danima i donose malu dobit jer ne pristaju datoj timeframu.
+   *
+   * Ako nije prosleđen, koristi se interni stil-cap (`atr × STYLE_SL_CAP_MULTIPLIER`).
+   *
+   * Ne utiče na user-set risk % (rizik ostaje isključivo na `riskPercent` u
+   * pozivajućem kodu — ovde se NIKAD ne hardkoduje).
+   */
+  maxStructuralSLDistance?: number;
 }
 
 export interface SLTPResult {
-  stopLoss: number;
-  takeProfit: number;
+  stopLoss: number | null;
+  takeProfit: number | null;
   priceRisk: number;
   slDistance: number;             // Apsolutna distance od entry do SL
-  slMethod: 'structural' | 'atr_structural' | 'atr_minimum' | 'aggressive';
+  slMethod: 'structural' | 'atr_structural' | 'atr_minimum' | 'aggressive' | 'rejected';
   tpMethod: 'risk_reward' | 'resistance_level';
+  /**
+   * Da li je trejd odbijen jer je SL/TP rastojanje preveliko za dati trading stil
+   * (trejd "rastegnut" — ne pristaje timeframu, trajao bi danima itd.).
+   * Kada je `true`, pozivalac NE sme da izvrši trejd.
+   */
+  rejected?: boolean;
+  /** Razlog odbijanja (za log/UI). Popunjeno kada je `rejected: true`. */
+  rejectReason?: string;
 }
 
 // ================================================
@@ -55,6 +85,67 @@ const MIN_ATR_MULTIPLIER = 1.0;
 const RECOMMENDED_ATR_MULTIPLIER = 1.5;
 /** Default Risk:Reward ratio */
 const DEFAULT_RR = 2.0;
+
+/**
+ * Maksimalni SL cap (u × ATR timeframe-a) po trading stilu.
+ *
+ * Problem koji rešava:
+ *   Strukturalna S/D zona može biti široka (npr. od 5m sveće sa velikim wick-om),
+ *   pa `calculateSLTP` stavi SL daleko od entry-ja ($0.97 na 5m chartu).
+ *   To pravi trejd koji se ne može zatvoriti u razumnom vremenu za taj timeframe.
+ *
+ * Ovim kapujemo SL distancu na `capMultiplier × ATR` — ATR je specifičan za
+ * timeframe (5m ATR je mali, 4H ATR je veliki), pa isti relativni multiplikator
+ * radi ispravno na SVIM timeframe-ovima.
+ *
+ * Stilovi koji drže pozicije kraće (scalping) dobijaju uži cap,
+ * dugoročni stilovi (swing) širi cap.
+ */
+const STYLE_SL_CAP_MULTIPLIER: Record<string, number> = {
+  scalping: 1.5,      // Najuži — brzi ulaz/izlaz
+  day_trading: 2.5,   // Intraday
+  s_and_r: 2.5,       // Support & Resistance
+  s_and_d: 2.5,       // Supply & Demand
+  combined: 3.0,      // Kombinovano
+  swing: 4.0,         // Najširi — drži pozicije danima
+};
+
+/** Default cap ako stil nije poznat */
+const DEFAULT_SL_CAP_MULTIPLIER = 3.0;
+
+/**
+ * Broj sveća (kontekst) koji se koristi za trading style strategije.
+ *
+ * Ovo je JEDINSTVENI izvor istine za "koliko sveća" koristi:
+ *   - LLM analiza (broj sveća koje LLM dobija u promptu)
+ *   - S/D zona + support/resistance izračun (node/backend) — da i node
+ *     i LLM rade nad istim, ograničenim kontekstom.
+ *
+ * Ranije je backend formirao S/D zone iz SVH dohvaćenih sveća (npr. 96 na 5m),
+ * što je davalo prevelike zone i široki SL/TP opseg (.e.g $0.97 SL na 5m).
+ * Sada se zone takođe grade samo iz ovog broja najnovijih sveća, pa je
+ * kontekst (i posledično zona/SL/TP) "svež" i prilagođen stilu.
+ *
+ * Vrednosti su dogovorene sa korisnikom:
+ *   scalping   → 20   (na 5m ≈ 100 min / 1h40m — dovoljno za brzu zonu)
+ *   day_trading→ 50
+ *   swing      → 100
+ *   position   → 150
+ *   long_term  → 200
+ */
+export const STYLE_CANDLE_COUNT: Record<string, number> = {
+  scalping:    20,
+  day_trading: 50,
+  s_and_r:     50,
+  s_and_d:     50,
+  combined:    100,
+  swing:       100,
+  position:    150,
+  long_term:   200,
+};
+
+/** Default broj sveća ako stil nije poznat */
+export const DEFAULT_STYLE_CANDLE_COUNT = 50;
 
 // ================================================
 // GLAVNA FUNKCIJA
@@ -72,7 +163,7 @@ const DEFAULT_RR = 2.0;
  *   5. Ako je TP preblizu (manje od SL distance), povećavamo RR
  */
 export function calculateSLTP(input: SLTPInput): SLTPResult {
-  const { direction, entryPrice, atr, marketCtx, riskRewardRatio } = input;
+  const { direction, entryPrice, atr, marketCtx, riskRewardRatio, tradingStyle } = input;
   const rr = riskRewardRatio || DEFAULT_RR;
 
   // ================================================
@@ -82,16 +173,33 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   const atrMinDistance = atr * MIN_ATR_MULTIPLIER;
   const atrRecommendedDistance = atr * RECOMMENDED_ATR_MULTIPLIER;
 
+  // Maksimalna dozvoljena SL distanca u × ATR timeframe-a (zavisi od trading stila).
+  // Ovo sprečava da široka strukturalna S/D zona stvori SL koji je previše daleko
+  // od entry-ja za dati timeframe (npr. $0.97 SL na 5m chartu koji se ne može
+  // zatvoriti ceo dan). ATR je specifičan za timeframe, pa isti multiplikator
+  // radi ispravno na svim timeframe-ovima (5m ATR mali → mali cap, 4H ATR veliki → veliki cap).
+  const styleKey = (tradingStyle || '').trim().toLowerCase();
+  const slCapMultiplier = STYLE_SL_CAP_MULTIPLIER[styleKey] || DEFAULT_SL_CAP_MULTIPLIER;
+  // Ako je pozivalac eksplicitno prosledio granicu (npr. kroz stil-okvir
+  // koliko sveća LLM/backend sme da koristi za strukturu), poštujemo je.
+  // U suprotnom padamo na interni stil-cap (`atr × multiplikator`).
+  const maxSlDistance = input.maxStructuralSLDistance ?? atr * slCapMultiplier;
+
   let structuralSL: number | null = null;
   let slMethod: SLTPResult['slMethod'] = 'atr_minimum';
 
+  // Strukturalni SL sme da postoji SAMO unutar stil-okvira (maxSlDistance).
+  // Ako je najbliža S/D zona ili support/resistance predaleko od ulaza —
+  // on pripada starijem kontekstu i ne pristaje datoj timeframu (npr. S/D nivo
+  // iz pre 3h na 5m scalping chartu). Takve "daleke" nivoe ignorišemo;
+  // strukturu tražimo isključivo u skorijem intervalu oko ulaza.
   if (marketCtx) {
     if (direction === 'BUY') {
       // Za BUY: SL ide ispod entry-ja — tražimo najbliži support/demand nivo ispod
-      structuralSL = findBestSupportBelow(entryPrice, marketCtx);
+      structuralSL = findBestSupportBelow(entryPrice, marketCtx, maxSlDistance);
     } else {
       // Za SELL: SL ide iznad entry-ja — tražimo najbliži rezistance/supply nivo iznad
-      structuralSL = findBestResistanceAbove(entryPrice, marketCtx);
+      structuralSL = findBestResistanceAbove(entryPrice, marketCtx, maxSlDistance);
     }
   }
 
@@ -102,7 +210,7 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
     const structuralDistance = Math.abs(entryPrice - structuralSL);
 
     if (structuralDistance >= atrRecommendedDistance) {
-      // Strukturalni nivo je dovoljno udaljen — koristimo ga
+      // Strukturalni nivo je dovoljno udaljen — koristimo ga (ali ograničen cap-om ispod)
       stopLoss = structuralSL;
       slMethod = 'structural';
     } else if (structuralDistance >= atrMinDistance) {
@@ -136,7 +244,45 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   }
 
   // ================================================
-  // 2. Zaokruži SL na "lep" broj (psychološki nivo)
+  // 2a. SL RANGE CHECK — odbij trejd ako je SL "rastegnut" preko stil-okvira
+  // ================================================
+  // Ako bi SL distance premašila maksimalnu dozvoljenu za dati trading stil
+  // (za scalping najuži, za swing najširi), to znači da jedina dostupna
+  // struktura/SD zona je predaleko od ulaza i ne pristaje datoj timeframu.
+  // Takav trejd bi trajao danima i (sa fiksnim user-set risk %) davao toliko
+  // male pozicije (~6 jedinica) da nije vredan. Umesto da "ulepimo" SL na cap
+  // i uđemo silom, odbijamo trejd — pozivalac NE sme da ga izvrši.
+  //
+  // Ovo je GLOBALNO za sve stilove (scalping/day_trading/s_and_r/s_and_d/
+  // combined/swing) i za sve timeframove, bez hardkodovanja user-set risk %.
+  const rawSlDistance = Math.abs(entryPrice - stopLoss);
+  if (maxSlDistance > 0 && rawSlDistance > maxSlDistance) {
+    try {
+      // eslint-disable-next-line no-console
+      console.log(
+        `[SLTP] 🔴 REJECT: SL too wide for style "${styleKey || 'default'}" — ` +
+        `raw dist ${rawSlDistance.toFixed(5)} > max ${maxSlDistance.toFixed(5)} (` +
+        `${slCapMultiplier}× ATR). Zone too far — skipping trade instead of opening a "stretched" one.`
+      );
+    } catch { /* ignore */ }
+
+    return {
+      stopLoss: null,
+      takeProfit: null,
+      priceRisk: 0,
+      slDistance: rawSlDistance,
+      slMethod: 'rejected',
+      tpMethod: 'risk_reward',
+      rejected: true,
+      rejectReason:
+        `SL distance ${rawSlDistance.toFixed(5)} exceeds max ${maxSlDistance.toFixed(5)} ` +
+        `for trading style "${styleKey || 'default'}". Zone/structure is too far from entry — ` +
+        `trade would be stretched and not suit the timeframe.`,
+    };
+  }
+
+  // ================================================
+  // 2b. Zaokruži SL na "lep" broj (psychološki nivo)
   // ================================================
   stopLoss = roundToNicePrice(stopLoss, direction === 'BUY' ? 'down' : 'up');
 
@@ -215,9 +361,14 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
  */
 function findBestSupportBelow(
   price: number,
-  ctx: { candles: { high: number; low: number; close: number; open: number }[]; supportLevels?: number[]; demandZones?: { min: number; max: number }[] }
+  ctx: { candles: { high: number; low: number; close: number; open: number }[]; supportLevels?: number[]; demandZones?: { min: number; max: number }[] },
+  maxDistance?: number
 ): number | null {
   let bestLevel: number | null = null;
+
+  // Helper: da li je nivo dozvoljen (u stil-okviru oko ulaza)?
+  const withinOkvir = (level: number): boolean =>
+    maxDistance === undefined || maxDistance <= 0 || Math.abs(price - level) <= maxDistance;
 
   // 1. Demand zone ispod cene (najveći prioritet — institucionalni nivo)
   if (ctx.demandZones && ctx.demandZones.length > 0) {
@@ -225,7 +376,7 @@ function findBestSupportBelow(
       if (dz.min < price) {
         const zoneLow = Math.min(dz.min, dz.max);
         // Uzmi donji deo zone (konzervativno)
-        if (bestLevel === null || zoneLow > bestLevel) {
+        if (withinOkvir(zoneLow) && (bestLevel === null || zoneLow > bestLevel)) {
           bestLevel = zoneLow;
         }
       }
@@ -236,7 +387,7 @@ function findBestSupportBelow(
   if (ctx.supportLevels && ctx.supportLevels.length > 0) {
     for (const sl of ctx.supportLevels) {
       if (sl < price) {
-        if (bestLevel === null || sl > bestLevel) {
+        if (withinOkvir(sl) && (bestLevel === null || sl > bestLevel)) {
           bestLevel = sl;
         }
       }
@@ -250,7 +401,7 @@ function findBestSupportBelow(
     const recentCandles = ctx.candles.slice(-5);
     for (const c of recentCandles) {
       if (c.low < price) {
-        if (bestLevel === null || c.low > bestLevel) {
+        if (withinOkvir(c.low) && (bestLevel === null || c.low > bestLevel)) {
           bestLevel = c.low;
         }
       }
@@ -272,16 +423,21 @@ function findBestSupportBelow(
  */
 function findBestResistanceAbove(
   price: number,
-  ctx: { candles: { high: number; low: number; close: number; open: number }[]; resistanceLevels?: number[]; supplyZones?: { min: number; max: number }[] }
+  ctx: { candles: { high: number; low: number; close: number; open: number }[]; resistanceLevels?: number[]; supplyZones?: { min: number; max: number }[] },
+  maxDistance?: number
 ): number | null {
   let bestLevel: number | null = null;
+
+  // Helper: da li je nivo dozvoljen (u stil-okviru oko ulaza)?
+  const withinOkvir = (level: number): boolean =>
+    maxDistance === undefined || maxDistance <= 0 || Math.abs(price - level) <= maxDistance;
 
   // 1. Supply zone iznad cene (najveći prioritet — institucionalni nivo)
   if (ctx.supplyZones && ctx.supplyZones.length > 0) {
     for (const sz of ctx.supplyZones) {
       if (sz.max > price) {
         const zoneHigh = Math.max(sz.min, sz.max);
-        if (bestLevel === null || zoneHigh < bestLevel) {
+        if (withinOkvir(zoneHigh) && (bestLevel === null || zoneHigh < bestLevel)) {
           bestLevel = zoneHigh;
         }
       }
@@ -292,7 +448,7 @@ function findBestResistanceAbove(
   if (ctx.resistanceLevels && ctx.resistanceLevels.length > 0) {
     for (const rl of ctx.resistanceLevels) {
       if (rl > price) {
-        if (bestLevel === null || rl < bestLevel) {
+        if (withinOkvir(rl) && (bestLevel === null || rl < bestLevel)) {
           bestLevel = rl;
         }
       }
@@ -304,7 +460,7 @@ function findBestResistanceAbove(
     const recentCandles = ctx.candles.slice(-5);
     for (const c of recentCandles) {
       if (c.high > price) {
-        if (bestLevel === null || c.high < bestLevel) {
+        if (withinOkvir(c.high) && (bestLevel === null || c.high < bestLevel)) {
           bestLevel = c.high;
         }
       }
