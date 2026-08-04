@@ -4,6 +4,7 @@
  */
 
 import { getMarketContext } from '../../agent/services/market-data';
+import { STYLE_CANDLE_COUNT } from '../../../services/sl-tp-calculator';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { getMonitorSettings } from '../controllers/ai-monitor';
@@ -658,7 +659,9 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
 
     strapi.log.info(`[AI Monitor] 🟡 STEP 2/5: User settings for ${pair}: environment=${traderEnvironment}, email=${userEmail || 'none'}, hasTradingPlan=${hasTradingPlan}, accountBalance=${accountBalance}, riskPercent=${riskPercent}%`);
 
-    const marketContext = await getMarketContext(strapi, userId, pair, timeframe as any, traderEnvironment);
+    const marketContext = await getMarketContext(
+      strapi, userId, pair, timeframe as any, traderEnvironment, undefined, STYLE_CANDLE_COUNT[tradingStyle] || 50
+    );
     const marketContextStr = formatMarketContext(marketContext);
 
     strapi.log.info(`[AI Monitor] 🟡 STEP 3/5: Market context for ${pair}: price=${marketContext?.price?.mid || 'N/A'}, bid=${marketContext?.price?.bid || 'N/A'}, ask=${marketContext?.price?.ask || 'N/A'}, trend=${marketContext?.trend || 'N/A'}, candles=${marketContext?.candles?.length || 0}, supportLevels=${marketContext?.supportLevels?.length || 0}, resistanceLevels=${marketContext?.resistanceLevels?.length || 0}, ema20=${marketContext?.ema20 || 'N/A'}, ema50=${marketContext?.ema50 || 'N/A'}, rsi=${marketContext?.rsi14 || 'N/A'}`);

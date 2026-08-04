@@ -16,7 +16,7 @@
 import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-breaker';
 import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
 import type { MarketContext } from '../api/agent/services/market-data';
-import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR } from './sl-tp-calculator';
+import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
 // ================================================
@@ -36,6 +36,8 @@ export interface AutoTradeConfig {
   riskPercent: number;        // Iz Trading Settings (risk_percent)
   maxDailyTrades: number;     // Iz Trading Settings (ai_trader_max_daily_trades)
   riskRewardRatio?: number;   // Iz strategije
+  /** Da li auto-trader sme da trguje za ovog korisnika i kada je izlogovan (nema aktivnu sesiju) */
+  runsWhenLoggedOut: boolean;
 }
 
 interface ZoneRetestInfo {
@@ -74,14 +76,12 @@ interface AutoTradeState {
 // Ove vrednosti kontrolišu koliko sveća se prosleđuje LLM-u za analizu.
 // Veći broj = više konteksta, ali i više tokena.
 // Style dolazi iz strategije koju je korisnik selektovao (ne hardkodovano).
-const STYLE_CANDLE_COUNT_LLM: Record<string, number> = {
-  'scalping': 8,       // Brza reakcija, immediate context
-  'day_trading': 20,   // Dnevni kontekst
-  'swing': 30,         // Širi kontekst za swing
-  's_and_r': 20,       // Support & Resistance — kao day_trading
-  's_and_d': 20,       // Supply & Demand — kao day_trading
-  'combined': 20,      // Kombinovano — kao day_trading
-};
+// Broj sveća po stilu je CENTRALNO definisan u sl-tp-calculator.ts
+// (STYLE_CANDLE_COUNT) i koristi se JEDINSTVENO i za LLM i za node zone.
+// Uklonjena je stara lokalna tabela (scalping=8, day=20, swing=30) koja se
+// razlikovala od stvarnog broja sveća koje zone koriste — to je bio uzrok
+// što su S/D zone (iz 96 sveća) bile prevelike u odnosu na LLM kontekst (8).
+// Sada i LLM i zone koriste isti STYLE_CANDLE_COUNT (scalping=20 i sl.).
 
 // ================================================
 // AUTO TRADER KLASA
@@ -161,6 +161,16 @@ export class AutoTrader {
 
   constructor(strapi: any) {
     this.strapi = strapi;
+  }
+
+  /**
+   * Broj sveća (kontekst) za dati trading style — koristi centralnu
+   * STYLE_CANDLE_COUNT tabelu iz sl-tp-calculator.ts.
+   * Ovaj isti broj koriste i LLM i node zone, tako da su konzistentni.
+   */
+  private getStyleCandleCount(style?: string): number {
+    const key = (style || '').trim().toLowerCase();
+    return STYLE_CANDLE_COUNT[key] || DEFAULT_STYLE_CANDLE_COUNT;
   }
 
   // ================================================
@@ -335,6 +345,33 @@ export class AutoTrader {
       const state = this.states.get(key);
       if (!state || !state.active) continue;
 
+      // ================================================
+      // SESSION GATING — auto-trader i sesija korisnika
+      // ================================================
+      // Kada korisnik NIJE omogućio "radi i kada sam izlogovan",
+      // auto-trader trguje samo dok korisnik ima aktivnu sesiju.
+      // Kada je `runsWhenLoggedOut` true (default), auto-trader radi
+      // nezavisno od sesije (sve vreme, dok je server pokrenut).
+      if (!config.runsWhenLoggedOut) {
+        const { SessionTracker } = await import('./session-tracker.js');
+        if (!SessionTracker.hasUserActive(config.userId)) {
+          // Bešumno preskačemo — korisnik nije aktivan i ovo nije dozvoljeno.
+          // Logujemo retko (jednom u 5 min po user-u) da ne zatrpamo log.
+          const gateLogKey = `session_gate:${config.userId}`;
+          const lastGateLog = this.lastBrokenLogged.get(gateLogKey) || 0;
+          if (Date.now() - lastGateLog > 300000) {
+            this.lastBrokenLogged.set(gateLogKey, Date.now());
+            this.strapi.log.info(
+              `[AutoTrader] ⏸️ User ${config.userId} has no active session and "run while logged out" is OFF — pausing ${config.pair}`
+            );
+          }
+          continue;
+        }
+      }
+      // ================================================
+      // KRAJ SESSION GATING
+      // ================================================
+
       // Resetuj dnevni brojač ako je novi dan
       this.resetDailyCounterIfNeeded(state);
 
@@ -494,6 +531,82 @@ export class AutoTrader {
     // KRAJ SPREAD CIRCUIT BREAKER
     // ================================================
 
+    // ================================================
+    // HARD LIMIT (RANO): Ako već postoji otvorena pozicija na ovom paru,
+    // preskačemo ZONE i LLM analizu u potpunosti — ne trošimo API pozive.
+    // Ovo je preseljeno RANO (pre fetch-ova sveća/zona) da bi se zaista
+    // "preskočila analiza" kada je pozicija otvorena, i prikazuje log
+    // na frontendu "Open position detected - skipping analyze".
+    // ================================================
+    try {
+      const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
+      const openPositions = await getOpenPositions(this.strapi, config.userId, config.environment);
+
+      if (openPositions.length > 0) {
+        // Poredimo po EPIC-u (Capital-ov interni kod) jer je to jedinstven
+        // i isti je u config.epic i position.epic.
+        // getOpenPositions vraća:
+        //   - epic: Capital instrument epic (npr. "XAUUSD", "EURUSD", "GOLD")
+        //   - pair: market.instrumentName (npr. "Gold Spot", "EUR/USD")
+        //   - positionId: dealId (NIJE epic — koristimo tek kao fallback)
+        const epicLower = config.epic?.toLowerCase();
+        const pairNormalized = config.pair?.toLowerCase().replace('/', '');
+
+        // Normalizuj epic za uporedjivanje (ukloni CS.D. prefiks, .TODAY/.SPOT sufiks)
+        const normalizeEpic = (epic: string): string =>
+          epic.toUpperCase().replace(/^CS\.D\./, '').replace(/\.(?:TODAY|SPOT|WEEKLY|MONTHLY)\..+$/, '');
+
+        const positionOnThisPair = openPositions.find(
+          (pos: any) => {
+            const posEpic = normalizeEpic(pos.epic || '');
+            const posPair = (pos.pair || '').toLowerCase().replace(/\s/g, '');
+            const posPairNormalized = posPair.replace('/', '');
+            const posDealId = (pos.positionId || '').toLowerCase();
+
+            // 1. PRVI POKUŠAJ: match epic (najpouzdanije)
+            if (epicLower && posEpic) {
+              const cfgEpicNorm = normalizeEpic(config.epic || '');
+              if (cfgEpicNorm === posEpic) return true;
+              if (cfgEpicNorm.includes(posEpic) || posEpic.includes(cfgEpicNorm)) return true;
+            }
+
+            // 2. Match normalized pair name (bez "/") — npr. "xauusd" === "xauusd"
+            if (pairNormalized && posPairNormalized.includes(pairNormalized)) return true;
+
+            // 3. Fallback: match original posPair (Capital name) i dealId
+            if (pairNormalized && (posPair.includes(pairNormalized) || posPairNormalized.includes(pairNormalized))) return true;
+            if (epicLower && (posDealId.includes(epicLower) || epicLower.includes(posDealId))) return true;
+
+            return false;
+          }
+        );
+
+        if (positionOnThisPair) {
+          // ⚡ Log samo jednom u 60 sekundi dok je pozicija otvorena
+          const positionLogKey = `open_pos:${config.userId}:${config.pair}`;
+          const lastPosLog = this.lastBrokenLogged.get(positionLogKey) || 0;
+          if (Date.now() - lastPosLog > 60 * 1000) {
+            this.lastBrokenLogged.set(positionLogKey, Date.now());
+            this.emitSocketEvent('price-engine:log', {
+              userId: config.userId,
+              phase: 'phase3',
+              status: 'skipped_position_open',
+              pair: config.pair,
+              timeframe: config.timeframe,
+              message: `[Auto] ⏸️ ${config.pair}: Open position detected - skipping analyze`,
+              timestamp: Date.now(),
+            });
+          }
+          return; // Preskačemo analizu zona i LLM
+        }
+      }
+    } catch (err: any) {
+      this.strapi.log.warn(`[AutoTrader] ⚠️ Failed to check open positions: ${err.message}`);
+    }
+    // ============================================
+    // KRAJ HARD LIMIT (RANO)
+    // ============================================
+
     // Dohvati sveće i izračunaj zone (jedan API poziv umesto dva)
     const { getMarketContext } = await import('../api/agent/services/market-data.js');
 
@@ -522,7 +635,8 @@ export class AutoTrader {
         config.pair,
         config.timeframe as any,
         config.environment,
-        higherTf
+        higherTf,
+        this.getStyleCandleCount(config.style) // ograniči zone na stil-okvir
       ).catch(() => null);
 
       if (marketCtx) {
@@ -663,66 +777,8 @@ export class AutoTrader {
     // ============================================
     // KRAJ CANDLE CHANGE CHECK
     // ============================================
-
-    // ============================================
-    // HARD LIMIT: Proveri otvorene pozicije pre LLM poziva
-    // ============================================
-    // Ako već postoji otvorena pozicija na ovom paru, preskačemo LLM
-    // i čekamo da se pozicija zatvori.
-    try {
-      const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
-      const openPositions = await getOpenPositions(this.strapi, config.userId, config.environment);
-
-      if (openPositions.length > 0) {
-        // Poredimo po EPIC-u (Capital-ov interni kod) jer je to jedinstven
-        // i isti je u config.epic i u position.epic.
-        // getOpenPositions vraća pair kao market.instrumentName (npr. "EUR/USD")
-        // i positionId koji sadrži epic. Poredimo oba načina.
-        const epicLower = config.epic?.toLowerCase();
-        const pairNormalized = config.pair?.toLowerCase().replace('/', '');
-        
-        const positionOnThisPair = openPositions.find(
-          (pos: any) => {
-            const posPair = (pos.pair || '').toLowerCase().replace(/\s/g, '');
-            const posPairNormalized = posPair.replace('/', '');
-            const posEpic = (pos.positionId || '').toLowerCase();
-            
-            // Pokušaj match EPIC-a (via positionId)
-            if (epicLower && (posEpic.includes(epicLower) || epicLower.includes(posEpic))) return true;
-            
-            // Pokušaj match normalized pair name (bez "/")
-            if (pairNormalized && posPairNormalized.includes(pairNormalized)) return true;
-            
-            // Pokušaj match originalnog posPair (Capital name)
-            return pairNormalized && (posPair.includes(pairNormalized) || posPairNormalized.includes(pairNormalized));
-          }
-        );
-
-        if (positionOnThisPair) {
-          // ⚡ Log samo jednom u 60 sekundi dok je pozicija otvorena
-          const positionLogKey = `open_pos:${config.userId}:${config.pair}`;
-          const lastPosLog = this.lastBrokenLogged.get(positionLogKey) || 0;
-          if (Date.now() - lastPosLog > 60 * 1000) {
-            this.lastBrokenLogged.set(positionLogKey, Date.now());
-            this.emitSocketEvent('price-engine:log', {
-              userId: config.userId,
-              phase: 'phase3',
-              status: 'skipped_position_open',
-              pair: config.pair,
-              timeframe: config.timeframe,
-              message: `[Auto] ⏸️ ${config.pair}: Open position detected - waiting for close`,
-              timestamp: Date.now(),
-            });
-          }
-          return;
-        }
-      }
-    } catch (err: any) {
-      this.strapi.log.warn(`[AutoTrader] ⚠️ Failed to check open positions: ${err.message}`);
-    }
-    // ============================================
-    // KRAJ HARD LIMIT
-    // ============================================
+    // (Napomena: otvorene pozicije se proveravaju RANO, na početku checkSetup-a,
+    // pre fetch-ova sveća/zona — vidi "HARD LIMIT (RANO)" blok iznad.)
 
     this.strapi.log.info(`[AutoTrader] 🎯 LLM CALL for ${key}: candle=${currentCandleKey}, lastAnalyzed=${state.lastAnalyzedCandleKey}, lastLLMCheck=${state.lastLLMCheck}`);
     
@@ -824,12 +880,17 @@ export class AutoTrader {
    * Izračunaj zone iz već dohvaćenog market context-a.
    * NE dohvata ponovo podatke — prima getMarketContext() rezultat.
    *
-   * Broj sveća zavisi od trading style-a strategije:
-   *   scalping → 96 sveća
-   *   day_trading → 96 sveća
-   *   swing → 168 sveća
-   *   position → 168 sveća
+   * Broj sveća (kontekst) zavisi od trading style-a strategije — definisan je
+   * CENTRALNO u STYLE_CANDLE_COUNT (sl-tp-calculator.ts), koji koriste I node
+   * zone I LLM, pa su konzistentni:
+   *   scalping → 20 sveća
+   *   day_trading → 50 sveća
+   *   swing → 100 sveća
+   *   position → 150 sveća
    *   long_term → 200 sveća
+   *
+   * (Nekada je ovde stajalo 96/168 — mešao se broj dohvaćenih sveća sa brojem
+   * sveća za LLM/zone. Sada je to ujednačeno na stil-okvir iz tabele iznad.)
    */
   private calculateZonesFromContext(
     config: AutoTradeConfig,
@@ -843,8 +904,8 @@ export class AutoTrader {
 
     // Style iz strategije koju je korisnik selektovao (ne hardkodovano)
     // Određuje koliko sveća se koristi za fallback zone kalkulaciju
-    const userStyle = config.style || 'day_trading';
-    const candleCount = STYLE_CANDLE_COUNT_LLM[userStyle] || 20;
+    const userStyle = (config.style || 'day_trading').toLowerCase();
+    const candleCount = STYLE_CANDLE_COUNT[userStyle] || DEFAULT_STYLE_CANDLE_COUNT;
     const relevantCandles = candles.slice(-Math.min(candleCount, candles.length));
 
     // 1. Supply/Demand zone iz market context-a
@@ -1041,11 +1102,22 @@ ${ctx.higherTimeframeTrend ? `Higher TF (${ctx.higherTimeframeTrend.timeframe}):
               atr,
               marketCtx: ctx,
               riskRewardRatio: rr,
+              tradingStyle: config.style, // Stil iz strategije — upravlja SL cap (× ATR)
             });
 
-            const riskAmount = Math.abs(entryPrice - sltpPreview.stopLoss);
-            const rewardAmount = Math.abs(sltpPreview.takeProfit - entryPrice);
-            const rrRatio = rewardAmount > 0 && riskAmount > 0 ? (rewardAmount / riskAmount).toFixed(2) : 'N/A';
+            // Ako je SL/TP "rastegnut" za dati stil — ne predlažemo setup LLM-u,
+            // jasno naznačimo da setup ne pristaje timeframu.
+            if (sltpPreview.rejected || !sltpPreview.stopLoss || !sltpPreview.takeProfit) {
+              sltpPreviewStr = `
+## PROJECTED RISK:REWARD (auto-calculated)
+⚠️ SETUP REJECTED by SL/TP rules — Stop Loss would be too far for "${config.style || 'default'}" style:
+  ${sltpPreview.rejectReason || 'No valid SL/TP within style bounds.'}
+Do NOT recommend or confirm this setup; wait for a tighter/different zone.
+`;
+            } else {
+              const riskAmount = Math.abs(entryPrice - sltpPreview.stopLoss);
+              const rewardAmount = Math.abs(sltpPreview.takeProfit - entryPrice);
+              const rrRatio = rewardAmount > 0 && riskAmount > 0 ? (rewardAmount / riskAmount).toFixed(2) : 'N/A';
 
             sltpPreviewStr = `
 ## PROJECTED RISK:REWARD (auto-calculated)
@@ -1059,6 +1131,7 @@ If entry at ~${entryPrice.toFixed(4)}:
 IMPORTANT: Reject this setup if:
   - TP is too close relative to SL (TP gain < 1.5× SL loss)
   - The calculated Stop Loss is too wide for the expected move`;
+            }
           }
         }
       }
@@ -1194,20 +1267,33 @@ ${checklistStr}
       if (openPositions.length > 0) {
         const epicLower = config.epic?.toLowerCase();
         const pairNormalized = config.pair?.toLowerCase().replace('/', '');
+
+        // Normalizuj epic za uporedjivanje (ukloni CS.D. prefiks, .TODAY/.SPOT sufiks)
+        const normalizeEpic = (epic: string): string =>
+          epic.toUpperCase().replace(/^CS\.D\./, '').replace(/\.(?:TODAY|SPOT|WEEKLY|MONTHLY)\..+$/, '');
+
         const positionOnThisPair = openPositions.find(
           (pos: any) => {
+            const posEpic = normalizeEpic(pos.epic || '');
             const posPair = (pos.pair || '').toLowerCase().replace(/\s/g, '');
             const posPairNormalized = posPair.replace('/', '');
-            const posEpic = (pos.positionId || '').toLowerCase();
-            
-            // Pokušaj match EPIC-a (via positionId)
-            if (epicLower && (posEpic.includes(epicLower) || epicLower.includes(posEpic))) return true;
-            
-            // Pokušaj match normalized pair name (bez "/")
+            const posDealId = (pos.positionId || '').toLowerCase();
+
+            // 1. PRVI POKUŠAJ: match epic (najpouzdanije)
+            if (epicLower && posEpic) {
+              const cfgEpicNorm = normalizeEpic(config.epic || '');
+              if (cfgEpicNorm === posEpic) return true;
+              if (cfgEpicNorm.includes(posEpic) || posEpic.includes(cfgEpicNorm)) return true;
+            }
+
+            // 2. Match normalized pair name (bez "/")
             if (pairNormalized && posPairNormalized.includes(pairNormalized)) return true;
-            
-            // Pokušaj match originalnog posPair (Capital name)
-            return pairNormalized && (posPair.includes(pairNormalized) || posPairNormalized.includes(pairNormalized));
+
+            // 3. Fallback: match original posPair i dealId
+            if (pairNormalized && (posPair.includes(pairNormalized) || posPairNormalized.includes(pairNormalized))) return true;
+            if (epicLower && (posDealId.includes(epicLower) || epicLower.includes(posDealId))) return true;
+
+            return false;
           }
         );
 
@@ -1304,7 +1390,9 @@ ${checklistStr}
           config.userId,
           config.pair,
           config.timeframe as any,
-          config.environment
+          config.environment,
+          undefined,
+          this.getStyleCandleCount(config.style)
         );
         if (ctx?.candles?.length > 1) {
           atr = calculateATRFromCandles(ctx.candles, 14);
@@ -1351,9 +1439,40 @@ ${checklistStr}
       atr,
       marketCtx: marketCtxForSL || undefined,
       riskRewardRatio: rrMultiplier,
+      tradingStyle: config.style, // Stil iz strategije — upravlja SL cap (× ATR)
     });
 
-    const { stopLoss, takeProfit, priceRisk, slMethod, tpMethod } = sltpResult;
+    // 🔴 REJECT Ako je SL/TP "rastegnut" (ne pristaje timeframu/stilu) —
+    // ne ulazimo u trejd koji bi trajao danima, nego sačekamo bolji setup.
+    // Nema hardkodovanog risk % — sistem poštuje korisnički risk %, samo
+    // ne ulazi u trejdove čiji SL nema razuman okvir za dati stil.
+    if (sltpResult.rejected) {
+      this.strapi.log.warn(
+        `[AutoTrader] 🔴 REJECTED ${config.pair} ${llmResult.direction} (${config.style || 'default'}): ` +
+        sltpResult.rejectReason
+      );
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase4',
+        status: 'llm_rejected',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        direction: llmResult.direction,
+        confidence: llmResult.confidence,
+        message: `🔴 Auto-Trader skipped: SL too far for ${config.style || 'default'} style — zone not within timeframe. Waiting for a better setup.`,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    if (!sltpResult.stopLoss || !sltpResult.takeProfit) {
+      this.strapi.log.warn(`[AutoTrader] 🔴 Missing SL/TP for ${config.pair} — skipping (unexpected).`);
+      return;
+    }
+
+    const stopLoss = sltpResult.stopLoss;
+    const takeProfit = sltpResult.takeProfit;
+    const { priceRisk, slMethod, tpMethod } = sltpResult;
 
     this.strapi.log.info(
       `[AutoTrader] 📐 SL/TP: ${llmResult.direction} ${config.pair} | ` +
@@ -1566,6 +1685,8 @@ ${checklistStr}
           // Uzmi risk percent i daily limit iz Trading Settings
           const riskPercent = typeof user.ai_trader_risk_percent === 'number' ? user.ai_trader_risk_percent : 1.0;
           const maxDailyTrades = typeof user.ai_trader_max_daily_trades === 'number' ? user.ai_trader_max_daily_trades : 0;
+          // Da li auto-trader sme da radi i kada je korisnik izlogovan (nema aktivnu sesiju)
+          const runsWhenLoggedOut = user.auto_trade_runs_logged_out !== false;
 
           const key = `${user.id}:${activeStrategy.id}:${pair}`;
           const config: AutoTradeConfig = {
@@ -1581,6 +1702,7 @@ ${checklistStr}
             riskPercent,
             maxDailyTrades: maxDailyTrades > 0 ? maxDailyTrades : Infinity,
             riskRewardRatio: activeStrategy.riskRewardRatio || undefined,
+            runsWhenLoggedOut,
           };
 
           newConfigs.set(key, config);
@@ -1790,7 +1912,9 @@ async function getMarketContextSafe(strapi: any, config: AutoTradeConfig): Promi
       config.userId,
       config.pair,
       config.timeframe as any,
-      config.environment
+      config.environment,
+      undefined,
+      (config as any).style ? STYLE_CANDLE_COUNT[((config as any).style || '').toLowerCase()] || DEFAULT_STYLE_CANDLE_COUNT : undefined
     );
   } catch {
     return null;

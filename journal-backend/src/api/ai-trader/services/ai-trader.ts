@@ -349,6 +349,7 @@ export async function getOpenPositions(
 
     return positions.map((p: any) => ({
       positionId: p.position?.dealId || p.position?.positionId,
+      epic: p.position?.epic || p.market?.epic,  // Capital.com instrument epic (e.g. "XAUUSD", "EURUSD", "GOLD")
       pair: p.market?.instrumentName || p.position?.epic,
       direction: p.position?.direction,
       size: p.position?.size,

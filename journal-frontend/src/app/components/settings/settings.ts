@@ -52,6 +52,10 @@ export class Settings implements OnInit {
   traderRiskPercent: number = 1.0;
   traderMaxDailyTrades: number = 3;
   traderEnvironment: 'demo' | 'real' = 'demo';
+  /** Whether user has Auto-Trade approval (controls visibility of the toggle) */
+  hasAutoTradeAccess: boolean = false;
+  /** Whether the auto-trader should keep running when the user is logged out */
+  autoTraderRunsLoggedOut: boolean = true;
 
   // AI Monitor Settings
   monitorSettings: MonitorSettings = {
@@ -119,6 +123,7 @@ export class Settings implements OnInit {
     // Uvek čekamo server odgovor u loadUserProfile().
     this.isOwner = false;
     this.hasAiTraderAccess = false;
+    this.hasAutoTradeAccess = this.authService.hasAutoTradeAccess();
     this.loadUserProfile();
     this.loadMonitorSettings();
     this.loadAvailablePairs();
@@ -128,6 +133,12 @@ export class Settings implements OnInit {
     // Listen for AI Trader access changes (e.g., when owner toggles it)
     this.authService.aiTraderAccess$.subscribe(hasAccess => {
       this.hasAiTraderAccess = hasAccess;
+      this.cdr.detectChanges();
+    });
+
+    // Listen for Auto-Trade access changes (e.g., when owner approves/revokes it)
+    this.authService.autoTradeAccess$.subscribe(hasAccess => {
+      this.hasAutoTradeAccess = hasAccess;
       this.cdr.detectChanges();
     });
 
@@ -176,6 +187,10 @@ export class Settings implements OnInit {
         if (user.ai_trader_environment !== undefined) {
           this.traderEnvironment = user.ai_trader_environment;
         }
+        if (user.auto_trade_runs_logged_out !== undefined) {
+          this.autoTraderRunsLoggedOut = user.auto_trade_runs_logged_out;
+        }
+        this.hasAutoTradeAccess = user.hasAutoTradeAccess || false;
         
         // Fetch AI config to check role and API key status
         this.authService.getAiConfig().subscribe({
@@ -519,6 +534,7 @@ export class Settings implements OnInit {
       ai_trader_max_daily_trades: this.traderMaxDailyTrades,
       ai_trader_environment: this.traderEnvironment,
       ai_monitor_auto_execute: this.monitorSettings.autoExecute,
+      auto_trade_runs_logged_out: this.autoTraderRunsLoggedOut,
     };
 
     // Save monitor settings via monitor API

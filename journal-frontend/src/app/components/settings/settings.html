@@ -244,6 +244,24 @@
 
                 <div class="setting-divider"></div>
 
+                <h3 class="subsection-title" *ngIf="hasAutoTradeAccess">Auto-Trader</h3>
+                <p class="section-desc" *ngIf="hasAutoTradeAccess">Control whether your Auto-Trader runs continuously, even when you are not logged in to the app.</p>
+
+                <div class="setting-group" *ngIf="hasAutoTradeAccess">
+                    <div class="setting-row">
+                        <div class="setting-info">
+                            <p class="setting-label">Run while logged out</p>
+                            <p class="setting-desc">When ON: Auto-Trader works 24/7 on the server, independent of your session.<br>When OFF: Auto-Trader only executes trades while you have an active session (front-end open and logged in).</p>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" [(ngModel)]="autoTraderRunsLoggedOut">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="setting-divider"></div>
+
                 <h3 class="subsection-title">AI Market Monitor</h3>
                 <p class="section-desc">The AI can automatically check the markets on a schedule and alert you when it finds a trade setup.</p>
 

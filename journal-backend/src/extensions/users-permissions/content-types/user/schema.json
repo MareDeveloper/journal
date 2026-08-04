@@ -180,6 +180,10 @@
       "default": [],
       "private": false
     },
+    "auto_trade_runs_logged_out": {
+      "type": "boolean",
+      "default": true
+    },
     "ai_reasoning_logs": {
       "type": "text",
       "private": false

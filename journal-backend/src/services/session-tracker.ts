@@ -64,6 +64,17 @@ export class SessionTracker {
   }
 
   /**
+   * Da li je konkretan korisnik trenutno aktivan (ima aktivnu Socket.io sesiju)?
+   *
+   * Auto-Trader koristi ovo da proveri da li user sme da trguje dok je izlogovan.
+   * Kada je `auto_trade_runs_logged_out` true, Auto-Trader NE zove ovaj metod
+   * i radi nezavisno od sesije.
+   */
+  static hasUserActive(userId: number): boolean {
+    return SessionTracker.activeUsers.has(userId);
+  }
+
+  /**
    * Da li postoji bar jedan aktivan korisnik?
    *
    * Koristi vremenski buffer: ako je bilo aktivnosti u poslednjih 60s,
