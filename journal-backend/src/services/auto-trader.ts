@@ -17,6 +17,7 @@ import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-
 import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
+import { nodeDecisionFunnel } from './node-decision';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
 // ================================================
@@ -136,7 +137,7 @@ export class AutoTrader {
    * dovoljno je da je keširamo na duži period.
    * key: `${userId}`, value: { checklistStr: string, timestamp: number }
    */
-  private checklistCache: Map<string, { checklistStr: string; timestamp: number }> = new Map();
+  private checklistCache: Map<string, { checklistStr: string; pendingCount: number; pendingItems: string[]; timestamp: number }> = new Map();
   private readonly CHECKLIST_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minuta
 
   /**
@@ -780,37 +781,168 @@ export class AutoTrader {
     // (Napomena: otvorene pozicije se proveravaju RANO, na početku checkSetup-a,
     // pre fetch-ova sveća/zona — vidi "HARD LIMIT (RANO)" blok iznad.)
 
-    this.strapi.log.info(`[AutoTrader] 🎯 LLM CALL for ${key}: candle=${currentCandleKey}, lastAnalyzed=${state.lastAnalyzedCandleKey}, lastLLMCheck=${state.lastLLMCheck}`);
-    
-    // Emituj engine log: LLM calling (Phase 3) — sada smo sigurni da nema
-    // otvorene pozicije i da je candle promenjen
+    // ============================================
+    // NODE FUNNEL (Opcija B) — node prvo obrađuje hard filtere i bira smer.
+    // LLM se poziva SAMO u sivoj zoni (filter, nikada donosilac odluke).
+    // ============================================
+    const nodeEntryPrice = (matchedZone.min + matchedZone.max) / 2;
+    const nodeAtr = marketCtx?.candles?.length > 1
+      ? calculateATRFromCandles(marketCtx.candles, 14)
+      : nodeEntryPrice * 0.001;
+
+    // Pending checklist stavke prisiljavaju gray zone da ih LLM proveri —
+    // node ih ne ume deterministički oproveriti (semantičke su).
+    const pendingChecklist = await this.getPendingChecklistCount(config);
+
+    const nodeFunnel = nodeDecisionFunnel({
+      direction: matchedZone.direction as 'BUY' | 'SELL',
+      entryPrice: nodeEntryPrice,
+      atr: nodeAtr,
+      zoneStrength: (matchedZone as any).strength || 'moderate',
+      primaryTrend: marketCtx?.trend,
+      higherTrend: marketCtx?.higherTimeframeTrend?.trend,
+      targetRR: config.riskRewardRatio || 2.0,
+      lastCandle,
+      tradingStyle: config.style,
+      marketCtx: marketCtx || undefined,
+      pendingChecklistCount: pendingChecklist,
+    });
+
+    this.strapi.log.info(
+      `[AutoTrader] 🧭 Node funnel for ${config.pair} ${matchedZone.direction}: ` +
+      `classification=${nodeFunnel.classification}${pendingChecklist > 0 ? ` | pendingChecklist=${pendingChecklist}` : ''} | ${nodeFunnel.reason}`
+    );
+
+    // Emituj node decision događaj frontendu — trejder vidi kako node klasifikuje setup
+    // (reject / gray_zone / accept) pre nego što se bilo šta dalje desi.
     this.emitSocketEvent('price-engine:log', {
       userId: config.userId,
       phase: 'phase3',
-      status: 'llm_calling',
+      status:
+        nodeFunnel.classification === 'reject' ? 'node_rejected' :
+        nodeFunnel.classification === 'accept' ? 'node_accepted' : 'node_gray_zone',
       pair: config.pair,
       timeframe: config.timeframe,
-      message: `[Auto] Asking AI to confirm ${matchedZone.direction} setup for ${config.pair}...`,
+      message: `[Auto] Node ${nodeFunnel.classification === 'reject' ? 'rejected' : nodeFunnel.classification === 'accept' ? 'accepted' : 'gray zone'} \
+${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       timestamp: Date.now(),
     });
 
-    // Sveže dohvati sveće za LLM kontekst
-    state.lastLLMCheck = Date.now();
-
-    // Pozovi LLM za potvrdu
-    const llmResult = await this.callLLMForConfirmation(config, lastCandle, zones, marketCtx, state);
-    
-    // Upamti koji candle smo analizirali (i za rejected i za confirmed)
-    state.lastAnalyzedCandleKey = currentCandleKey;
-    if (!llmResult.setupValid) {
-      // Emituj engine log: LLM rejected
+    // --- Node HARD REJECT (bez LLM-a) ---
+    if (nodeFunnel.classification === 'reject') {
+      state.lastAnalyzedCandleKey = currentCandleKey;
       this.emitSocketEvent('price-engine:log', {
         userId: config.userId,
         phase: 'phase3',
         status: 'llm_rejected',
         pair: config.pair,
         timeframe: config.timeframe,
-        message: `[Auto] AI rejected ${config.pair}: ${llmResult.reasoning}`,
+        message: `[Auto] Node rejected ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
+        timestamp: Date.now(),
+      });
+      this.emitSocketEvent('price-engine:ai-reasoning', {
+        userId: config.userId,
+        phase: 'phase3',
+        type: 'llm_rejected',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        strategyName: config.strategyName,
+        direction: matchedZone.direction,
+        confidence: 0,
+        reasoning: `[Node decision] ${nodeFunnel.reason}`,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    // --- Node je doneo odluku, bez LLM-a — smer bira node, sve cene node ---
+    // Kada je classification 'accept', node prihvata setup odmah, bez LLM poziva.
+    // Kada je 'gray_zone', LLM se poziva kao filter (a node će posle ponovo proveriti).
+    let llmResult: { setupValid: boolean; direction: string | null; confidence: number; reasoning: string };
+    let llmCalled = false;
+
+    if (nodeFunnel.classification === 'accept') {
+      // Node čist slučaj — preskačemo LLM i odmah idemo na izvršenje.
+      llmResult = {
+        setupValid: true,
+        direction: matchedZone.direction,
+        confidence: nodeFunnel.confidence,
+        reasoning: `[Node accept — no LLM] ${nodeFunnel.reason}`,
+      };
+      this.strapi.log.info(
+        `[AutoTrader] ✅ Node ACCEPTED ${config.pair} ${matchedZone.direction} without LLM ` +
+        `(RR 1:${nodeFunnel.actualRR.toFixed(2)}, confidence ${nodeFunnel.confidence}%)`
+      );
+    } else {
+      // Gray zone — emituj LLM calling događaj i pozovi LLM kao filter.
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'llm_calling',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message: `[Auto] Asking AI to confirm ${matchedZone.direction} setup for ${config.pair} (gray zone)...`,
+        timestamp: Date.now(),
+      });
+
+      // Sveže dohvati sveće za LLM kontekst
+      state.lastLLMCheck = Date.now();
+
+      llmResult = await this.callLLMForConfirmation(config, lastCandle, zones, marketCtx, state);
+      llmCalled = true;
+
+      // Node PONOVO proverava hard filtere posle LLM-a — LLM-ov approve je samo dozvola.
+      // Ako je LLM rekao setupValid=false → odbaci (LLM je filter).
+      const nodeRecheck = nodeDecisionFunnel({
+        direction: matchedZone.direction as 'BUY' | 'SELL',
+        entryPrice: nodeEntryPrice,
+        atr: nodeAtr,
+        zoneStrength: (matchedZone as any).strength || 'moderate',
+        primaryTrend: marketCtx?.trend,
+        higherTrend: marketCtx?.higherTimeframeTrend?.trend,
+        targetRR: config.riskRewardRatio || 2.0,
+        lastCandle,
+        tradingStyle: config.style,
+        marketCtx: marketCtx || undefined,
+        pendingChecklistCount: pendingChecklist,
+      });
+      // Ako je setup posle LLM-a pao na hard filterima (npr. SL van stil-capa),
+      // ignorišemo LLM-ov approve — node je poslednja reč.
+      if (llmResult.setupValid && nodeRecheck.classification === 'reject') {
+        this.strapi.log.warn(
+          `[AutoTrader] 🔍 Node re-check after LLM REJECTED ${config.pair}: ${nodeRecheck.reason} — overriding LLM approve.`
+        );
+        // Emituj node override frontendu — trejder vidi da je node presudio posle LLM-a.
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'node_override_reject',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] Node override after LLM: ${nodeRecheck.reason}`,
+          timestamp: Date.now(),
+        });
+        llmResult = { ...llmResult, setupValid: false, reasoning: `[Node override] ${nodeRecheck.reason}` };
+      }
+      // Sve što je node odlučio (smer, cene) NIKAD ne dolazi od LLM-a:
+      // smer uvek preuzimamo od matchedZone (LLM ga ne bira), a SL/TP node
+      // ponovo izračunava u executeTrade.
+      if (llmResult.setupValid) {
+        llmResult.direction = matchedZone.direction;
+      }
+    }
+
+    // Upamti koji candle smo analizirali (i za rejected i za confirmed)
+    state.lastAnalyzedCandleKey = currentCandleKey;
+    if (!llmResult.setupValid) {
+      // Emituj engine log: LLM rejected (samo kada je LLM zaista pozvan)
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'llm_rejected',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message: `[Auto] AI rejected ${config.pair}: ${llmResult.reasoning}${llmCalled ? '' : ' (node)'}`,
         timestamp: Date.now(),
       });
 
@@ -830,14 +962,14 @@ export class AutoTrader {
       return;
     }
 
-    // Emituj engine log: LLM confirmed
+    // Emituj engine log: LLM confirmed (ili Node accepted bez LLM-a)
     this.emitSocketEvent('price-engine:log', {
       userId: config.userId,
       phase: 'phase3',
       status: 'llm_confirmed',
       pair: config.pair,
       timeframe: config.timeframe,
-      message: `[Auto] AI confirmed ${llmResult.direction} ${config.pair} (${llmResult.confidence}% confidence)`,
+      message: `[Auto] ${llmCalled ? 'AI confirmed' : 'Node accepted'} ${llmResult.direction} ${config.pair} (${llmResult.confidence}% confidence)`,
       timestamp: Date.now(),
     });
 
@@ -1138,33 +1270,23 @@ IMPORTANT: Reject this setup if:
     } catch { /* non-critical */ }
 
     // Dohvati pre-trade checklist za LLM (samo unchecked items)
-    // ⚡ Keširano: DB poziv samo jednom u 5 minuta umesto na svaki tick
+    // ⚡ Keširano: DB poziv samo jednom u 5 minuta umesto na svaki tick.
+    // Keš cuva i pendingCount/pendingItems da ih node koristi kao hard filter
+    // (pending stavke prisiljavaju gray zone da LLM proveri semantičke stavke).
     let checklistStr = '';
     const checklistCacheKey = `${config.userId}`;
     const cached = this.checklistCache.get(checklistCacheKey);
     if (cached && Date.now() - cached.timestamp < this.CHECKLIST_CACHE_TTL_MS) {
       checklistStr = cached.checklistStr;
     } else {
-      try {
-        const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
-          where: { id: config.userId },
+      const fresh = await this.fetchChecklistData(config.userId);
+      if (fresh) {
+        checklistStr = fresh.checklistStr;
+        this.checklistCache.set(checklistCacheKey, {
+          ...fresh,
+          timestamp: Date.now(),
         });
-        if (user?.trading_plan?.checklistItems?.length > 0) {
-          const uncheckedItems = user.trading_plan.checklistItems.filter((item: any) => !item.checked);
-          const checkedItems = user.trading_plan.checklistItems.filter((item: any) => item.checked);
-          if (uncheckedItems.length > 0 || checkedItems.length > 0) {
-            checklistStr = '\n## PRE-TRADE CHECKLIST\n';
-            checklistStr += 'NOTE: Items marked "[✓ done]" are already satisfied — IGNORE them. ';
-            checklistStr += 'Only consider items marked "[ ] pending" as rules the trader must still follow.\n';
-            user.trading_plan.checklistItems.forEach((item: any, i: number) => {
-              const status = item.checked ? '[✓ done]' : '[ ] pending';
-              checklistStr += `  ${i + 1}. "${item.text}" ${status}\n`;
-            });
-          }
-        }
-        // Ažuriraj keš
-        this.checklistCache.set(checklistCacheKey, { checklistStr, timestamp: Date.now() });
-      } catch { /* non-critical — nastavi bez checkliste */ }
+      }
     }
 
     const zonesStr = zones.map((z, i) => {
@@ -1177,12 +1299,17 @@ IMPORTANT: Reject this setup if:
 You ONLY respond with JSON. No markdown, no explanation.
 
 ## ABSOLUTE RULES (must pass before checking strategy)
-These are HARD requirements — reject the setup if any of these fail:
+These are HARD requirements — reject the setup if any of these fail. You are a FILTER ONLY.
+
+IMPORTANT — YOUR ROLE:
+- The system (not you) has ALREADY chosen the trade DIRECTION (BUY or SELL), the entry price, SL, and TP.
+- You do NOT set prices, you do NOT set SL/TP, and you do NOT pick direction.
+- You ONLY decide: APPROVE or REJECT this setup. Your "approve" is the system's permission, never a final decision.
 
 1. ✅ / ❌ TREND ALIGNMENT — HARD REQUIREMENT
-   - Is the primary timeframe trend aligned with the trade direction?
-   - Is the higher timeframe trend aligned with the trade direction? (If higher TF data is available)
-   - REJECT if BOTH primary AND higher TF are against the trade direction.
+   - Is the primary timeframe trend aligned with the direction shown below?
+   - Is the higher timeframe trend aligned? (If higher TF data is available)
+   - REJECT if BOTH primary AND higher TF are against the direction below.
    - If primary is aligned but higher TF is neutral → APPROVE (neutral is not against).
    - If primary is aligned and higher TF is also aligned → STRONG APPROVE.
 
@@ -1200,9 +1327,8 @@ Target Risk:Reward Ratio: 1:${config.riskRewardRatio || 2.0} ${config.riskReward
 Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,
-  "direction": "BUY" or "SELL" or null,
   "confidence": 0-100,
-  "reasoning": "First state trend alignment (primary + higher TF), then RR assessment, then checklist evaluation. Example: 'Primary 15m bullish, 1H neutral → trend OK. RR 1:2.0 within strategy target 1:2 → OK. Trader checklist: PA candle pending → rejected.'"
+  "reasoning": "First state trend alignment (primary + higher TF), then RR assessment, then checklist evaluation. Do NOT propose a direction or prices. Example: 'Primary 15m bullish, 1H neutral → trend OK. RR 1:2.0 within strategy target 1:2 → OK. Trader checklist: PA candle pending → rejected.'"
 }`;
 
     const userPrompt = `## MARKET DATA
@@ -1243,6 +1369,75 @@ ${checklistStr}
       this.strapi.log.warn(`[AutoTrader] LLM error: ${err.message}${err.response?.status ? ` (HTTP ${err.response.status})` : ''}`);
       return { setupValid: false, direction: null, confidence: 0, reasoning: `LLM error: ${err.message}` };
     }
+  }
+
+  // ================================================
+  // CHECKLISTA — node/LLM sharing
+  // ================================================
+  // Checklistu obrađuje node gde može, a LLM samo u sivoj zoni.
+  // Pending (neoznačene) stavke — često semantičke (npr. "čekaj pinbar") —
+  // node ne ume deterministički da oproveri, pa prisiljavaju gray_zone da bi
+  // ih LLM uvek video (nikada se ne preskaču).
+
+  /**
+   * Dohvati checklist podatke (str za LLM + pending broj/stavke za node).
+   * DB poziv ide u keš (5 min). Vraća null ako nema checkliste ili pri grešci.
+   */
+  private async fetchChecklistData(userId: number): Promise<{
+    checklistStr: string;
+    pendingCount: number;
+    pendingItems: string[];
+  } | null> {
+    try {
+      const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: userId },
+      });
+      if (!user?.trading_plan?.checklistItems?.length) {
+        return null;
+      }
+      const pendingItems = user.trading_plan.checklistItems
+        .filter((item: any) => !item.checked)
+        .map((item: any) => String(item.text || '').trim());
+      const checkedItems = user.trading_plan.checklistItems.filter((item: any) => item.checked);
+
+      let checklistStr = '';
+      if (pendingItems.length > 0 || checkedItems.length > 0) {
+        checklistStr = '\n## PRE-TRADE CHECKLIST\n';
+        checklistStr += 'NOTE: Items marked "[✓ done]" are already satisfied — IGNORE them. ';
+        checklistStr += 'Only consider items marked "[ ] pending" as rules the trader must still follow.\n';
+        user.trading_plan.checklistItems.forEach((item: any, i: number) => {
+          const status = item.checked ? '[✓ done]' : '[ ] pending';
+          checklistStr += `  ${i + 1}. "${item.text}" ${status}\n`;
+        });
+      }
+
+      return { checklistStr, pendingCount: pendingItems.length, pendingItems };
+    } catch {
+      // non-critical — nastavi bez checkliste
+      return null;
+    }
+  }
+
+  /**
+   * Broj pending checklist stavki za node funnel (koristi keš, bez DB na svaki tick).
+   * Ako nema cachiranih podataka, dohvati iz baze (jednom u 5 min).
+   */
+  private async getPendingChecklistCount(config: AutoTradeConfig): Promise<number> {
+    const checklistCacheKey = `${config.userId}`;
+    const cached = this.checklistCache.get(checklistCacheKey);
+    if (cached && Date.now() - cached.timestamp < this.CHECKLIST_CACHE_TTL_MS) {
+      return cached.pendingCount || 0;
+    }
+    // Ne-keširano — dohvati sveže i keširaj.
+    const fresh = await this.fetchChecklistData(config.userId);
+    if (fresh) {
+      this.checklistCache.set(checklistCacheKey, {
+        ...fresh,
+        timestamp: Date.now(),
+      });
+      return fresh.pendingCount;
+    }
+    return 0;
   }
 
   // ================================================
