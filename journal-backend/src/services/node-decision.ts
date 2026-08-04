@@ -1,0 +1,326 @@
+/**
+ * NODE DECISION — Čisti "node-first" funnel za trade odluke.
+ *
+ * Ovaj modul implementira dogovorenu arhitekturu (Opcija B):
+ *
+ *   >>> LLM je ISKLJUČIVO filter — NIKADA ne donosi odluku. <<<
+ *
+ * Node (backend) je taj koji:
+ *   - obrađuje SVE hard filtere (RR, SL cap, zona u stil-okviru, trend, daily limit, otvorena pozicija)
+ *   - bira SMER (direction) — LLM nikada ne bira smer
+ *   - postavlja SVE cene (entry/entry-Zona, SL, TP) — LLM nikada ne vraća cene
+ *   - PONOVO proverava sve hard filtere NAKON LLM odgovora — LLM-ov "approve"
+ *     je samo dozvola, nikada finalna odluka.
+ *
+ * LLM je pozvan SAMO u "sivoj zoni" i odgovara isključivo sa:
+ *   { setupValid, confidence, reasoning }
+ * — bez cena, bez smera, bez SL/TP.
+ *
+ * Funnel (redosled po kojem node obrađuje setup):
+ *   1. REJECT (node hard filter): SL van stil-capa (`sltp.rejected`) → odbaci.
+ *   2. REJECT (node hard filter): RR < 1:1 → odbaci.
+ *   3. REJECT (node hard filter): primarni I viši trend oba PROTIV smera → odbaci.
+ *   4. ACCEPT (čist slučaj, BEZ LLM-a): RR >= korisnikov target + trend potpuno usklađen
+ *      + jaka zona/wick → prihvati odmah.
+ *   5. GRAY_ZONE (pozovi LLM): sve ostalo što je prošlo hard filtere
+ *      (RR između 1:1 i targeta, trend "polovičan" — primarni vs viši neslaganje,
+ *      ili wick/zona nisu jasno jaki). LLM daje samo setupValid/confidence/reasoning.
+ *   6. Node PONOVO proverava hard filtere posle LLM-a pre izvršenja.
+ *
+ * Ovaj modul dele i price-engine.ts i auto-trader.ts da bi node odluka
+ * bila konzistentna na OBA sistema.
+ */
+
+import type { SLTPResult } from './sl-tp-calculator';
+import { calculateSLTP, calculateATRFromCandles } from './sl-tp-calculator';
+
+// ================================================
+// TIPOVI
+// ================================================
+
+/** Klasifikacija koju node radi PRE LLM-a. */
+export type NodeFunnelClassification =
+  | 'reject'       // Node hard REJECT — ne pozivaj LLM, ne ulazi.
+  | 'accept'       // Čist slučaj — node prihvata BEZ LLM-a.
+  | 'gray_zone';   // Siva zona — pozovi LLM kao filter.
+
+/** Podaci koje node već ima na mestu odluke (bez LLM-a). */
+export interface NodeFunnelInput {
+  /** Smer koji node bira (iz zone / matchedZone-a). LLM ga ne bira. */
+  direction: 'BUY' | 'SELL';
+  /** Ulazna cena (sredina zone / entry). */
+  entryPrice: number;
+  /** ATR timeframe-a (node izračunava). */
+  atr: number;
+  /** Jačina zone — 'strong' | 'moderate' | 'weak' (node/zone izvor). */
+  zoneStrength?: 'strong' | 'moderate' | 'weak';
+  /**
+   * Trend primarnog timeframe-a.
+   * 'bullish' | 'bearish' | 'neutral' | 'unknown'.
+   * 'unknown' kada node nema podatak — tretira se kao neutralno (ne protiv).
+   */
+  primaryTrend?: string;
+  /**
+   * Trend višeg timeframe-a (ako je dostupan).
+   * null/undefined = nije dostupno → tretira se kao neutralno.
+   */
+  higherTrend?: string | null;
+  /** TARGET RR iz korisničke strategije (npr. 2.0). Mora biti > 1. */
+  targetRR: number;
+  /**
+   * Poslednja zatvorena sveća (za wick rejection analizu).
+   * Koristi se da bi node procenio jačinu price-action signala.
+   */
+  lastCandle?: { high: number; low: number; open: number; close: number };
+  /** Trading style — koristi se za SL cap (× ATR). */
+  tradingStyle?: string;
+  /** Market context (za SL/TP strukturalnu analizu). */
+  marketCtx?: {
+    candles: { high: number; low: number; close: number; open: number }[];
+    supportLevels?: number[];
+    resistanceLevels?: number[];
+    supplyZones?: { min: number; max: number }[];
+    demandZones?: { min: number; max: number }[];
+  };
+  /** Maksimalna strukturalna SL distanca (prag stiil-okvira). Opciono. */
+  maxStructuralSLDistance?: number;
+  /**
+   * Broj pending (neoznačenih) checklist stavki.
+   *
+   * Kada je > 0, node NIKADA ne daje 'accept' — Setup se prisilno šalje
+   * u GRAY ZONE da bi LLM proverio pending (često semantičke) stavke.
+   *
+   * Razlog: node ne ume deterministički da oproveri semantičke stavke
+   * (npr. "čekaj pinbar"), pa ako bi ih node "propuštao" (pri accept-u),
+   * one bi ostale neproverene → bezbednosna rupa. Prisiljavanjem na
+   * GRAY ZONE garantujemo da pending stavke UVIJEK stignu do LLM-a.
+   */
+  pendingChecklistCount?: number;
+}
+
+/** Rezultat node funnel klasifikacije. */
+export interface NodeFunnelResult {
+  classification: NodeFunnelClassification;
+  /**
+   * Ljudski čitljiv razlog — za log/UI.
+   * Kada je 'reject', ovo pokazuje zašto node odbija (pre LLM-a).
+   */
+  reason: string;
+  /**
+   * Procena pouzdanosti od strane node-a (0-100), BEZ LLM-a.
+   * Koristi se kao neutralna confidence u gray_zone kao ulazna informacija
+   * (a LLM je taj koji daje finalnu confidence pri 'approve').
+   */
+  confidence: number;
+  /** Aktualni RR iz SL/TP izračuna (za log/UI). */
+  actualRR: number;
+  /** Izračunati SL/TP (node ih uvek bira — LLM ih NIKADA ne vraća). */
+  sltp: SLTPResult;
+}
+
+// ================================================
+// POMOĆNE FUNKCIJE
+// ================================================
+
+/** Da li je trend usklađen sa smerom (bullish → BUY, bearish → SELL)? */
+function isTrendAligned(trend: string | undefined | null, direction: 'BUY' | 'SELL'): boolean {
+  const t = (trend || '').toLowerCase();
+  if (t === 'unknown' || t === 'neutral' || t === '') return true; // neutralno = nije protiv
+  if (direction === 'BUY') return t === 'bullish';
+  return t === 'bearish';
+}
+
+/** Da li je trend PROTIV smera (strongly against)? */
+function isTrendAgainst(trend: string | undefined | null, direction: 'BUY' | 'SELL'): boolean {
+  const t = (trend || '').toLowerCase();
+  if (t === 'unknown' || t === 'neutral' || t === '') return false;
+  if (direction === 'BUY') return t === 'bearish';
+  return t === 'bullish';
+}
+
+/**
+ * Proceni wick rejection jačinu (0-100) na poslednjoj sveći.
+ * Za BUY traži donji tail (long lower wick), za SELL gornji wick.
+ */
+function assessWick(
+  candle: { high: number; low: number; open: number; close: number } | undefined,
+  direction: 'BUY' | 'SELL'
+): number {
+  if (!candle || candle.high - candle.low <= 0) return 50; // neutralno ako nema podatka
+  const range = candle.high - candle.low;
+  let rejectionRatio = 0;
+  if (direction === 'BUY') {
+    const lowerTail = Math.min(candle.open, candle.close) - candle.low;
+    rejectionRatio = lowerTail / range;
+  } else {
+    const upperWick = candle.high - Math.max(candle.open, candle.close);
+    rejectionRatio = upperWick / range;
+  }
+  if (rejectionRatio >= 0.6) return 90;   // jaka reakcija
+  if (rejectionRatio >= 0.4) return 75;   // dobra reakcija
+  if (rejectionRatio >= 0.25) return 60;  // prosečna
+  return 40;                              // slaba / bez jasne reakcije
+}
+
+// ================================================
+// GLAVNA FUNKCIJA
+// ================================================
+
+/**
+ * Izvrši node funnel za dati setup BEZ LLM-a.
+ *
+ * Node računa SL/TP (preko `calculateSLTP`), proverava hard filtere i
+ * klasifikuje setup u: 'reject' | 'accept' | 'gray_zone'.
+ *
+ * - 'reject'   → LLM se NE poziva; node odbacuje setup.
+ * - 'accept'   → čist slučaj; node prihvata BEZ LLM-a (može odmah da izvrši).
+ * - 'gray_zone' → LLM se poziva kao filter; node zatim PONOVO proverava sve.
+ */
+export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
+  const { direction, entryPrice, atr } = input;
+  const targetRR = Math.max(input.targetRR || 2.0, 1.1); // hard floor 1.1
+
+  // ================================================
+  // KORAK A: Node izračunava SL/TP (node bira sve cene — LLM nikad ne vraća cene)
+  // ================================================
+  const sltp = calculateSLTP({
+    direction,
+    entryPrice,
+    atr: atr > 0 ? atr : entryPrice * 0.001,
+    marketCtx: input.marketCtx,
+    riskRewardRatio: targetRR,
+    tradingStyle: input.tradingStyle,
+    maxStructuralSLDistance: input.maxStructuralSLDistance,
+  });
+
+  // aktualni RR iz izračunatog SL/TP-a
+  let actualRR = 0;
+  if (sltp.stopLoss && sltp.takeProfit) {
+    const risk = Math.abs(entryPrice - sltp.stopLoss);
+    const reward = Math.abs(sltp.takeProfit - entryPrice);
+    actualRR = risk > 0 ? reward / risk : 0;
+  }
+
+  // ================================================
+  // KORAK B: HARD FILTERI (node — pre LLM-a)
+  // ================================================
+  // 1. SL van stil-capa → odbaci (setup "rastegnut" — ne pristaje timeframu).
+  if (sltp.rejected || !sltp.stopLoss || !sltp.takeProfit) {
+    return {
+      classification: 'reject',
+      reason: sltp.rejectReason || `SL/TP out of style "${input.tradingStyle || 'default'}" bounds — zone too far from entry.`,
+      confidence: 0,
+      actualRR,
+      sltp,
+    };
+  }
+
+  // 2. RR < 1:1 → odbaci (nikad ne ulazimo sa negativnim/ravnim RR).
+  if (actualRR < 1.0) {
+    return {
+      classification: 'reject',
+      reason: `Actual RR 1:${actualRR.toFixed(2)} is below the hard minimum 1:1 — trade not worth the risk.`,
+      confidence: 0,
+      actualRR,
+      sltp,
+    };
+  }
+
+  // 3. Oba trenda (primarni i viši) PROTIV smera → odbaci.
+  if (isTrendAgainst(input.primaryTrend, direction) && isTrendAgainst(input.higherTrend, direction)) {
+    return {
+      classification: 'reject',
+      reason: `Both primary (${input.primaryTrend}) and higher TF (${input.higherTrend}) trends are AGAINST ${direction} direction.`,
+      confidence: 0,
+      actualRR,
+      sltp,
+    };
+  }
+
+  // ================================================
+  // KORAK C: Procena jačine (node, bez LLM-a)
+  // ================================================
+  const primaryAligned = isTrendAligned(input.primaryTrend, direction);
+  const higherAligned = isTrendAligned(input.higherTrend, direction);
+  const fullyAligned = primaryAligned && higherAligned;
+
+  const strength = input.zoneStrength || 'moderate';
+  const wick = assessWick(input.lastCandle, direction);
+
+  // Node procenjena confidence (bez LLM-a)
+  let confidence = 55; // base
+  if (fullyAligned) confidence += 10;
+  if (strength === 'strong') confidence += 15;
+  else if (strength === 'weak') confidence -= 10;
+  confidence += Math.round((wick - 50) / 5); // wick doprinos
+  confidence = Math.min(95, Math.max(20, confidence));
+
+  // ================================================
+  // KORAK D: KLASIFIKACIJA
+  // ================================================
+
+  // PENDING CHECKLISTA — prisiljavam GRAY ZONE (nikad čist ACCEPT).
+  // Ako postoje neoznačene pending stavke, njih Node ne može nijedno
+  // deterministički da proveri (semantičke su). Da ne bi ostale
+  // preskočene, setup OBAVEZNO ide kroz LLM filter u sivoj zoni.
+  const pendingChecklistCount = input.pendingChecklistCount || 0;
+  const hasPendingChecklist = pendingChecklistCount > 0;
+
+  // IVI slučaj: RR >= target + potpuno usklađen trend + jaka zona ILI jaka price-action
+  // wick reakcija → ACCEPT bez LLM-a.
+  // ("jaka zona/wick" iz dogovorenog dizajna znači: snažna zona ILI jasna wick reakcija.)
+  // ACCEPT je moguć SAMO kada checklista nema pending stavki —
+  // inače bismo preskočili proveru semantičkih stavki.
+  const strongZoneOrWick = strength === 'strong' || wick >= 75;
+  const clearAccept =
+    actualRR >= targetRR &&
+    fullyAligned &&
+    strongZoneOrWick &&
+    !hasPendingChecklist;
+
+  if (hasPendingChecklist) {
+    // Prisilno GRAY ZONE zbog pending checkliste — LLM će proveriti
+    // semantičke stavke (npr. "čekaj pinbar") koje node ne ume.
+    const grayParts: string[] = [`${pendingChecklistCount} pending checklist item(s)`];
+    if (actualRR < targetRR) grayParts.push(`RR 1:${actualRR.toFixed(2)} < target 1:${targetRR.toFixed(1)}`);
+    if (!fullyAligned) grayParts.push(`trend partial (primary ${input.primaryTrend}, higher ${input.higherTrend || 'n/a'})`);
+    if (strength !== 'strong') grayParts.push(`zone ${strength}`);
+    if (wick < 60) grayParts.push(`wick ${wick}`);
+
+    return {
+      classification: 'gray_zone',
+      reason: `Gray zone (pending checklist) — LLM filter needed: ${grayParts.join('; ') || 'mixed signals'}.`,
+      confidence,
+      actualRR,
+      sltp,
+    };
+  }
+
+  if (clearAccept) {
+    return {
+      classification: 'accept',
+      reason:
+        `Clear setup: RR 1:${actualRR.toFixed(2)} ≥ target 1:${targetRR.toFixed(1)}, ` +
+        `trend aligned (primary ${input.primaryTrend}, higher ${input.higherTrend || 'n/a'}), ` +
+        `strong zone + wick ${wick}. Node accepts without LLM.`,
+      confidence,
+      actualRR,
+      sltp,
+    };
+  }
+
+  // Sve ostalo što je prošlo hard filtere = GRAY_ZONE → pozovi LLM.
+  const grayParts: string[] = [];
+  if (actualRR < targetRR) grayParts.push(`RR 1:${actualRR.toFixed(2)} < target 1:${targetRR.toFixed(1)}`);
+  if (!fullyAligned) grayParts.push(`trend partial (primary ${input.primaryTrend}, higher ${input.higherTrend || 'n/a'})`);
+  if (strength !== 'strong') grayParts.push(`zone ${strength}`);
+  if (wick < 60) grayParts.push(`wick ${wick}`);
+
+  return {
+    classification: 'gray_zone',
+    reason: `Gray zone — LLM filter needed: ${grayParts.join('; ') || 'mixed signals'}.`,
+    confidence,
+    actualRR,
+    sltp,
+  };
+}

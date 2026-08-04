@@ -1078,12 +1078,13 @@ export class AiTrader implements OnInit, OnDestroy {
    * Get status icon (check/cross/pending) for a phase log entry.
    */
   getEngineLogStatusIcon(log: PriceEngineLogEvent): string {
-    const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed'];
-    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed'];
+    const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed', 'node_accepted'];
+    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject'];
 
     if (successStatuses.includes(log.status)) return 'fa-circle-check';
     if (failStatuses.includes(log.status)) return 'fa-circle-xmark';
     if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
+    if (log.status === 'node_gray_zone') return 'fa-arrows-turn-to-dots';
     return 'fa-circle';
   }
 
@@ -1091,12 +1092,13 @@ export class AiTrader implements OnInit, OnDestroy {
    * Get CSS status class for a phase log entry.
    */
   getEngineLogStatusClass(log: PriceEngineLogEvent): string {
-    const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed'];
-    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed'];
+    const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed', 'node_accepted'];
+    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject'];
 
     if (successStatuses.includes(log.status)) return 'log-success';
     if (failStatuses.includes(log.status)) return 'log-fail';
     if (log.status === 'llm_calling') return 'log-pending';
+    if (log.status === 'node_gray_zone') return 'log-pending';
     if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
     return 'log-info';
   }
