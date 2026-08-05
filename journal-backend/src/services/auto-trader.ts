@@ -141,6 +141,24 @@ export class AutoTrader {
   private readonly CHECKLIST_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minuta
 
   /**
+   * Keš dnevne brojača trejdova po KORISNIKU (svi parovi zajedno).
+   * Koristi se za daily limit — identično kao price-engine (hasReachedDailyTradeLimit):
+   * broji SVE izvršene (executed + pending_review) auto-trejdove od ponoći,
+   * agregirano preko svih parova/strategija.
+   * Kratki TTL (5s) da ne opteretimo bazu na svaki tick po svakom config-u.
+   * key: `${userId}`, value: { count, timestamp }
+   * `failed` flag označava da je poslednji DB upit bacio grešku (backoff).
+   */
+  private dailyTradeCountCache: Map<string, { count: number; timestamp: number; failed?: boolean }> = new Map();
+  private readonly DAILY_TRADE_COUNT_CACHE_TTL_MS = 5 * 1000; // 5 sekundi
+  /**
+   * Backoff TTL za DB-down stanje: kada count() query ne uspe, keširamo
+   * marker (count: 0) sa ovim TTL-om da NE spam-ujemo bazu na svaki tick.
+   * Duži je od uspešnog keša da bismo dali vremenu connection pool da se oporavi.
+   */
+  private readonly DAILY_TRADE_COUNT_FAILURE_BACKOFF_MS = 15 * 1000; // 15 sekundi
+
+  /**
    * Keš za MarketContext (cene, sveće, trend) — izbegava Capital.com API rate limit.
    * Pošto se sveće formiraju na 5-15 minuta, nema potrebe za dohvatanjem češće od 30s.
    * key: `${userId}:${pair}:${timeframe}`, value: { marketCtx, timestamp }
@@ -376,8 +394,24 @@ export class AutoTrader {
       // Resetuj dnevni brojač ako je novi dan
       this.resetDailyCounterIfNeeded(state);
 
-      // Proveri daily limit
-      if (state.todayTradeCount >= config.maxDailyTrades) continue;
+      // Proveri daily limit — PO KORISNIKU (svi parovi zajedno), identično
+      // kao price-engine. Broji sve izvršene + aktivne trejdove od ponoći,
+      // pa ako je npr. 3/3 popunjeno na bilo kom paru, ni jedan drugi par
+      // ne otvara novi trejd.
+      // Ako korisnik nema limit (Infinity), preskačemo DB upit potpuno —
+      // nema smisla brojati trejdove kad nijedan limit ne postoji.
+      if (Number.isFinite(config.maxDailyTrades)) {
+        try {
+          const todayTradesUser = await this.getUserTodayTradeCount(config.userId);
+          if (todayTradesUser >= (config.maxDailyTrades as number)) continue;
+        } catch (err: any) {
+          // Db greška ne sme da sruši tick petlju — preskačemo daily-limit
+          // proveru za ovaj config i nastavljamo.
+          this.strapi.log.warn(
+            `[AutoTrader] daily-limit check skipped for user ${config.userId}: ${err.message}`
+          );
+        }
+      }
 
       const now = Date.now();
 
@@ -989,19 +1023,26 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       timestamp: Date.now(),
     });
 
-    // Proveri daily limit PRE izvršenja trejda (dodatna sigurnosna provera)
-    if (state.todayTradeCount >= config.maxDailyTrades) {
-      this.strapi.log.warn(
-        `[AutoTrader] ⏭️ SKIPPING trade execution for ${config.pair}: ` +
-        `daily limit reached (${state.todayTradeCount}/${config.maxDailyTrades})`
-      );
-      return;
+    // Proveri daily limit PRE izvršenja trejda (dodatna sigurnosna provera).
+    // Po korisniku (svi parovi), identično price-engine-u.
+    if (Number.isFinite(config.maxDailyTrades)) {
+      const todayTradesUser = await this.getUserTodayTradeCount(config.userId);
+      if (todayTradesUser >= (config.maxDailyTrades as number)) {
+        this.strapi.log.warn(
+          `[AutoTrader] ⏭️ SKIPPING trade execution for ${config.pair}: ` +
+          `daily limit reached (${todayTradesUser}/${config.maxDailyTrades}) across all pairs`
+        );
+        return;
+      }
     }
 
     // Izvrši trade
     await this.executeTrade(config, llmResult, matchedZone, marketCtx);
     state.lastTradeAt = Date.now();
     state.todayTradeCount++;
+    // Invalidiramo dnevni brojač keša odmah da sledeći tick (bilo koji par)
+    // vidi svež broj i ne prekorači limit zbog race condition-a.
+    this.dailyTradeCountCache.delete(`${config.userId}`);
   }
 
   // ================================================
@@ -1692,29 +1733,31 @@ ${checklistStr}
       const { getDealingRules } = await import('../api/ai-trader/services/ai-trader.js');
       const rules = await getDealingRules(this.strapi, config.userId, config.environment, epic);
       
-      // Pip size — Capital.com API vraća pip u dealing rules
-      // Koristimo pip vrednost direktno iz API-ja za izračun SL u pipovima
-      const pip = rules.pip; // pip size direktno sa Capital.com API
-      
-      // SL distanca u pipovima
-      const slDistanceInPips = pip > 0 ? priceRisk / pip : priceRisk * 10000; // fallback ako pip nije dostupan
-      
-      // Rizik po 1 lotu = SL u pipovima × pip value po lotu
-      const riskPerLot = slDistanceInPips * rules.pipValue;
-      
-      // Koliko lotova za željeni rizik?
-      let calculatedSize = riskPerLot > 0 ? riskAmount / riskPerLot : 0;
-      
-      // Prilagodi dealing rules
+      // ⚠️ NAPOMENA (fix): Lot size se računa DIREKTNO iz priceRisk u dolarima,
+      // identično price-engine.ts — a NE preko pip konverzije.
+      //
+      // Ranije: priceRisk → pips (÷ pip) → pa nazad u USD (× pipValue) je
+      // uvodilo pogrešan faktor za commodities (XAU/USD gde je pipValue=10,
+      // 1 pip=0.01), pa je riskPerLot eksplodirao (npr. $8,000) i lot padao
+      // na minimum (0.01) iako je direktna formula davala 0.78+ lotova.
+      //
+      // priceRisk je VEĆ razlika u dolarima (entry − SL). Nemoj ga dvaput
+      // pretvarati kroz pip/pipValue — to je bio uzrok premalog lota.
+      //
+      // Ulogu pipValue-a ovde držimo samo luksuzno u logu (informativno);
+      // stvarni izračun koristi direktno priceRisk, kao price-engine.
+      const calculatedSize = riskAmount > 0 && priceRisk > 0 ? riskAmount / priceRisk : 0;
+
+      // Prilagodi dealing rules (minDealSize, increment)
       const { adjustedSize } = adjustSizeForDealingRules(calculatedSize, rules.minDealSize, rules.increment);
       finalSize = adjustedSize;
       
       this.strapi.log.info(
         `[AutoTrader] 📐 Position size: balance=$${accountBalance.toFixed(2)}, ` +
         `risk=${config.riskPercent}% ($${riskAmount.toFixed(2)}), ` +
-        `SL=${priceRisk.toFixed(5)} (${slDistanceInPips.toFixed(1)}pips), ` +
-        `pipValue=$ ${rules.pipValue.toFixed(2)}/lot, ` +
-        `size=${finalSize.toFixed(4)} lots`
+        `SL=$${priceRisk.toFixed(5)} (direct risk/priceRisk), ` +
+        `dealSize=${calculatedSize.toFixed(4)} → size=${finalSize.toFixed(4)} lots ` +
+        `(min=${rules.minDealSize}, inc=${rules.increment}, pipValue=$${rules.pipValue.toFixed(2)})`
       );
     } catch (err: any) {
       // Fallback ako ne možemo dohvatiti dealing rules
@@ -2025,6 +2068,54 @@ ${checklistStr}
       }
     } catch {
       // Socket.io nije dostupan
+    }
+  }
+
+  /**
+   * Broj izvršenih auto-trejdova danas za korisnika (SVI parovi zajedno).
+   *
+   * IDENTIČNO price-engine-u (hasReachedDailyTradeLimit): brojimo sve
+   * isAutoExecuted trejdove od ponoći sa statusom `executed` ili `pending_review`.
+   * Ovo znači da i AKTIVNI (otvoreni) trejd — koji je izvršen ali još nije zatvoren —
+   * ulazi u broj dnevno izvršenih trejdova i "troši slot" ka daily limitu.
+   *
+   * Keširan po korisniku (5s) da se ne zove DB na svaki tick za svaki config.
+   */
+  private async getUserTodayTradeCount(userId: number): Promise<number> {
+    const cacheKey = `${userId}`;
+    const cached = this.dailyTradeCountCache.get(cacheKey);
+    if (cached) {
+      // Ako je poslednji upit bio u backoff (failed), koristimo duži TTL —
+      // inače koristimo regularni 5s TTL.
+      const ttl = cached.failed ? this.DAILY_TRADE_COUNT_FAILURE_BACKOFF_MS : this.DAILY_TRADE_COUNT_CACHE_TTL_MS;
+      if (Date.now() - cached.timestamp < ttl) {
+        return cached.count;
+      }
+    }
+    try {
+      const now = new Date();
+      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      const count = await this.strapi.db.query('api::ai-monitor.ai-monitor').count({
+        where: {
+          user: userId,
+          isAutoExecuted: true,
+          publishedAt: { $gte: startOfDay.toISOString() },
+          $or: [
+            { status: 'executed' },
+            { status: 'pending_review' },
+          ],
+        },
+      });
+      this.dailyTradeCountCache.set(cacheKey, { count, timestamp: Date.now(), failed: false });
+      return count;
+    } catch (err: any) {
+      this.strapi.log.warn(`[AutoTrader] Failed to count today's trades for user ${userId}: ${err.message}`);
+      // NEGATIVNI KEŠ (backoff): kad DB query ne uspe, NE pokušavamo ponovo na
+      // svakom sledećem tick-u. Keširamo "failed" marker sa dužim TTL-om da se
+      // baza poštedi spam-a dok connection pool nije dostupan — inače svaki tick
+      // puca na DB → "Unable to acquire a connection" u petlji → iscrpljenje pool-a.
+      this.dailyTradeCountCache.set(cacheKey, { count: 0, timestamp: Date.now(), failed: true });
+      return 0; // fail-safe — ne blokiramo na grešci
     }
   }
 
