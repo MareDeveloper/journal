@@ -8,6 +8,9 @@
     color: var(--text-primary);
     // overflow-y: hidden;
     margin-bottom: 20px;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
 }
 
 .settings-container {
@@ -23,6 +26,9 @@
     background-color: var(--bg-card);
     border-bottom: 1px solid var(--border-color);
     flex-shrink: 0;
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
 }
 
 .navbar-inner {
@@ -32,6 +38,7 @@
     width: 100%;
     max-width: 1200px;
     padding: 0.75rem 2.5rem;
+    box-sizing: border-box;
 
     .header-left {
         display: flex;

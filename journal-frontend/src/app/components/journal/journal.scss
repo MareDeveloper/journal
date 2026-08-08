@@ -154,7 +154,6 @@
         &:focus {
             background-color: var(--bg-card);
             outline: none;
-            box-shadow: 0 0 0 2px rgba(var(--accent), 0.1);
         }
     }
 
@@ -286,7 +285,7 @@
     &:focus {
       background-color: var(--bg-card);
       outline: none;
-      box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.1);
+
     }
 
     @media (max-width: 640px) {
@@ -1127,18 +1126,18 @@ tr {
 
 .page-size-selector {
     display: flex;
-    gap: 2px;
+    gap: 3px;
 }
 
 .page-size-btn {
-    padding: 0.25rem 0.6rem;
+    padding: 0.50rem 0.7rem;
     background: transparent;
     color: var(--text-secondary);
     font-size: 0.8rem;
     font-weight: 600;
     cursor: pointer;
     transition: all 0.15s ease;
-    border-radius: 4px;
+    border-radius: 9999px;
 
     &:hover:not(.active) {
         background-color: var(--hover-bg);
@@ -1148,14 +1147,6 @@ tr {
     &.active {
         background-color: var(--accent);
         color: white;
-    }
-
-    &:first-child {
-        border-radius: 4px 2px 2px 4px;
-    }
-
-    &:last-child {
-        border-radius: 2px 4px 4px 2px;
     }
 }
 
@@ -1175,7 +1166,7 @@ tr {
 .pagination-buttons {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 3px;
 }
 
 .pagination-btn {
@@ -1189,7 +1180,7 @@ tr {
     display: flex;
     align-items: center;
     justify-content: center;
-    border-radius: 4px;
+    border-radius: 9999px;
     transition: all 0.15s ease;
 
     i {

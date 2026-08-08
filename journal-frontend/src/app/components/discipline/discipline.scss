@@ -515,12 +515,38 @@ textarea.add-input {
 
 .card-actions {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 0.5rem;
     margin-top: 0.5rem;
 
     .card-actions-spacer {
         flex: 1;
+    }
+}
+
+/* Toggle group — wraps a toggle switch with its title above */
+.toggle-group {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.25rem;
+    flex-shrink: 0;
+
+    .toggle-title {
+        font-size: 0.65rem;
+        font-weight: 600;
+        color: var(--text-secondary);
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        line-height: 1;
+        white-space: nowrap;
+        text-align: center;
+    }
+
+    .toggle-control {
+        display: flex;
+        align-items: center;
+        gap: 0.35rem;
     }
 }
 
@@ -981,7 +1007,7 @@ textarea.add-input {
     .modal-panel {
         max-width: 100%;
         border-radius: 12px 12px 0 0;
-        max-height: 85vh;
+        max-height: 100vh;
         margin-top: auto;
         width: 100%;
     }
@@ -1219,7 +1245,6 @@ textarea.add-input {
     height: 20px;
     flex-shrink: 0;
     cursor: pointer;
-    margin-left: 0.25rem;
 
     i {
         font-size: 0.75rem;
@@ -1238,8 +1263,8 @@ textarea.add-input {
     .toggle-slider {
         position: relative;
         display: inline-block;
-        width: 30px;
-        height: 16px;
+        width: 38px;
+        height: 20px;
         background-color: var(--text-secondary);
         opacity: 0.35;
         border-radius: 9999px;
@@ -1252,8 +1277,8 @@ textarea.add-input {
             position: absolute;
             left: 2px;
             top: 2px;
-            width: 12px;
-            height: 12px;
+            width: 16px;
+            height: 16px;
             background-color: white;
             border-radius: 50%;
             transition: all 0.25s ease;
@@ -1266,7 +1291,7 @@ textarea.add-input {
         opacity: 1;
 
         &::before {
-            transform: translateX(14px);
+            transform: translateX(18px);
         }
     }
 

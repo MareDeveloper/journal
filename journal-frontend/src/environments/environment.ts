@@ -3,4 +3,3 @@ export const environment = {
   apiUrl: 'http://localhost:1337/api',
   strapiUrl: 'http://localhost:1337',
 };
-
