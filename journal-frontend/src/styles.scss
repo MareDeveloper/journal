@@ -1,9 +1,14 @@
 /* Global Styles */
+html,
 body {
     font-family: 'Inter', 'Manrope', 'Noto Sans', sans-serif;
     margin: 0;
     padding: 0;
     min-height: 100vh;
+    width: 100%;
+    // max-width: 100%;
+    overflow-x: hidden; /* sprečava horizontalno pomeranje/pan na mobile */
+    box-sizing: border-box;
 }
 
 /* Responsive utility classes */
@@ -11,6 +16,7 @@ body {
     .hidden-mobile { display: none !important; }
     .show-mobile { display: block !important; }
     .flex-mobile { display: flex !important; }
+    body { overflow-x: hidden;}
 }
 
 @media (min-width: 1024px) {
@@ -26,11 +32,14 @@ body {
 
 @media (min-width: 640px) and (max-width: 1023px) {
     .hidden-tablet { display: none !important; }
+    body { overflow-x: hidden;}
 }
 
 @media (min-width: 640px) {
     .show-tablet-up { display: block !important; }
     .flex-tablet-up { display: flex !important; }
+    body { overflow-x: hidden;}
+    
 }
 
 /* Flexbox helpers */

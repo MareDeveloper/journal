@@ -15,6 +15,7 @@
   max-width: 1200px;
   margin: 0 auto;
   padding: 0 20px 20px;
+  overflow-x: clip;
 
   @media (max-width: 1023px) {
     max-width: 100%;
@@ -2496,11 +2497,11 @@ select.settings-input {
 
 @media (max-width: 640px) {
   .left-column {
-    padding: 0 12px;
+    margin-left: 0%;
   }
 
   .right-column {
-    padding: 0 12px;
+    margin-right: 0%;
   }
 
   .card {
@@ -2849,6 +2850,12 @@ select.settings-input {
   // =========================================
   // PRICE ENGINE LOGS - horizontal scroll (no truncation)
   // =========================================
+  .engine-log-card {
+    flex-shrink: 1; /* dozvoli da se karta suzi na širinu ekrana */
+    width: 100%;
+    max-width: 100%;
+  }
+
   .engine-log-body {
     overflow-x: auto !important;
     -webkit-overflow-scrolling: touch;
@@ -2857,7 +2864,7 @@ select.settings-input {
   }
 
   .engine-log-list {
-    min-width: 520px; /* dovoljno široko da svi log podaci stanu */
+    width: max-content; /* prilagodi se širini najšireg loga; scroll unutar kartice */
   }
 
   .engine-log-item {

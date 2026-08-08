@@ -157,21 +157,29 @@
                                 <i class="fa-solid fa-trash-can"></i>
                             </button>
                             <span class="card-actions-spacer"></span>
-                            <label class="strategy-toggle" title="AI follows this strategy when active">
-                                <input type="checkbox" [checked]="strategy.active !== false" (change)="toggleStrategyActive(i, $event)">
-                                <span class="toggle-slider"></span>
-                            </label>
-                            <span class="toggle-label" [class.active]="strategy.active !== false">
-                                {{ strategy.active !== false ? 'Active' : 'Inactive' }}
-                            </span>
-                            <label class="auto-trade-toggle" *ngIf="autoTradeApproved" title="Enable auto-trade for this strategy (only one at a time)">
-                                <i class="fa-solid fa-robot"></i>
-                                <input type="checkbox" 
-                                       [checked]="strategy.autoTradeEnabled === true"
-                                       (change)="toggleAutoTrade(i, $event)"
-                                       [disabled]="strategy.active === false || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
-                                <span class="toggle-slider"></span>
-                            </label>
+                            <div class="toggle-group" title="AI follows this strategy when active">
+                                <span class="toggle-title">Strategy</span>
+                                <div class="toggle-control">
+                                    <label class="strategy-toggle">
+                                        <input type="checkbox" [checked]="strategy.active !== false" (change)="toggleStrategyActive(i, $event)">
+                                        <span class="toggle-slider"></span>
+                                    </label>
+                                    <span class="toggle-label" [class.active]="strategy.active !== false">
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="toggle-group" *ngIf="autoTradeApproved" title="Enable auto-trade for this strategy (only one at a time)">
+                                <span class="toggle-title">Auto trade</span>
+                                <div class="toggle-control">
+                                    <label class="auto-trade-toggle">
+                                        <input type="checkbox" 
+                                               [checked]="strategy.autoTradeEnabled === true"
+                                               (change)="toggleAutoTrade(i, $event)"
+                                               [disabled]="strategy.active === false || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
+                                        <span class="toggle-slider"></span>
+                                    </label>
+                                </div>
+                            </div>
                         </div>
                     </div>
                     <div class="card-image" *ngIf="strategy.imageUrl" [style.background-image]="'url(' + strategy.imageUrl + ')'"></div>

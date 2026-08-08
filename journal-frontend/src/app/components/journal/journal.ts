@@ -98,6 +98,53 @@ export class Journal implements OnInit, OnDestroy {
     });
   }
 
+  /**
+   * Calculate status-card metrics from ALL trades (not just the current page),
+   * so they stay consistent regardless of the selected page size.
+   */
+  calculateMetrics() {
+    // Fetch all trades (cap at a high page size) to compute complete stats.
+    this.tradeService.getTrades(1, 500, this.currentAccountType).subscribe({
+      next: (response) => {
+        const allTrades = response.data || [];
+
+        if (allTrades.length === 0) return;
+
+        let grossProfit = 0;
+        let grossLoss = 0;
+
+        allTrades.forEach(t => {
+          const pnl = Number(this.tradeService.getTradeData(t, 'profit_loss') || 0);
+          if (pnl > 0) {
+            grossProfit += pnl;
+          } else {
+            grossLoss += Math.abs(pnl);
+          }
+        });
+
+        this.totalPnL = grossProfit - grossLoss;
+        this.profitFactor = grossLoss === 0 ? grossProfit : (grossProfit / grossLoss);
+
+        const winningTrades = allTrades.filter(t => Number(this.tradeService.getTradeData(t, 'profit_loss')) > 0);
+        this.winRate = allTrades.length > 0 ? (winningTrades.length / allTrades.length) * 100 : 0;
+
+        // Determine the best trade across ALL trades
+        this.theBestTrade = allTrades.reduce<Trade | null>((best, current) => {
+          const currentPnL = Number(this.tradeService.getTradeData(current, 'profit_loss') || 0);
+          const bestPnL = best ? Number(this.tradeService.getTradeData(best, 'profit_loss') || 0) : -Infinity;
+          return currentPnL > bestPnL ? current : best;
+        }, null);
+
+        if (this.theBestTrade) {
+          this.theBestTradeInstrument = this.tradeService.getTradeData(this.theBestTrade, 'instrument_name') || '';
+        }
+
+        this.cdr.detectChanges();
+      },
+      error: () => {}
+    });
+  }
+
   // ---- Pagination Methods ----
 
   /** Navigate to a specific page */
@@ -230,47 +277,6 @@ export class Journal implements OnInit, OnDestroy {
         tagNames.some(tag => tag.includes(query))
       );
     });
-  }
-
-  calculateMetrics() {
-    // Metrics should be calculated based on ALL trades, not just current page
-    // We'll fetch total metrics from the response or keep using all loaded data
-    // For now, keep using this.trades which represents current page data for display
-    // But the stats should ideally come from server-side aggregation
-    
-    if (this.trades.length === 0) {
-      // If we have total count but no trades on this page, skip
-      return;
-    }
-
-    let grossProfit = 0;
-    let grossLoss = 0;
-
-    this.trades.forEach(t => {
-      const pnl = Number(this.tradeService.getTradeData(t, 'profit_loss') || 0);
-      if (pnl > 0) {
-        grossProfit += pnl;
-      } else {
-        grossLoss += Math.abs(pnl);
-      }
-    });
-
-    this.totalPnL = grossProfit - grossLoss;
-    this.profitFactor = grossLoss === 0 ? grossProfit : (grossProfit / grossLoss);
-
-    const winningTrades = this.trades.filter(t => Number(this.tradeService.getTradeData(t, 'profit_loss')) > 0);
-    this.winRate = this.trades.length > 0 ? (winningTrades.length / this.trades.length) * 100 : 0;
-
-    // Determine the best trade
-    this.theBestTrade = this.trades.reduce<Trade | null>((best, current) => {
-      const currentPnL = Number(this.tradeService.getTradeData(current, 'profit_loss') || 0);
-      const bestPnL = best ? Number(this.tradeService.getTradeData(best, 'profit_loss') || 0) : -Infinity;
-      return currentPnL > bestPnL ? current : best;
-    }, null);
-
-    if (this.theBestTrade) {
-      this.theBestTradeInstrument = this.tradeService.getTradeData(this.theBestTrade, 'instrument_name') || '';
-    }
   }
 
   filterTrades(event: any) {

@@ -159,12 +159,15 @@ export class TradingPlanService {
   uploadImage(file: File): Observable<any> {
     const formData = new FormData();
     formData.append('files', file);
-    return this.http.post(`${environment.strapiUrl}/api/upload`, formData);
+    // Normalizujemo base URL da izbegnemo dupli slash (npr. "...com//api/upload")
+    const base = this.getStrapiBaseUrl();
+    return this.http.post(`${base}/api/upload`, formData);
   }
 
   /** Get the base strapi URL without /api suffix */
   getStrapiBaseUrl(): string {
-    return environment.strapiUrl;
+    // Ukloni eventualni trailing slash da ne bi nastao '//api' u konkatenaciji
+    return environment.strapiUrl.replace(/\/+$/, '');
   }
 }
 
