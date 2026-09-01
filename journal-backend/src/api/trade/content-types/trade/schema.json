@@ -125,6 +125,11 @@
     "strategy_name": {
       "type": "string"
     },
+    "setup_snapshot": {
+      "type": "json",
+      "default": null,
+      "description": "Snapshot of the setup that generated this trade (patternId, patternType, matched conditions, entry/SL/TP, confidence). Lets the Learning Engine trace trade outcomes back to winning setups / anti-patterns."
+    },
     "owner": {
       "type": "relation",
       "relation": "manyToOne",

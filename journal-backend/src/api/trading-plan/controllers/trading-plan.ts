@@ -62,6 +62,11 @@ function validateStrategyZones(strategies: any[]): string[] {
         errors.push(`Strategy "${s.title || 'untitled'}": riskPercent must be a number between 0.1 and 100`);
       }
     }
+
+    // Validiraj partialTpEnabled — boolean toggle, default true
+    if (s.partialTpEnabled !== undefined && typeof s.partialTpEnabled !== 'boolean') {
+      errors.push(`Strategy "${s.title || 'untitled'}": partialTpEnabled must be a boolean (true/false)`);
+    }
   }
 
   return errors;

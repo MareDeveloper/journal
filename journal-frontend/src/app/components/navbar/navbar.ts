@@ -20,6 +20,7 @@ export class Navbar implements OnInit, OnDestroy {
   isOwner: boolean = false;
   showAiTraderLink: boolean = false;
   showAutoTraderLink: boolean = false;
+  showLearningLink: boolean = false;
   
   account_type: string = 'all';
   accountTypes: { value: string; label: string }[] = [
@@ -41,11 +42,20 @@ export class Navbar implements OnInit, OnDestroy {
     this.isOwner = this.authService.isOwner();
     this.showAiTraderLink = this.authService.hasAiTraderAccess();
     this.showAutoTraderLink = this.authService.hasAutoTradeAccess();
+    this.showLearningLink = this.authService.isOwner() || this.authService.hasLearningAccess();
 
     // Listen for AI Trader access changes
     this.authService.aiTraderAccess$.subscribe(
       (hasAccess) => {
         this.showAiTraderLink = hasAccess;
+        this.cdr.detectChanges();
+      }
+    );
+
+    // Listen for Learning Engine access changes
+    this.authService.learningAccess$.subscribe(
+      (hasAccess) => {
+        this.showLearningLink = this.authService.isOwner() || hasAccess;
         this.cdr.detectChanges();
       }
     );

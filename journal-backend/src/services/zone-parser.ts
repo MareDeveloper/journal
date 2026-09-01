@@ -77,6 +77,8 @@ export interface ActiveZone {
   confidenceScore?: number;
   /** Da li je auto-trade uključen za ovu strategiju (samo jedna može biti aktivna) */
   autoTradeEnabled?: boolean;
+  /** Da li je partial TP + SL-to-breakeven uključen za ovu strategiju (default true) */
+  partialTpEnabled?: boolean;
 }
 
 /**
@@ -121,6 +123,13 @@ export interface StrategyRaw {
    * Samo jedna strategija može imati ovo uključeno istovremeno.
    */
   autoTradeEnabled?: boolean;
+  /**
+   * Da li je partial TP + SL-to-breakeven uključen za ovu strategiju.
+   * Kada je `true` (default): pri prvom targetu (1R) zatvara se 50% pozicije
+   * i SL se pomera na entry (breakeven). Preostalih 50% ide ka glavnom TP-u.
+   * Korisnik samo uključi/isključi; backend koristi fiksne vrednosti (50% @ 1R, SL→BE).
+   */
+  partialTpEnabled?: boolean;
   /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.
@@ -447,6 +456,7 @@ function parseStrategy(
         riskPercent,
         active: true,
         autoTradeEnabled: strategy.autoTradeEnabled === true,
+        partialTpEnabled: strategy.partialTpEnabled !== false, // default true
         // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
         ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
       });

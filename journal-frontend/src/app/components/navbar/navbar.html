@@ -18,6 +18,8 @@
                 <a routerLink="/journal" routerLinkActive="active">Journal</a>
                 <a routerLink="/discipline" routerLinkActive="active">Plan & Rules</a>
                 <a routerLink="/analytics" routerLinkActive="active">Analytics</a>
+                <a routerLink="/playbook" routerLinkActive="active" *ngIf="showLearningLink">Playbook</a>
+                <a routerLink="/backtest" routerLinkActive="active" *ngIf="showLearningLink">Backtest</a>
                 <a routerLink="/ai-trader" routerLinkActive="active" *ngIf="showAiTraderLink">
                     <i class="fa-solid fa-robot"></i> AI Trader
                 </a>
@@ -55,6 +57,8 @@
                         <a routerLink="/journal" routerLinkActive="active" (click)="mobileMenuOpen = false">Journal</a>
                         <a routerLink="/discipline" routerLinkActive="active" (click)="mobileMenuOpen = false">Plan & Rules</a>
                         <a routerLink="/analytics" routerLinkActive="active" (click)="mobileMenuOpen = false">Analytics</a>
+                        <a routerLink="/playbook" routerLinkActive="active" (click)="mobileMenuOpen = false" *ngIf="showLearningLink">Playbook</a>
+                        <a routerLink="/backtest" routerLinkActive="active" (click)="mobileMenuOpen = false" *ngIf="showLearningLink">Backtest</a>
                         <a routerLink="/ai-trader" routerLinkActive="active" (click)="mobileMenuOpen = false" *ngIf="showAiTraderLink">
                             <i class="fa-solid fa-robot"></i> AI Trader
                         </a>

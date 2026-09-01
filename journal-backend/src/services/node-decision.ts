@@ -271,7 +271,18 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   // ("jaka zona/wick" iz dogovorenog dizajna znači: snažna zona ILI jasna wick reakcija.)
   // ACCEPT je moguć SAMO kada checklista nema pending stavki —
   // inače bismo preskočili proveru semantičkih stavki.
-  const strongZoneOrWick = strength === 'strong' || wick >= 75;
+
+  // ⚡ TUNED (node-decision): Ranije je ACCEPT tražio `strength === 'strong' || wick >= 75`,
+  // pa je gotovo SVAKI setup (većina zona je 'moderate', wick retko >= 0.6) padao u
+  // gray_zone i morao kroz LLM — što je često dovodilo do odbijanja i nula trejdova.
+  //
+  // Ublaženo da bi realni trejdovi mogli da prođu bez preteranog LLM-a, a da se
+  // sigurnost hard-filtera (SL cap, RR >= target, trend protiv) u potpunosti zadrži:
+  //   - jeftiniji prag za wick (>= 60 umesto >= 75)
+  //   - 'moderate' zona + pristojna wick reakcija sada NIJE automatski ubija u gray.
+  // Viši TF se tretira kao neutralan kad je 'unknown'/nedostupan (već je tako kroz
+  // isTrendAligned), pa nedostatak višeg TF-a ne mora da blokira ACCEPT.
+  const strongZoneOrWick = strength === 'strong' || wick >= 60;
   const clearAccept =
     actualRR >= targetRR &&
     fullyAligned &&

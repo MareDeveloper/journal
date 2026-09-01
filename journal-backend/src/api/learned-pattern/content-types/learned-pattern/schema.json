@@ -1,0 +1,78 @@
+{
+  "kind": "collectionType",
+  "collectionName": "learned_patterns",
+  "info": {
+    "singularName": "learned-pattern",
+    "pluralName": "learned-patterns",
+    "displayName": "Learned Pattern",
+    "description": "Winning setups (Playbook) and anti-patterns derived from history, journal, and backtests. Used by the Learning Engine for real-time memory checks before trades."
+  },
+  "options": {
+    "draftAndPublish": false,
+    "timestamps": true
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "user": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user",
+      "required": true
+    },
+    "pattern_type": {
+      "type": "enumeration",
+      "enum": ["winning_setup", "anti_pattern", "trade_rule"],
+      "required": true,
+      "default": "winning_setup"
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": ["pending", "approved", "rejected"],
+      "default": "pending",
+      "description": "Approval workflow. Candidates (from backtest or live close) start as 'pending'. Only 'approved' patterns gate live entry. The user approves/rejects in the Playbook page."
+    },
+    "title": {
+      "type": "string",
+      "required": true
+    },
+    "description": {
+      "type": "text",
+      "default": ""
+    },
+    "category": {
+      "type": "string",
+      "default": ""
+    },
+    "conditions": {
+      "type": "json",
+      "default": {}
+    },
+    "meta": {
+      "type": "json",
+      "default": {}
+    },
+    "source": {
+      "type": "enumeration",
+      "enum": ["historical", "ai_review_extract", "backtest", "user_feedback"],
+      "default": "historical"
+    },
+    "severity": {
+      "type": "enumeration",
+      "enum": ["warning", "block"],
+      "default": "warning"
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "lastTriggeredAt": {
+      "type": "datetime"
+    },
+    "actor": {
+      "type": "enumeration",
+      "enum": ["ai", "user"],
+      "default": "ai"
+    }
+  }
+}
+

@@ -3,6 +3,7 @@ import { authGuard } from './core/guards/auth.guard';
 import { authRedirectGuard } from './core/guards/auth-redirect.guard';
 import { ownerGuard } from './core/guards/owner.guard';
 import { aiTraderGuard } from './core/guards/ai-trader.guard';
+import { learningGuard } from './core/guards/learning.guard';
 
 export const routes: Routes = [
     {
@@ -67,5 +68,16 @@ export const routes: Routes = [
         path: 'documents',
         loadComponent: () => import('./components/documents/documents').then(m => m.Documents),
         canActivate: [authGuard]
+    },
+    {
+        path: 'playbook',
+        loadComponent: () => import('./components/playbook/playbook').then(m => m.Playbook),
+        canActivate: [authGuard, learningGuard]
+    },
+    {
+        path: 'backtest',
+        loadComponent: () => import('./components/backtest/backtest').then(m => m.Backtest),
+        canActivate: [authGuard, learningGuard]
     }
 ];
+

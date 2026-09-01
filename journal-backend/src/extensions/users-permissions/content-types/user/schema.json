@@ -187,6 +187,44 @@
     "ai_reasoning_logs": {
       "type": "text",
       "private": false
+    },
+    "learning_profile": {
+      "type": "json",
+      "private": false,
+      "default": {},
+      "description": "Cached Learning Engine profile: estimated win rate, top recurring mistake, per-session P&L, learning_summary. Refreshed by refreshPlaybookMemory()."
+    },
+    "partial_tp_default": {
+      "type": "boolean",
+      "default": true
+    },
+    "news_guard_enabled": {
+      "type": "boolean",
+      "default": false
+    },
+    "news_guard_events": {
+      "type": "json",
+      "private": false,
+      "default": [],
+      "description": "High-impact event types to block around (e.g. ['FOMC','NFP','CPI']). Empty = all high-impact events."
+    },
+    "last_backtest_result": {
+      "type": "json",
+      "private": false,
+      "default": {},
+      "description": "Most recent backtest result (pair, timeframe, strategy, stats) for the Backtest page."
+    },
+    "validated_entry_mode": {
+      "type": "boolean",
+      "default": false,
+      "private": false,
+      "description": "When ON (and >=1 approved winning setup exists), live entry happens ONLY on a match to an approved winner (never on a non-match). Approved anti-patterns always block regardless."
+    },
+    "ai_learning_users": {
+      "type": "json",
+      "private": false,
+      "default": [],
+      "description": "Owner-controlled allow-list of user IDs granted access to the Learning Engine features (Backtest, Playbook/Anti-Patterns, signature matching). Empty = nobody else has access."
     }
   }
 }

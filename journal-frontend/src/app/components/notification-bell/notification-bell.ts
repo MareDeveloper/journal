@@ -6,6 +6,7 @@ import { AiTraderAlertService } from '../../core/services/ai-trader-alert.servic
 import { AnalyticsAlertService } from '../../core/services/analytics-alert.service';
 import { AuthService } from '../../core/services/auth.service';
 import { SocketService } from '../../core/services/socket.service';
+import { PlaybookService, PendingPatternSummary } from '../../core/services/playbook.service';
 import { Subscription } from 'rxjs';
 
 @Component({
@@ -18,7 +19,11 @@ import { Subscription } from 'rxjs';
 export class NotificationBell implements OnInit, OnDestroy {
   unreadCount = 0;
   pendingAlerts: MonitorAlert[] = [];
+  /** Patterns awaiting approval in the Playbook (backtest/live-learned). */
+  pendingPatterns: PendingPatternSummary[] = [];
   panelOpen = false;
+  /** True when the user has Learning Engine access (owner or granted). */
+  hasPlaybookAccess: boolean = false;
   private subs: Subscription[] = [];
 
   constructor(
@@ -27,11 +32,13 @@ export class NotificationBell implements OnInit, OnDestroy {
     private analyticsAlertService: AnalyticsAlertService,
     private authService: AuthService,
     private socketService: SocketService,
+    private playbookService: PlaybookService,
     private router: Router,
     private cdr: ChangeDetectorRef
   ) {}
 
   ngOnInit() {
+    this.hasPlaybookAccess = this.authService.isOwner() || this.authService.hasLearningAccess();
     this.subs.push(
       this.monitorService.unreadCount$.subscribe(count => {
         this.unreadCount = count;
@@ -44,6 +51,18 @@ export class NotificationBell implements OnInit, OnDestroy {
         this.cdr.detectChanges();
       })
     );
+
+    // Pending Playbook approvals — surface backtest/live-learned patterns
+    // that the user still needs to approve/reject in the Playbook page.
+    this.subs.push(
+      this.playbookService.pendingPatterns$.subscribe(patterns => {
+        this.pendingPatterns = patterns;
+        this.cdr.detectChanges();
+      })
+    );
+    if (this.hasPlaybookAccess) {
+      this.playbookService.refreshPendingPatterns();
+    }
 
     // Real-time notifikacije preko Socket.io — odmah osveži alert listu
     this.subs.push(
@@ -65,6 +84,24 @@ export class NotificationBell implements OnInit, OnDestroy {
         }
       })
     );
+
+    // When a backtest finishes it persists PENDING patterns (winners/losers).
+    // Refresh the Playbook pending list so the user sees a bell notification
+    // that points to the approvals tab.
+    this.subs.push(
+      this.socketService.onBacktestStatus().subscribe((ev) => {
+        if (this.hasPlaybookAccess && (ev.status === 'done' || ev.status === 'stopped')) {
+          this.playbookService.refreshPendingPatterns();
+        }
+      })
+    );
+    this.subs.push(
+      this.socketService.onBacktestResult().subscribe(() => {
+        if (this.hasPlaybookAccess) {
+          this.playbookService.refreshPendingPatterns();
+        }
+      })
+    );
   }
 
   ngOnDestroy() {
@@ -75,7 +112,21 @@ export class NotificationBell implements OnInit, OnDestroy {
     this.panelOpen = !this.panelOpen;
     if (this.panelOpen) {
       this.monitorService.refreshAlerts();
+      if (this.hasPlaybookAccess) {
+        this.playbookService.refreshPendingPatterns();
+      }
     }
+  }
+
+  /** Navigate to the Playbook approvals tab to review pending patterns. */
+  reviewPattern(pattern: PendingPatternSummary | null = null) {
+    this.panelOpen = false;
+    this.router.navigate(['/playbook'], { queryParams: { tab: 'approvals' } });
+  }
+
+  /** Combined unread badge = actionable AI alerts + pending Playbook approvals. */
+  get totalBadge(): number {
+    return this.unreadCount + (this.hasPlaybookAccess ? this.pendingPatterns.length : 0);
   }
 
   /**

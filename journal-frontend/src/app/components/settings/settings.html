@@ -128,7 +128,7 @@
                 <div class="setting-divider"></div>
 
                 <h2 class="section-title">User Permissions</h2>
-                <p class="section-desc">Manage which users have AI Trader page access. Granting access allows users to use the AI Trader page for manual trade execution and analysis.</p>
+                <p class="section-desc">Grant users access to AI Trader, Auto-Trade, and the Learning Engine (Backtest, Playbook/Anti-Patterns, signature matching). Only the app owner can change these.</p>
 
                 <div class="setting-group">
                     <div class="input-row">
@@ -150,6 +150,7 @@
                                     <th>Email</th>
                                     <th>AI Trader Access</th>
                                     <th>Auto Trade Approved</th>
+                                    <th>Learning Engine</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -169,6 +170,14 @@
                                             <input type="checkbox" 
                                                    [checked]="isAutoTradeEnabled(user)"
                                                    (change)="toggleUserAutoTrade(user, $event)">
+                                            <span class="slider"></span>
+                                        </label>
+                                    </td>
+                                    <td class="user-cell-toggle">
+                                        <label class="toggle-switch">
+                                            <input type="checkbox" 
+                                                   [checked]="isLearningAccessEnabled(user)"
+                                                   (change)="toggleUserLearningAccess(user, $event)">
                                             <span class="slider"></span>
                                         </label>
                                     </td>
@@ -255,6 +264,24 @@
                         </div>
                         <label class="toggle-switch">
                             <input type="checkbox" [(ngModel)]="autoTraderRunsLoggedOut">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="setting-divider" *ngIf="showLearningTradingSettings"></div>
+
+                <h3 class="subsection-title" *ngIf="showLearningTradingSettings">Learning Engine</h3>
+                <p class="section-desc" *ngIf="showLearningTradingSettings">Control how the approved playbook / anti-patterns gate your Auto-Trader and Price Engine entries.</p>
+
+                <div class="setting-group" *ngIf="showLearningTradingSettings">
+                    <div class="setting-row">
+                        <div class="setting-info">
+                            <p class="setting-label">Validated-entry only mode</p>
+                            <p class="setting-desc">When ON (and you have <strong>at least one approved winning setup</strong> in the Playbook), Auto-Trader &amp; Price Engine will <strong>only enter</strong> on a match to an approved winner. Non-matching setups are rejected. Approved losers always block regardless of this toggle.</p>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" [(ngModel)]="validatedEntryMode">
                             <span class="slider"></span>
                         </label>
                     </div>

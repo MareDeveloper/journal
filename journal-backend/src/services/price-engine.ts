@@ -1148,6 +1148,164 @@ export class PriceEngine {
       this.stats.phase3Passed++;
 
       // ============================================
+      // LEARNING ENGINE MEMORY CHECK — pre izvršenja trejda
+      // ============================================
+      // Node + LLM su prihvatili setup. Ovde primenjujemo "memory"
+      // (Playbook-winning setups, anti-patterns, news-guard, streak).
+      // Hard-blocking anti-pattern ili high-impact news → ne ulazimo.
+      let newsBlocked = false;
+      let newsReason = '';
+      try {
+        // News Guard — proveri high-impact news oko entry-a. Automatski preskače
+        // kada korisnik nije uključio News Guard ili nema Finnhub ključ.
+        const { getNewsGuardVerdict } = await import('./news-filter.js');
+        const verdict = await getNewsGuardVerdict(this.strapi, zone.userId, zone.pair);
+        if (verdict.hasHighImpact) {
+          const events = verdict.blockingEvents.map((e: any) => `${e.country} ${e.event}`).join(', ');
+          newsBlocked = true;
+          newsReason = `High-impact news near entry: ${events}`;
+          this.strapi.log.warn(`[PriceEngine] 🗞️ News Guard: ${newsReason}`);
+        }
+      } catch {
+        // news-filter nije dostupan — nastavi bez news-guard-a (soft-degrade).
+      }
+
+      try {
+        const { getPreTradeMemoryCheck } = await import('./learning-engine.js');
+        const memory = await getPreTradeMemoryCheck(this.strapi, zone.userId, {
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          direction: (llmResult.direction as 'BUY' | 'SELL') || undefined,
+          strategyName: zone.strategyName,
+          style: zone.style,
+        });
+        if (memory.blocked || newsBlocked || memory.verdict === 'matches_block_anti' || memory.verdict === 'news_high_impact') {
+          const blockReason = newsBlocked ? newsReason : (memory.suggested || memory.reasons.join('; '));
+          this.strapi.log.warn(
+            `[PriceEngine] 🧠 Memory BLOCK ${zone.pair}: ${blockReason}`
+          );
+          if (zone.userId) {
+            this.emitSocketEvent('price-engine:log', {
+              userId: zone.userId,
+              phase: 'phase3',
+              status: newsBlocked ? 'news_blocked' : 'memory_blocked',
+              pair: zone.pair,
+              timeframe: zone.timeframe,
+              message: `🧠 Blocked: ${blockReason}`,
+              timestamp: Date.now(),
+            });
+          }
+          continue;
+        }
+
+        // Winning setup → mali confidence boost (samo ako je već prošao sve).
+        if (memory.verdict === 'matches_winning' && memory.boost) {
+          llmResult.confidence = Math.min(99, Math.round((llmResult.confidence || 0) + memory.boost * 100));
+          this.strapi.log.info(
+            `[PriceEngine] 🧠 Memory boost: recognized winning setup "${memory.matchedPattern?.title}" → confidence ${llmResult.confidence}%`
+          );
+        }
+      } catch (memoryErr: any) {
+        // Memory check ne sme da blokira normalan rad — soft-degrade.
+        this.strapi.log.warn(`[PriceEngine] ⚠️ Memory check skipped: ${memoryErr.message}`);
+      }
+
+      // ============================================
+      // C5 — APPROVED SIGNATURE MATCHER
+      // --------------------------------------------
+      // After the coarse memory check, compare the candidate against the user's
+      // APPROVED winning / anti patterns by entry signature:
+      //   • approved anti match         → BLOCK (don't enter)
+      //   • approved winner match       → boost confidence + proceed
+      //   • validated-entry mode + no winner match → BLOCK (strict)
+      // Node does the deterministic pre-match; LLM can refine in the gray zone.
+      // ============================================
+      let sigBlocked = false;
+      let sigBlockReason = '';
+      try {
+        const { matchApprovedSignatures, getValidatedEntryMode } = await import('./learning-engine.js');
+        const { readRecentCachedCandles } = await import('./backtest-data.js');
+        const { buildSetupSignature, signatureKey } = await import('./setup-signature.js');
+        // Build a live entry signature from recent cached candles (cheap, cached)
+        // plus the current closing candle + the decided direction.
+        const recent = await readRecentCachedCandles(
+          this.strapi, zone.userId, zone.pair, zone.timeframe, 30
+        );
+        // Ensure the just-closed candle is the last element of the window.
+        const currentCandle = {
+          open: candleEvent.candle.open,
+          high: candleEvent.candle.high,
+          low: candleEvent.candle.low,
+          close: candleEvent.candle.close,
+          volume: candleEvent.candle.volume,
+        };
+        const window = recent.length > 0
+          ? [...recent, currentCandle].slice(-30)
+          : [currentCandle];
+        const liveSig = buildSetupSignature(window, {
+          strategy: zone.strategyName,
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          direction: (llmResult.direction as 'BUY' | 'SELL') || 'BUY',
+          entry: 0,
+          stopLoss: 0,
+          fallbackRR: 0,
+        });
+        const match = await matchApprovedSignatures(this.strapi, zone.userId, liveSig);
+        // Approved anti-pattern/blocking match → no entry.
+        if (match.anti) {
+          sigBlocked = true;
+          sigBlockReason = `Matches approved losing/anti-pattern "${match.anti.title}". Not entering.`;
+          this.strapi.log.warn(`[PriceEngine] 🚫 Signature block ${zone.pair}: ${sigBlockReason}`);
+          if (zone.userId) {
+            this.emitSocketEvent('price-engine:log', {
+              userId: zone.userId,
+              phase: 'phase3',
+              status: 'signature_blocked',
+              pair: zone.pair,
+              timeframe: zone.timeframe,
+              message: `🚫 Signature block: ${sigBlockReason}`,
+              signatureKey: signatureKey(liveSig),
+              timestamp: Date.now(),
+            });
+          }
+        } else {
+          // Approved winner match → proceed + boost.
+          if (match.winner) {
+            llmResult.confidence = Math.min(99, Math.round((llmResult.confidence || 0) + 5));
+            this.strapi.log.info(
+              `[PriceEngine] 🧠 Approved-signature WINNER match "${match.winner.title}" → confidence ${llmResult.confidence}%`
+            );
+          } else {
+            // Validated-entry "strict" mode: if the user has approved winners and
+            // enabled strict matching, only enter on a winner match.
+            const mode = await getValidatedEntryMode(this.strapi, zone.userId);
+            if (mode.enabled && mode.hasApprovedWinner) {
+              sigBlocked = true;
+              sigBlockReason = `Validated-entry mode ON: candidate does not match any approved winning setup. Not entering.`;
+              this.strapi.log.warn(`[PriceEngine] 🚫 ${sigBlockReason}`);
+              if (zone.userId) {
+                this.emitSocketEvent('price-engine:log', {
+                  userId: zone.userId,
+                  phase: 'phase3',
+                  status: 'validated_no_match',
+                  pair: zone.pair,
+                  timeframe: zone.timeframe,
+                  message: `🚫 ${sigBlockReason}`,
+                  timestamp: Date.now(),
+                });
+              }
+            }
+          }
+        }
+        if (sigBlocked) continue;
+      } catch (sigErr: any) {
+        // Approve matcher ne sme da blokira normalan rad — soft-degrade.
+        this.strapi.log.warn(`[PriceEngine] ⚠️ Signature matcher skipped: ${sigErr.message}`);
+      }
+      // ============================================
+
+      // ============================================
       // FAZA 4: Backend računa SL/TP/Size i izvršava trade
       // ============================================
       this.strapi.log.info(
@@ -2409,7 +2567,7 @@ Respond with this EXACT JSON structure:
   ]
 }`;
 
-      const userPrompt = `## ENTRY ZONE
+      let userPrompt = `## ENTRY ZONE
 Pair: ${pair}
 Entry Zone: ${zone.entryZoneMin} - ${zone.entryZoneMax}
 Timeframe: ${zone.timeframe}
@@ -2456,6 +2614,23 @@ If ALL checks pass: confirm setupValid=true.
 If ANY check fails: setupValid=false, explain which check failed.`;
 
       // Fakticki LLM poziv (gray zone) — broji se u statistiku.
+      // Pre-LLM learning-memory hint so the user's historical patterns weigh in.
+      let memoryHint = '';
+      try {
+        const { getPreTradeMemoryCheck } = await import('./learning-engine.js');
+        const preMemory = await getPreTradeMemoryCheck(this.strapi, zone.userId, {
+          pair: zone.pair, timeframe: zone.timeframe,
+          direction: (zone.zoneDirection as 'BUY' | 'SELL') || undefined,
+          strategyName: zone.strategyName, style: zone.style,
+        });
+        if (preMemory.verdict === 'matches_warning_anti') {
+          memoryHint = 'WARNING: flagged as a setup you have historically struggled with.\n' + (preMemory.suggested || '') + '\nReasons: ' + (preMemory.reasons || []).join(' ') + '\nIf not clearly strong, lean REJECT.';
+        } else if (preMemory.verdict === 'matches_winning' && preMemory.matchedPattern) {
+          memoryHint = 'HINT: matches a winning setup you profit from ("' + preMemory.matchedPattern.title + '"). Mild positive, still apply filters.';
+        }
+      } catch (memErr) { /* non-blocking soft-degrade */ }
+      if (memoryHint) userPrompt += '\n\n## LEARNING MEMORY\n' + memoryHint;
+
       this.stats.llmCalls++;
       const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
       const llmParsed = this.parseLLMConfirmation(rawResponse);
@@ -2704,9 +2879,28 @@ If ANY check fails: setupValid=false, explain which check failed.`;
         `[PriceEngine] ⚡ Auto-executing ${direction} ${finalSize} ${zone.pair} @ ${entryPrice} (no delay)...`
       );
 
+      // ============================================
+      // BACKTEST GATE — ne izvršavaj trejd dok se skida istorijski data
+      // ============================================
+      try {
+        const { checkBacktestGate } = await import('./backtest-data.js');
+        const gate = checkBacktestGate();
+        if (gate.busy) {
+          this.strapi.log.warn(
+            `[PriceEngine] ⏭️ Skipping execution for ${zone.pair}: backtest data download in progress (${gate.details}). Live trade deferred.`
+          );
+          return;
+        }
+      } catch {
+        // backtest-data nije dostupan — nastavi bez gate-a (soft-degrade).
+      }
+      // ============================================
+      // KRAJ BACKTEST GATE
+      // ============================================
+
       try {
         // Izvrši trade preko Capital.com API-ja — koristimo korisnikove kredencijale
-        await this.executeMarketOrder(
+        const orderResult = await this.executeMarketOrder(
           zone.userId,
           zone.environment,
           zone.epic,
@@ -2716,6 +2910,80 @@ If ANY check fails: setupValid=false, explain which check failed.`;
           takeProfit,
           zone.strategyName
         );
+
+        // ============================================
+        // TRADE MANAGER — prati poziciju za partial TP + SL→BE
+        // ============================================
+        if (orderResult?.positionId) {
+          try {
+            const { trackPosition } = await import('./trade-manager-monitor.js');
+            // Capture the entry signature from the live candle window so C4 can
+            // ingest a rich, comparable signature for this outcome at close.
+            let entrySignature: any = null;
+            try {
+              const { readRecentCachedCandles } = await import('./backtest-data.js');
+              const { buildSetupSignature } = await import('./setup-signature.js');
+              const recent = await readRecentCachedCandles(
+                this.strapi, zone.userId, zone.pair, zone.timeframe, 30
+              );
+              const currentCandle = {
+                open: candleEvent.candle.open,
+                high: candleEvent.candle.high,
+                low: candleEvent.candle.low,
+                close: candleEvent.candle.close,
+                volume: candleEvent.candle.volume,
+              };
+              const window = recent.length > 0
+                ? [...recent, currentCandle].slice(-30)
+                : [currentCandle];
+              entrySignature = buildSetupSignature(window, {
+                strategy: zone.strategyName,
+                pair: zone.pair,
+                timeframe: zone.timeframe,
+                direction: (direction as 'BUY' | 'SELL') || 'BUY',
+                entry: entryPrice,
+                stopLoss,
+                takeProfit,
+                fallbackRR: rrMultiplier,
+              });
+            } catch {
+              entrySignature = null;
+            }
+            trackPosition({
+              userId: zone.userId,
+              environment: zone.environment,
+              epic: zone.epic,
+              positionId: orderResult.positionId,
+              direction: direction as 'BUY' | 'SELL',
+              entryLevel: entryPrice,
+              stopLoss,
+              partialTpEnabled: zone.partialTpEnabled !== false,
+              size: finalSize,
+              partialDone: false,
+              setupSnapshot: {
+                patternType: 'live_setup',
+                strategyName: zone.strategyName,
+                pair: zone.pair,
+                timeframe: zone.timeframe,
+                direction,
+                entryPrice,
+                stopLoss,
+                takeProfit,
+                confidence: llmResult.confidence,
+                rationale: llmResult.reasoning,
+                signature: entrySignature,
+              },
+            });
+            this.strapi.log.info(
+              `[PriceEngine] 🎯 Tracked position ${orderResult.positionId} for partial TP + BE (partialTpEnabled=${zone.partialTpEnabled !== false})`
+            );
+          } catch (trackErr: any) {
+            this.strapi.log.warn(`[PriceEngine] ⚠️ Could not track position for partial TP: ${trackErr.message}`);
+          }
+        }
+        // ============================================
+        // KRAJ TRADE MANAGER
+        // ============================================
 
         // Ažuriraj alert status na "executed"
         await this.strapi.db.query('api::ai-monitor.ai-monitor').update({
