@@ -576,6 +576,105 @@ export interface ApiAiTraderAiTrader extends Struct.SingleTypeSchema {
   };
 }
 
+export interface ApiBacktestCandleBacktestCandle
+  extends Struct.CollectionTypeSchema {
+  collectionName: 'backtest_candles';
+  info: {
+    description: 'Cached OHLCV candles fetched from Capital.com for the backtesting engine. Caching makes repeat backtests and the live Playbook scanner cost ZERO Capital.com API requests.';
+    displayName: 'Backtest Candle';
+    pluralName: 'backtest-candles';
+    singularName: 'backtest-candle';
+  };
+  options: {
+    draftAndPublish: false;
+    timestamps: true;
+  };
+  attributes: {
+    createdAt: Schema.Attribute.DateTime;
+    createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    epic: Schema.Attribute.String & Schema.Attribute.Required;
+    locale: Schema.Attribute.String & Schema.Attribute.Private;
+    localizations: Schema.Attribute.Relation<
+      'oneToMany',
+      'api::backtest-candle.backtest-candle'
+    > &
+      Schema.Attribute.Private;
+    ohclv: Schema.Attribute.JSON & Schema.Attribute.Required;
+    open_time: Schema.Attribute.DateTime & Schema.Attribute.Required;
+    publishedAt: Schema.Attribute.DateTime;
+    resolution: Schema.Attribute.Enumeration<
+      ['MINUTE_5', 'MINUTE_15', 'HOUR', 'HOUR_4', 'DAY']
+    > &
+      Schema.Attribute.Required;
+    updatedAt: Schema.Attribute.DateTime;
+    updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    user: Schema.Attribute.Relation<
+      'manyToOne',
+      'plugin::users-permissions.user'
+    > &
+      Schema.Attribute.Required;
+  };
+}
+
+export interface ApiLearnedPatternLearnedPattern
+  extends Struct.CollectionTypeSchema {
+  collectionName: 'learned_patterns';
+  info: {
+    description: 'Winning setups (Playbook) and anti-patterns derived from history, journal, and backtests. Used by the Learning Engine for real-time memory checks before trades.';
+    displayName: 'Learned Pattern';
+    pluralName: 'learned-patterns';
+    singularName: 'learned-pattern';
+  };
+  options: {
+    draftAndPublish: false;
+    timestamps: true;
+  };
+  attributes: {
+    actor: Schema.Attribute.Enumeration<['ai', 'user']> &
+      Schema.Attribute.DefaultTo<'ai'>;
+    category: Schema.Attribute.String & Schema.Attribute.DefaultTo<''>;
+    conditions: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<{}>;
+    createdAt: Schema.Attribute.DateTime;
+    createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    description: Schema.Attribute.Text & Schema.Attribute.DefaultTo<''>;
+    enabled: Schema.Attribute.Boolean & Schema.Attribute.DefaultTo<true>;
+    lastTriggeredAt: Schema.Attribute.DateTime;
+    locale: Schema.Attribute.String & Schema.Attribute.Private;
+    localizations: Schema.Attribute.Relation<
+      'oneToMany',
+      'api::learned-pattern.learned-pattern'
+    > &
+      Schema.Attribute.Private;
+    meta: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<{}>;
+    pattern_type: Schema.Attribute.Enumeration<
+      ['winning_setup', 'anti_pattern', 'trade_rule']
+    > &
+      Schema.Attribute.Required &
+      Schema.Attribute.DefaultTo<'winning_setup'>;
+    publishedAt: Schema.Attribute.DateTime;
+    severity: Schema.Attribute.Enumeration<['warning', 'block']> &
+      Schema.Attribute.DefaultTo<'warning'>;
+    source: Schema.Attribute.Enumeration<
+      ['historical', 'ai_review_extract', 'backtest', 'user_feedback']
+    > &
+      Schema.Attribute.DefaultTo<'historical'>;
+    status: Schema.Attribute.Enumeration<['pending', 'approved', 'rejected']> &
+      Schema.Attribute.DefaultTo<'pending'>;
+    title: Schema.Attribute.String & Schema.Attribute.Required;
+    updatedAt: Schema.Attribute.DateTime;
+    updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    user: Schema.Attribute.Relation<
+      'manyToOne',
+      'plugin::users-permissions.user'
+    > &
+      Schema.Attribute.Required;
+  };
+}
+
 export interface ApiTagTag extends Struct.CollectionTypeSchema {
   collectionName: 'tags';
   info: {
@@ -676,6 +775,7 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
       'images' | 'files' | 'videos' | 'audios',
       true
     >;
+    setup_snapshot: Schema.Attribute.JSON;
     status_type: Schema.Attribute.String;
     strategy_name: Schema.Attribute.String;
     tags: Schema.Attribute.Relation<'manyToMany', 'api::tag.tag'>;
@@ -1174,6 +1274,7 @@ export interface PluginUsersPermissionsUser
       Schema.Attribute.DefaultTo<'all'>;
     ai_api_key: Schema.Attribute.String & Schema.Attribute.Private;
     ai_auto_trade_users: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
+    ai_learning_users: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
     ai_monitor_auto_execute: Schema.Attribute.Boolean &
       Schema.Attribute.DefaultTo<true>;
     ai_monitor_auto_execute_users: Schema.Attribute.JSON &
@@ -1237,6 +1338,9 @@ export interface PluginUsersPermissionsUser
       Schema.Attribute.SetMinMaxLength<{
         minLength: 6;
       }>;
+    last_backtest_result: Schema.Attribute.JSON &
+      Schema.Attribute.DefaultTo<{}>;
+    learning_profile: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<{}>;
     locale: Schema.Attribute.String & Schema.Attribute.Private;
     localizations: Schema.Attribute.Relation<
       'oneToMany',
@@ -1245,6 +1349,11 @@ export interface PluginUsersPermissionsUser
       Schema.Attribute.Private;
     mentor_chat_messages: Schema.Attribute.Text;
     mentor_setup_evaluations: Schema.Attribute.Text;
+    news_guard_enabled: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<false>;
+    news_guard_events: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
+    partial_tp_default: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<true>;
     password: Schema.Attribute.Password &
       Schema.Attribute.Private &
       Schema.Attribute.SetMinMaxLength<{
@@ -1271,6 +1380,8 @@ export interface PluginUsersPermissionsUser
       Schema.Attribute.SetMinMaxLength<{
         minLength: 3;
       }>;
+    validated_entry_mode: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<false>;
   };
 }
 
@@ -1289,6 +1400,8 @@ declare module '@strapi/strapi' {
       'api::agent.agent': ApiAgentAgent;
       'api::ai-monitor.ai-monitor': ApiAiMonitorAiMonitor;
       'api::ai-trader.ai-trader': ApiAiTraderAiTrader;
+      'api::backtest-candle.backtest-candle': ApiBacktestCandleBacktestCandle;
+      'api::learned-pattern.learned-pattern': ApiLearnedPatternLearnedPattern;
       'api::tag.tag': ApiTagTag;
       'api::trade.trade': ApiTradeTrade;
       'api::trading-plan.trading-plan': ApiTradingPlanTradingPlan;

@@ -1,0 +1,210 @@
+<navbar title="Backtest"></navbar>
+
+<div class="backtest-container">
+    <div class="backtest-outer">
+
+        <!-- Header -->
+        <div class="page-header">
+            <div>
+                <h1>Backtest Runner</h1>
+                <p class="page-subtitle">Replay your live decision pipeline over the last 90 days of candles. Node-first with LLM-as-filter — identical to how your Auto-Trader evaluates setups, honoring your Partial TP + Breakeven rules.</p>
+            </div>
+            <div class="header-badge">
+                <span class="badge"><i class="fa-solid fa-clock-rotate-left"></i> 90-day window</span>
+            </div>
+        </div>
+
+        <!-- Error / message -->
+        <p *ngIf="error" class="status-msg is-error">{{ error }}</p>
+        <p *ngIf="message" class="status-msg is-running">{{ message }}</p>
+
+        <!-- Controls -->
+        <div class="controls-card">
+            <div class="control-group">
+                <label>Pair</label>
+                <select [(ngModel)]="selectedPair" [disabled]="running">
+                    <option *ngFor="let p of monitoredPairs" [value]="p">{{ p }}</option>
+                    <option *ngIf="monitoredPairs.length === 0" value="" disabled>No monitored pairs</option>
+                </select>
+                <p *ngIf="monitoredPairs.length === 0" class="hint">Add monitored pairs in <a routerLink="/settings">Settings</a> → Trading Settings.</p>
+            </div>
+
+            <div class="control-group">
+                <label>Strategy</label>
+                <select [(ngModel)]="selectedStrategyId" (ngModelChange)="onStrategyChange()" [disabled]="running">
+                    <option *ngFor="let s of strategies" [value]="s.id">{{ s.title }}</option>
+                    <option *ngIf="strategies.length === 0" value="" disabled>No active strategies</option>
+                </select>
+                <p *ngIf="strategies.length === 0" class="hint">Create an active strategy on the <a routerLink="/discipline">Plan &amp; Rules</a> page.</p>
+            </div>
+
+            <div class="control-group">
+                <label>Timeframe</label>
+                <select [(ngModel)]="selectedTimeframe" [disabled]="running">
+                    <option *ngFor="let tf of timeframeOptions" [value]="tf">{{ tf }}</option>
+                </select>
+            </div>
+
+            <button class="run-btn" (click)="run()" [disabled]="!canRun">
+                <i class="fa-solid fa-play" [class.spinning]="running"></i>
+                <span>{{ running ? 'Running…' : 'Run Backtest' }}</span>
+            </button>
+
+            <!-- Pause / Resume live trading so the two never overlap -->
+            <button class="run-btn pause-btn" *ngIf="liveActive && !userPaused" (click)="pauseLive()" [disabled]="checkingLive || running">
+                <i class="fa-solid fa-pause"></i>
+                <span>{{ checkingLive ? 'Pausing…' : 'Pause Live Trading' }}</span>
+            </button>
+            <button class="run-btn resume-btn" *ngIf="userPaused" (click)="resumeLive()" [disabled]="checkingLive || running">
+                <i class="fa-solid fa-play"></i>
+                <span>{{ checkingLive ? 'Resuming…' : 'Resume Live Trading' }}</span>
+            </button>
+
+            <button class="stop-btn" (click)="stop()" [disabled]="!canStop" *ngIf="canStop">
+                <i class="fa-solid fa-stop"></i>
+                <span>Stop</span>
+            </button>
+            <p *ngIf="liveActive && !userPaused && !running" class="live-pause-hint">
+                Automatic trading is running. Pause it before running a backtest so they never overlap.
+            </p>
+        </div>
+
+        <!-- Running/stopping indicator -->
+        <div class="running-card" *ngIf="running || stopping">
+            <i class="fa-solid fa-spinner spinning"></i>
+            <span *ngIf="running">Running — live trading is paused until it finishes.</span>
+            <span *ngIf="stopping">Stopping backtest… resuming live trading shortly.</span>
+        </div>
+
+        <!-- Live-trading-required notice (mutual exclusion) -->
+        <p class="mutex-note" *ngIf="!running && !stopping">
+            <i class="fa-solid fa-circle-info"></i>
+            A backtest runs one at a time. Automatic trading is paused while a backtest is running (and a backtest can't start while automatic trading is on). Use <strong>Stop</strong> to cancel a running backtest.
+        </p>
+
+        <!-- Results overview -->
+        <ng-container *ngIf="result && !running">
+            <div class="result-header">
+                <h2>{{ result.strategy }} <span class="result-pair">{{ result.pair }} · {{ result.timeframe }}</span></h2>
+                <span class="partial-badge" [class.on]="result.partialTpEnabled">
+                    {{ result.partialTpEnabled ? 'Partial TP + BE enabled' : 'Partial TP off' }}
+                </span>
+            </div>
+
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <span class="stat-label">Trades</span>
+                    <span class="stat-value">{{ result.trades }}</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Win Rate</span>
+                    <span class="stat-value" [class.pos]="result.winRate >= 0.5" [class.neg]="result.winRate < 0.5">{{ pct(result.winRate) }}</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Avg R</span>
+                    <span class="stat-value" [class.pos]="result.avgR >= 0" [class.neg]="result.avgR < 0">{{ num(result.avgR) }}</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Expectancy</span>
+                    <span class="stat-value" [class.pos]="result.expectancy >= 0" [class.neg]="result.expectancy < 0">{{ num(result.expectancy) }}</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Profit Factor</span>
+                    <span class="stat-value" [class.pos]="result.profitFactor >= 1" [class.neg]="result.profitFactor < 1">{{ num(result.profitFactor) }}</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Max Drawdown</span>
+                    <span class="stat-value neg">{{ num(result.maxDrawdown) }} R</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Avg Holding</span>
+                    <span class="stat-value">{{ num(result.avgHoldingBars, 0) }} bars</span>
+                </div>
+                <div class="stat-card">
+                    <span class="stat-label">Days</span>
+                    <span class="stat-value">{{ result.days }}</span>
+                </div>
+            </div>
+
+            <!-- Money mode (real account balance) recap -->
+            <div class="money-strip" *ngIf="result.netPnlUsd != null">
+                <div class="money-item"><span class="stat-label">Account Balance</span><span class="stat-value">${{ num(result.accountBalance) }}</span></div>
+                <div class="money-item"><span class="stat-label">Risk / Trade ({{ num(result.riskPercent) }}%)</span><span class="stat-value">${{ num(result.accountBalance! * result.riskPercent! / 100) }}</span></div>
+                <div class="money-item"><span class="stat-label">Net P&amp;L</span><span class="stat-value" [class.pos]="result.netPnlUsd >= 0" [class.neg]="result.netPnlUsd < 0">${{ num(result.netPnlUsd) }}</span></div>
+                <div class="money-item"><span class="stat-label">Ending Balance</span><span class="stat-value" [class.pos]="result.netPnlUsd! >= 0" [class.neg]="result.netPnlUsd! < 0">${{ num(result.endingBalance) }}</span></div>
+            </div>
+
+            <!-- Signals table -->
+            <div class="signals-section">
+                <h3>Trades ({{ result.signals.length || 0 }})</h3>
+                <div class="signals-table-wrap" *ngIf="result.signals && result.signals.length">
+                    <table class="signals-table">
+                        <thead>
+                            <tr>
+                                <th>#</th>
+                                <th>Entry Time</th>
+                                <th>Dir</th>
+                                <th>Entry</th>
+                                <th>SL</th>
+                                <th>TP</th>
+                                <th>Outcome</th>
+                                <th>R</th>
+                                <th *ngIf="result.netPnlUsd != null">P&L</th>
+                                <th *ngIf="result.netPnlUsd != null">Size</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <ng-container *ngFor="let s of result.signals; let i = index">
+                                <tr (click)="toggleSignal(i)" class="signal-row">
+                                    <td>{{ i + 1 }}</td>
+                                    <td>{{ fmtTime(s.entryTime) }}</td>
+                                    <td><span class="dir-chip" [class]="directionClass(s.direction)">{{ s.direction }}</span></td>
+                                    <td>{{ fmtPrice(s.entryPrice) }}</td>
+                                    <td>{{ fmtPrice(s.stopLoss) }}</td>
+                                    <td>{{ fmtPrice(s.takeProfit) }}</td>
+                                    <td><span class="outcome-chip" [class]="outcomeClass(s.outcome)">{{ s.outcome }}</span></td>
+                                    <td [class.pos]="s.rMultiple > 0" [class.neg]="s.rMultiple <= 0">{{ num(s.rMultiple) }}</td>
+                                    <td *ngIf="result.netPnlUsd != null" [class.pos]="(s.pnlUsd ?? 0) >= 0" [class.neg]="(s.pnlUsd ?? 0) < 0">${{ num(s.pnlUsd ?? 0) }}</td>
+                                    <td *ngIf="result.netPnlUsd != null">{{ num(s.positionSize ?? 0) }}</td>
+                                </tr>
+                                <tr *ngIf="expandedSignalIndex === i" class="signal-detail">
+                                    <td [attr.colspan]="detailColspan">
+                                        <div class="detail-inner">
+                                            <!-- Why the LLM considered this a valid entry -->
+                                            <span *ngIf="s.entryReason" class="entry-reason">
+                                                <strong>Why entered:</strong> {{ s.entryReason }}
+                                            </span>
+                                            <!-- How the trade actually played out -->
+                                            <span class="path-line">
+                                                <strong>{{ s.outcome }}</strong> · R {{ num(s.rMultiple) }}
+                                                <ng-container *ngIf="s.exitPrice"> · exit @ {{ fmtPrice(s.exitPrice) }}</ng-container>
+                                                · held {{ s.heldBars }} bars
+                                                <ng-container *ngIf="s.maxFavorableR != null"> · best +{{ num(s.maxFavorableR) }}R</ng-container>
+                                                <ng-container *ngIf="s.maxAdverseR != null"> · worst {{ num(s.maxAdverseR) }}R</ng-container>
+                                                <ng-container *ngIf="s.partialHit"> · partial TP</ng-container>
+                                            </span>
+                                            <!-- Full deterministic narrative -->
+                                            <span *ngIf="s.reason" class="reason-line">{{ s.reason }}</span>
+                                            <span *ngIf="s.signature" class="sig-line">
+                                                Pattern: <strong>{{ s.signature.paPattern }}</strong>, trend {{ s.signature.trend }},
+                                                vol {{ num(s.signature.volumeRatio) }}x, ATR {{ num(s.signature.atrPercent) }}%, RR 1:{{ num(s.signature.riskReward) }}
+                                            </span>
+                                        </div>
+                                    </td>
+                                </tr>
+                            </ng-container>
+                        </tbody>
+                    </table>
+                </div>
+                <p *ngIf="!result.signals || result.signals.length === 0" class="no-signals">No trade setups were found in this window for the selected pair + strategy.</p>
+            </div>
+        </ng-container>
+
+        <!-- No result yet -->
+        <div class="empty-state" *ngIf="!result && !running && !error">
+            <p><i class="fa-solid fa-chart-line"></i></p>
+            <p>Select a monitored pair and strategy, then click <strong>Run Backtest</strong> to simulate the last 90 days.</p>
+        </div>
+
+    </div>
+</div>

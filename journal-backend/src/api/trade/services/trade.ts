@@ -366,6 +366,20 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 // external_id = positionId, but the transaction reference is different.
                 tradeUpdateData.external_id = transReference;
 
+                // Attach setup snapshot from the Trade Manager (matched by positionId)
+                // without overwriting one that may already exist on this trade.
+                if (!matchedLocalTrade.setup_snapshot) {
+                    try {
+                        const { getSetupSnapshot } = await import('../../../services/trade-manager-monitor.js');
+                        const snapshot = getSetupSnapshot(user.id, transDealId);
+                        if (snapshot) {
+                            tradeUpdateData.setup_snapshot = snapshot;
+                        }
+                    } catch (snapErr) {
+                        // Trade Manager nije dostupan — preskoči snapshot (soft-degrade).
+                    }
+                }
+
                 // Do the UPDATE
                 await strapi.db.query('api::trade.trade').update({
                     where: { id: matchedLocalTrade.id },
@@ -384,6 +398,34 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     await reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id);
                 } catch (reviewErr: any) {
                     strapi.log.warn(`[Sync] AI Review failed for updated trade #${matchedLocalTrade.id}: ${reviewErr.message}`);
+                }
+
+                // Nakon zatvorenog trejda, osveži Learning Engine (throttled, DB-only).
+                // C4: also ingest this live outcome as a PENDING winner/loser pattern
+                //     for the user to approve (never auto gates entry).
+                try {
+                    const { ingestLiveOutcome } = await import('../../../services/learning-engine.js');
+                    const updatedTradeForLearning = {
+                        ...matchedLocalTrade,
+                        ...tradeUpdateData,
+                        setup_snapshot: (await (async () => {
+                            const { getSetupSnapshot } = await import('../../../services/trade-manager-monitor.js');
+                            return (matchedLocalTrade.setup_snapshot) || getSetupSnapshot(user.id, transDealId) || null;
+                        }))(),
+                    };
+                    await ingestLiveOutcome(strapi, user.id, updatedTradeForLearning);
+                } catch (ingestErr: any) {
+                    strapi.log.warn(`[Sync] Live outcome ingest skipped: ${ingestErr.message}`);
+                }
+
+                try {
+                    const { refreshPlaybookMemoryThrottled } = await import('../../../services/learning-engine.js');
+                    const res = await refreshPlaybookMemoryThrottled(strapi, user.id);
+                    if (!res?.skipped) {
+                        strapi.log.info(`[Sync] Learning Engine refreshed for user ${user.id} (${res?.winningSetups ?? 0} winning, ${res?.antiPatterns ?? 0} anti-patterns)`);
+                    }
+                } catch (learnErr: any) {
+                    strapi.log.warn(`[Sync] Learning Engine refresh skipped for user ${user.id}: ${learnErr.message}`);
                 }
 
                 // Remove from openSystemTrades so we don't try to match it again
@@ -514,6 +556,19 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 continue; 
             }
 
+            // Attach setup snapshot if the Trade Manager tracked this position —
+            // lets the Learning Engine trace this closed trade back to the
+            // winning setup / anti-pattern that generated it.
+            try {
+                const { getSetupSnapshot } = await import('../../../services/trade-manager-monitor.js');
+                const snapshot = getSetupSnapshot(user.id, trans.dealId);
+                if (snapshot) {
+                    tradeData.setup_snapshot = snapshot;
+                }
+            } catch (snapErr) {
+                // Trade Manager nije dostupan — preskoči snapshot (soft-degrade).
+            }
+
             const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
             strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);
 
@@ -523,6 +578,27 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 await reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id);
             } catch (reviewErr: any) {
                 strapi.log.warn(`[Sync] AI Review failed for trade #${newTrade.id}: ${reviewErr.message}`);
+            }
+
+            // Nakon zatvorenog trejda, osveži Learning Engine (throttled, DB-only).
+            // Ovo ažurira korisnikov learning_profile i mined patterns tako da
+            // sledeći getPreTradeMemoryCheck već poznaje najnoviji ishod.
+            // C4: ingest this live outcome as a PENDING winner/loser pattern too.
+            try {
+                const { ingestLiveOutcome } = await import('../../../services/learning-engine.js');
+                await ingestLiveOutcome(strapi, user.id, newTrade);
+            } catch (ingestErr: any) {
+                strapi.log.warn(`[Sync] Live outcome ingest skipped for user ${user.id}: ${ingestErr.message}`);
+            }
+
+            try {
+                const { refreshPlaybookMemoryThrottled } = await import('../../../services/learning-engine.js');
+                const res = await refreshPlaybookMemoryThrottled(strapi, user.id);
+                if (!res?.skipped) {
+                    strapi.log.info(`[Sync] Learning Engine refreshed for user ${user.id} (${res?.winningSetups ?? 0} winning, ${res?.antiPatterns ?? 0} anti-patterns)`);
+                }
+            } catch (learnErr: any) {
+                strapi.log.warn(`[Sync] Learning Engine refresh skipped for user ${user.id}: ${learnErr.message}`);
             }
         }
     }

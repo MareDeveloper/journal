@@ -218,6 +218,27 @@ export default {
         'api::trading-plan.trading-plan.analyze',
         'api::trading-plan.trading-plan.validateZones',
         'api::trading-plan.trading-plan.validate-zones',
+        // Learned Pattern (Playbook / Anti-Pattern memory)
+        'api::learned-pattern.learned-pattern.getMine',
+        'api::learned-pattern.learned-pattern.get-mine',
+        'api::learned-pattern.learned-pattern.create',
+        'api::learned-pattern.learned-pattern.update',
+        'api::learned-pattern.learned-pattern.delete',
+        'api::learned-pattern.learned-pattern.reset',
+        'api::learned-pattern.learned-pattern.refresh',
+        // Backtest
+        'api::backtest.backtest.getPairs',
+        'api::backtest.backtest.get-pairs',
+        'api::backtest.backtest.getResult',
+        'api::backtest.backtest.get-result',
+        'api::backtest.backtest.run',
+        'api::backtest.backtest.stop',
+        'api::backtest.backtest.liveStatus',
+        'api::backtest.backtest.live-status',
+        'api::backtest.backtest.pauseLive',
+        'api::backtest.backtest.pause-live',
+        'api::backtest.backtest.resumeLive',
+        'api::backtest.backtest.resume-live',
         // AI Trader
         'api::ai-trader.ai-trader.accountInfo',
         'api::ai-trader.ai-trader.account-info',
@@ -249,6 +270,8 @@ export default {
         'api::user-settings.user-settings.toggle-ai-trader-access',
         'api::user-settings.user-settings.toggleAutoTradeAccess',
         'api::user-settings.user-settings.toggle-auto-trade-access',
+        'api::user-settings.user-settings.toggleLearningEngineAccess',
+        'api::user-settings.user-settings.toggle-learning-engine-access',
       ];
 
       for (const action of permissionsToGrant) {
@@ -361,5 +384,22 @@ export default {
         strapi.log.warn(`⚠️ Auto-Trader initialization deferred: ${err.message}`);
       }
     }, 8000); // 8 sekundi odlaganja (posle Price Engine-a)
+
+    // ===============================================================
+    // STEP 7: Trade Manager (realized partial-TP + SL-to-BE monitor)
+    // ===============================================================
+    // Prati otvorene pozicije preko WebSocket-a i izvršava partial TP
+    // (50% na 1R) + pomeranje SL na breakeven kada je partialTpEnabled=true
+    // na odgovarajućoj zoni/strategiji.
+    strapi.log.info('🎯 Initializing Trade Manager...');
+    setTimeout(async () => {
+      try {
+        const { initializeTradeManager } = require('./services/trade-manager-monitor');
+        await initializeTradeManager(strapi);
+        strapi.log.info('🎯 Trade Manager initialized — monitoring open positions for partial TP + BE');
+      } catch (err: any) {
+        strapi.log.warn(`⚠️ Trade Manager initialization deferred: ${err.message}`);
+      }
+    }, 12000); // 12 sekundi — posle Price Engine + Auto-Trader (zavisi od CapitalStream-a)
   },
 };

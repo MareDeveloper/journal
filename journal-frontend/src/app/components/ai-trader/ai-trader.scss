@@ -85,6 +85,9 @@
   flex-direction: column;
   gap: 12px;
   overflow-y: auto;
+  overflow-x: hidden; // sprečava horizontalni preliv na mobilnom
+  min-width: 0; // omogućava grid/flex child da se skupe, ne guraju layout
+  max-width: 100%;
   padding-right: 8px;
   padding-top: 4px;
 
@@ -2421,7 +2424,10 @@ select.settings-input {
   .ai-trader-layout {
     grid-template-columns: 1fr;
     height: auto;
-    overflow: visible;
+    overflow-x: hidden; // sprečava da nowrap sadržaj razvuče stranicu
+    overflow-y: visible;
+    min-width: 0;
+    max-width: 100%;
     gap: 12px;
   }
 
@@ -2429,6 +2435,9 @@ select.settings-input {
     order: 2;
     max-height: none;
     overflow: visible;
+    min-width: 0; // ključno: sprečava da kolona premaši širinu ekrana
+    width: 100%;
+    max-width: 100%;
     padding: 0;
   }
 
@@ -2468,6 +2477,10 @@ select.settings-input {
 @media (max-width: 640px) {
   .left-column {
     padding: 0 12px;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: hidden;
   }
 
   .right-column {
@@ -2480,11 +2493,12 @@ select.settings-input {
     border-right: none;
   }
 
-  /* Engine log - horizontal scroll na mobilnom */
+  /* Engine log - horizontal scroll na mobilnom (scrooluje se UNUTAR kartice, ne širi stranicu) */
   .engine-log-card {
     flex-shrink: 1; /* dozvoli da se karta suzi na širinu ekrana */
     width: 100%;
     max-width: 100%;
+    min-width: 0;
   }
 
   .engine-log-body {
@@ -2492,23 +2506,48 @@ select.settings-input {
     -webkit-overflow-scrolling: touch;
     width: 100%;
     max-width: 100%;
+    min-width: 0;
   }
 
   .engine-log-list {
     width: max-content; /* prilagodi se širini najšireg loga; scroll unutar kartice */
+    min-width: 0;
+    max-width: 100%;
   }
 
   .engine-log-item {
     padding: 6px 12px;
     gap: 6px;
+    min-width: 0; // da se content skuplja unutar kartice umesto da širi kolonu
 
     .log-time {
       min-width: 50px;
       font-size: 9px;
+      flex-shrink: 0;
+    }
+
+    .log-icon {
+      flex-shrink: 0;
+    }
+
+    .log-phase-badge {
+      flex-shrink: 0;
     }
 
     .log-message {
       font-size: 10px;
+      flex-shrink: 0; // ne sabijaj — osiguraj horizontalni scroll unutar kartice
+      overflow: visible;
+      white-space: nowrap;
+      text-overflow: clip;
+    }
+
+    .log-status-icon {
+      flex-shrink: 0;
+    }
+
+    .log-zones {
+      flex-wrap: nowrap; // zone ostaju u redu zajedno sa logom za horizontalni scroll
     }
   }
 
@@ -2838,15 +2877,19 @@ select.settings-input {
 
   .engine-log-list {
     width: max-content; /* prilagodi se širini najšireg loga; scroll unutar kartice */
+    min-width: 0;
+    max-width: 100%;
   }
 
   .engine-log-item {
     padding: 6px 12px;
+    min-width: 0;
 
     .log-message {
       overflow: visible; /* NO text-overflow:ellipsis - ceo tekst vidljiv */
       white-space: nowrap;
       text-overflow: clip;
+      flex-shrink: 0;
     }
   }
 }

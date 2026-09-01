@@ -56,6 +56,10 @@ export class Settings implements OnInit {
   hasAutoTradeAccess: boolean = false;
   /** Whether the auto-trader should keep running when the user is logged out */
   autoTraderRunsLoggedOut: boolean = true;
+  /** Learning Engine: strict "enter only on approved-winner match" mode */
+  validatedEntryMode: boolean = false;
+  /** Whether the current user can see/use Learning Engine settings (has access) */
+  showLearningTradingSettings: boolean = false;
 
   // AI Monitor Settings
   monitorSettings: MonitorSettings = {
@@ -99,6 +103,8 @@ export class Settings implements OnInit {
   aiTraderAccessUserIds: number[] = [];
   /** IDs of users who have Auto-Trade approval */
   autoTradeAccessUserIds: number[] = [];
+  /** IDs of users granted Learning Engine feature access (owner-controlled) */
+  learningAccessUserIds: number[] = [];
   /** Whether users are being loaded */
   loadingUsers: boolean = false;
   /** Error message */
@@ -190,7 +196,11 @@ export class Settings implements OnInit {
         if (user.auto_trade_runs_logged_out !== undefined) {
           this.autoTraderRunsLoggedOut = user.auto_trade_runs_logged_out;
         }
+        if (user.validated_entry_mode !== undefined) {
+          this.validatedEntryMode = user.validated_entry_mode;
+        }
         this.hasAutoTradeAccess = user.hasAutoTradeAccess || false;
+        this.showLearningTradingSettings = this.authService.isOwner() || this.authService.hasLearningAccess();
         
         // Fetch AI config to check role and API key status
         this.authService.getAiConfig().subscribe({
@@ -535,6 +545,7 @@ export class Settings implements OnInit {
       ai_trader_environment: this.traderEnvironment,
       ai_monitor_auto_execute: this.monitorSettings.autoExecute,
       auto_trade_runs_logged_out: this.autoTraderRunsLoggedOut,
+      validated_entry_mode: this.validatedEntryMode,
     };
 
     // Save monitor settings via monitor API
@@ -594,6 +605,9 @@ export class Settings implements OnInit {
             }
             if (ownerUser.ai_auto_trade_users) {
               this.autoTradeAccessUserIds = ownerUser.ai_auto_trade_users;
+            }
+            if (ownerUser.ai_learning_users) {
+              this.learningAccessUserIds = ownerUser.ai_learning_users;
             }
             this.cdr.detectChanges();
           },
@@ -663,6 +677,28 @@ export class Settings implements OnInit {
     this.authService.toggleAutoTradeAccess(user.id, allow).subscribe({
       next: (response) => {
         this.autoTradeAccessUserIds = response.autoTradeUsers || [];
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        // Revert the checkbox
+        event.target.checked = !allow;
+        this.usersError = 'Failed to update: ' + (err.message || 'Unknown error');
+        this.cdr.detectChanges();
+      }
+    });
+  }
+
+  // ===== Learning Engine Access Management (Owner only) =====
+
+  isLearningAccessEnabled(user: any): boolean {
+    return this.learningAccessUserIds.includes(user.id);
+  }
+
+  toggleUserLearningAccess(user: any, event: any) {
+    const allow = event.target.checked;
+    this.authService.toggleLearningEngineAccess(user.id, allow).subscribe({
+      next: (response) => {
+        this.learningAccessUserIds = response.learningUsers || [];
         this.cdr.detectChanges();
       },
       error: (err) => {

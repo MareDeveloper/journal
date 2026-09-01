@@ -1,0 +1,42 @@
+
+{
+  "kind": "collectionType",
+  "collectionName": "backtest_candles",
+  "info": {
+    "singularName": "backtest-candle",
+    "pluralName": "backtest-candles",
+    "displayName": "Backtest Candle",
+    "description": "Cached OHLCV candles fetched from Capital.com for the backtesting engine. Caching makes repeat backtests and the live Playbook scanner cost ZERO Capital.com API requests."
+  },
+  "options": {
+    "draftAndPublish": false,
+    "timestamps": true
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "user": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user",
+      "required": true
+    },
+    "epic": {
+      "type": "string",
+      "required": true
+    },
+    "resolution": {
+      "type": "enumeration",
+      "enum": ["MINUTE_5", "MINUTE_15", "HOUR", "HOUR_4", "DAY"],
+      "required": true
+    },
+    "open_time": {
+      "type": "datetime",
+      "required": true
+    },
+    "ohclv": {
+      "type": "json",
+      "required": true,
+      "description": "{ open, high, low, close, volume }"
+    }
+  }
+}
