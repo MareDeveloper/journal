@@ -1,5 +1,5 @@
 import { getAccountInfo, executeTrade, getOpenPositions, closePosition, modifyPosition, resolveUserId } from '../services/ai-trader';
-import { getAuthenticatedClient } from '../../agent/services/capital-auth';
+import { executeWithRetry } from '../../agent/services/capital-auth';
 import { resolveEpic } from '../../agent/services/market-data';
 
 // Default instrument pairs (shown as fallback if Capital API is unreachable)
@@ -485,19 +485,29 @@ export default ({ strapi }) => ({
 
       let pairs = [...DEFAULT_PAIRS];
 
-      // Try to fetch live pairs from Capital.com
+      // Try to fetch live pairs from Capital.com.
+      // We route every page through executeWithRetry() so that if the cached
+      // Capital session token is stale (401 — common on a long-running server,
+      // where concurrent services invalidate shared sessions), it transparently
+      // refreshes auth and retries BEFORE falling back to the hardcoded defaults.
+      // It also acquires the global rate-limit token so the pagination loop
+      // doesn't flood Capital and invalidate active WebSocket sessions.
       try {
-        const client = await getAuthenticatedClient(strapi, userId, environment);
-
         // Capital.com GET /markets returns all available instruments
         let allMarkets: any[] = [];
         let nextPage = 1;
 
         // Paginate through markets (Capital returns max 500 per page)
         while (true) {
-          const response = await client.get('/markets', {
-            params: { page: nextPage, size: 500 },
-          });
+          const response: any = await executeWithRetry(
+            strapi,
+            userId,
+            environment,
+            `markets page ${nextPage}`,
+            (client) => client.get('/markets', {
+              params: { page: nextPage, size: 500 },
+            })
+          );
           const data = response.data;
           const markets = data.markets || data.instruments || [];
           allMarkets = allMarkets.concat(markets);
