@@ -330,19 +330,27 @@ async function fetchPage(
   toMs: number,
   pageSize: number
 ): Promise<BacktestCandle[]> {
-  try {
-    // Capital.com's /prices/{epic} supports `from`+`to` ONLY for daily (and
-    // higher) resolutions. For intraday resolutions (MINUTE_*, HOUR, HOUR_4) it
-    // rejects `from`/`to` with HTTP 400; the supported API is `max` + `pageSize`
-    // (returns the NEWEST `max` candles), exactly as the live AI-Review / market
-    // data code uses it. So we compute how many candles the requested window
-    // needs and request them with `max` (capped at pageSize).
-    const maxCandles = Math.max(2, Math.round((toMs - fromMs) / msPerResolution(resolution)));
-    const cappedMax = Math.min(maxCandles, pageSize);
+  // Historical OHLCV is PUBLIC market data — identical for every user. The only
+  // reason it's fetched through the requesting user's broker session is that
+  // capital-auth's executeWithRetry() scopes auth per user. A non-owner / learning
+  // user typically has NO Capital.com credentials configured (the whole live/price
+  // feed authenticates as the OWNER), so fetching with `userId` fails → empty page
+  // → <30 candles → 0 backtest trades ("nothing happens"). We fix that by falling
+  // back to the OWNER's credentials (always a valid market-data source). The returned
+  // candles are still cached under the requesting user's id elsewhere — public data —
+  // so the per-user cache stays consistent.
+  const maxCandles = Math.max(2, Math.round((toMs - fromMs) / msPerResolution(resolution)));
+  const cappedMax = Math.min(maxCandles, pageSize);
+
+  async function fetchRaw(authUserId: number, env: 'demo' | 'real'): Promise<BacktestCandle[]> {
+    // Capital.com's /prices/{epic} supports `from`+`to` ONLY for daily (and higher)
+    // resolutions. For intraday resolutions (MINUTE_*, HOUR, HOUR_4) it rejects
+    // `from`/`to` with HTTP 400; the supported API is `max` + `pageSize` (returns the
+    // NEWEST `max` candles), exactly as the live AI-Review / market data code uses it.
     const response = await executeWithRetry<any>(
       strapi,
-      userId,
-      environment,
+      authUserId,
+      env,
       `backtest/${epic}`,
       (client) =>
         client.get(`/prices/${epic}`, {
@@ -366,9 +374,52 @@ async function fetchPage(
       }))
       .filter((c: BacktestCandle) => c.open_time > 0 && c.open > 0)
       .sort((a: BacktestCandle, b: BacktestCandle) => a.open_time - b.open_time);
-  } catch (err: any) {
-    strapi.log.warn(`[BacktestData] Failed to fetch ${resolution} ${epic} ${new Date(fromMs).toISOString()}: ${err.message}`);
+  }
+
+  try {
+    return await fetchRaw(userId, environment);
+  } catch (firstErr: any) {
+    // Only fall back to the owner when the requesting user's own session can't serve
+    // market data (missing creds / auth failure). If the caller already passed the
+    // owner as `userId` there is nothing more to try.
+    const owner = await resolveOwnerUser(strapi);
+    const ownerId = owner?.id ?? null;
+    if (ownerId === null || ownerId === userId) {
+      strapi.log.warn(`[BacktestData] Failed to fetch ${resolution} ${epic} for user ${userId}: ${firstErr.message}`);
+      return [];
+    }
+
+    strapi.log.warn(
+      `[BacktestData] User ${userId} has no working Capital session (${firstErr.message}). ` +
+      `Falling back to owner ${ownerId} for market data of ${epic} ${resolution}.`
+    );
+
+    const ownerEnv = (owner?.account_type === 'real') ? 'real' : 'demo';
+    // Try the caller's requested environment first, then the owner's default.
+    const envCandidates: Array<'demo' | 'real'> = [environment, ownerEnv];
+    for (const env of envCandidates) {
+      try {
+        return await fetchRaw(ownerId, env);
+      } catch (ownerErr: any) {
+        strapi.log.warn(`[BacktestData] Owner fallback fetch (${env}) ${epic} failed too: ${ownerErr.message}`);
+      }
+    }
+
     return [];
+  }
+}
+
+/** Resolve the app owner (the shared market-data/session holder) by email. */
+async function resolveOwnerUser(strapi: any): Promise<any | null> {
+  const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+  if (!ownerEmail) return null;
+  try {
+    return await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { email: ownerEmail },
+    });
+  } catch (err: any) {
+    strapi.log?.warn?.(`[BacktestData] Could not resolve owner user: ${err.message}`);
+    return null;
   }
 }
 

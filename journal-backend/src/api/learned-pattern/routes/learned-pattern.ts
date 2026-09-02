@@ -38,16 +38,16 @@ export default {
     },
     {
       method: 'DELETE',
-      path: '/learned-pattern/:id',
-      handler: 'learned-pattern.delete',
+      path: '/learned-pattern/reset',
+      handler: 'learned-pattern.reset',
       config: {
         policies: [],
       },
     },
     {
       method: 'DELETE',
-      path: '/learned-pattern/reset',
-      handler: 'learned-pattern.reset',
+      path: '/learned-pattern/:id',
+      handler: 'learned-pattern.delete',
       config: {
         policies: [],
       },

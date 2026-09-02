@@ -221,6 +221,8 @@ export default {
         // Learned Pattern (Playbook / Anti-Pattern memory)
         'api::learned-pattern.learned-pattern.getMine',
         'api::learned-pattern.learned-pattern.get-mine',
+        'api::learned-pattern.learned-pattern.getPending',
+        'api::learned-pattern.learned-pattern.get-pending',
         'api::learned-pattern.learned-pattern.create',
         'api::learned-pattern.learned-pattern.update',
         'api::learned-pattern.learned-pattern.delete',
