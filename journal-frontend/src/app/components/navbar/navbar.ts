@@ -75,6 +75,10 @@ export class Navbar implements OnInit, OnDestroy {
     }
   }
 
+  openMenu() {
+    this.mobileMenuOpen = true;
+  }
+
   onAccountTypeChange() {
     // AuthService će optimistički ažurirati BehaviorSubject odmah,
     // pa će ostale komponente (uključujući dashboard) biti odmah obaveštene

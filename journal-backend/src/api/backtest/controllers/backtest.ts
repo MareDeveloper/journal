@@ -26,7 +26,7 @@ function normalizePair(pair: string): string {
 }
 
 export default ({ strapi }: { strapi: any }) => ({
-  /** GET /api/backtest/pairs — the user's monitored pairs (max 2). */
+  /** GET /api/backtest/pairs — the user's monitored pairs (incl. indexes) to choose from. */
   async getPairs(ctx: any) {
     const user = ctx.state.user;
     if (!user) return ctx.unauthorized('You must be logged in');
@@ -36,7 +36,21 @@ export default ({ strapi }: { strapi: any }) => ({
       where: { id: userId },
     });
     const pairs = Array.isArray(dbUser?.ai_monitor_pairs) ? dbUser.ai_monitor_pairs : [];
-    return { data: pairs.slice(0, 2), max: 2 };
+    // NOTE: earlier this returned only the first 2 monitored pairs (slice(0,2)),
+    // which silently dropped any instrument added after the second one (e.g. an
+    // index). Those indexes ARE monitored & auto-traded by Price Engine / Auto
+    // Trader, so they must be backtestable too → return the full monitored list.
+    // EPIC mapping happens downstream.
+    const seen = new Set<string>();
+    const unique: string[] = [];
+    for (const p of pairs) {
+      const k = String(p).trim();
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        unique.push(k);
+      }
+    }
+    return { data: unique, max: unique.length };
   },
 
   /** GET /api/backtest/result — last saved backtest result for this user. */
@@ -129,8 +143,18 @@ export default ({ strapi }: { strapi: any }) => ({
       // Auto-Trader. If the balance can't be fetched we fall back to R-only
       // (the engine still produces valid results, just without dollar figures).
       // ============================================
+      // ⚠️ Environment selection: backtesting fetches candle data + account
+      // balance against a VALID trading environment ('demo' | 'real'). The user's
+      // `account_type` field is a JOURNAL DISPLAY FILTER ('all' | 'demo' | 'real',
+      // default 'all') — passing 'all' here made capital-auth treat it as the REAL
+      // Capital URL, so a (typically demo-only) non-owner backtest got no candles →
+      // 0 trades. We use the validated `ai_trader_environment` (demo|real), which is
+      // what the live Auto-Trader / AI-Trader actually execute on.
       let accountBalance: number | undefined;
-      const environment = dbUser?.account_type || 'demo';
+      const environment: 'demo' | 'real' =
+        (dbUser?.ai_trader_environment === 'real' || dbUser?.ai_trader_environment === 'demo')
+          ? dbUser.ai_trader_environment
+          : 'demo';
       try {
         const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
         const info = await getAccountInfo(strapi, userId, environment);

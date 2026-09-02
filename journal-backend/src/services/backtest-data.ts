@@ -159,6 +159,63 @@ export function mapPairToEpic(pair: string, opts?: MapPairToEpicOptions): string
 }
 
 /**
+ * Runtime memo of "pair name → real Capital EPIC" so instruments that need a
+ * Capital market search (commodities, indexes, non ticker-style names) only pay
+ * for that lookup once per server process.
+ */
+const RESOLVED_EPICS: Record<string, string> = {};
+
+/**
+ * True when the deterministic mapPairToEpic() output is already the real,
+ * fetchable Capital EPIC (FX pairs, the metals & crypto fast-paths). Instruments
+ * with spaces/dots or non-ticker names (CRUDE OIL SPOT, "US 500", etc.) must be
+ * resolved via a Capital market lookup, mirroring the live Price Engine.
+ */
+function isFastEpic(pair: string, naive: string): boolean {
+  const p = pair.trim().toUpperCase();
+  // Explicit known fast-paths (their naive mapping is already the exact epic).
+  if (['XAU/USD', 'XAG/USD', 'BTC/USD', 'ETH/USD', 'GOLD', 'SILVER'].includes(p)) return true;
+  // FX / crypto in ticker style: "EUR/USD"/"EURUSD" — naive strip produces the real epic.
+  if (p.includes('/')) {
+    const [b, q] = p.split('/');
+    if (/^[A-Z]{3}$/.test(b) && /^[A-Z]{2,7}$/.test(q)) return true;
+  }
+  if (/^[A-Z]{3}(USD|EUR|GBP|JPY|AUD|NZD|CAD|CHF)$/.test(p)) return true;
+  return false;
+}
+
+/**
+ * Resolve the actual Capital.com EPIC for a pair used to fetch backtest candles.
+ * Uses the deterministic fast map for standard instruments and a runtime Capital
+ * market search (same as the live engine) for everything else.
+ */
+async function resolveBacktestEpic(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real',
+  pair: string,
+  opts?: MapPairToEpicOptions
+): Promise<string> {
+  if (opts?.epic) return opts.epic;
+  const naive = mapPairToEpic(pair, opts);
+  if (isFastEpic(pair, naive)) return naive;
+  const key = pair.trim().toUpperCase();
+  if (RESOLVED_EPICS[key]) return RESOLVED_EPICS[key];
+
+  try {
+    const { resolveEpic } = await import('../api/agent/services/market-data.js');
+    const resolved = await resolveEpic(strapi, userId, pair, environment);
+    if (resolved && typeof resolved === 'string' && resolved.length) {
+      RESOLVED_EPICS[key] = resolved;
+      return resolved;
+    }
+  } catch (err: any) {
+    strapi.log?.warn?.(`[BacktestData] EPIC resolve failed for ${pair}: ${err.message}`);
+  }
+  return naive;
+}
+
+/**
  * Capital.com resolution string from a user timeframe ("5m","15m","1H","4H","1D").
  */
 export function resolutionFromTimeframe(timeframe: string): Resolution {
@@ -212,7 +269,12 @@ export async function ensureBacktestCandles(
   const policy = resolutionPolicy(resolution);
   const cappedDays = Math.max(1, Math.min(days, policy.maxDays));
   const pageSize = opts?.pageSize || policy.pageSize;
-  const epic = mapPairToEpic(pair, opts);
+  // Resolve the Capital.com EPIC. Fast, deterministic mapping is used for FX /
+  // metals / crypto (no network). Anything else (named commodities like
+  // "CRUDE OIL SPOT", equity indexes, etc.) is resolved via the same Capital
+  // market lookup the live Price Engine uses — the naive "strip spaces/slash"
+  // fallback returns a bogus epic (e.g. CRUDEOILSPOT) that 404s → 0 candles.
+  const epic = await resolveBacktestEpic(strapi, userId, environment, pair, opts);
 
   const now = Date.now();
   const fromMs = now - cappedDays * 24 * 3600 * 1000;
@@ -271,6 +333,12 @@ export async function ensureBacktestCandles(
     // so we issue ONE request per backtest fetch.
     const page = await fetchPage(strapi, userId, environment, epic, resolution, fromMs, Date.now(), pageSize);
     progress.apiRequests++;
+    // Let the user's "Stop" interrupt right after the (possibly slow) download.
+    if (checkBacktestAbort(userId)) {
+      const err: any = new Error('Backtest aborted by user');
+      err.name = 'BacktestAbortedError';
+      throw err;
+    }
 
     const toInsert: any[] = [];
     for (const c of page) {
@@ -433,7 +501,17 @@ async function cacheServiceUpsert(
   resolution: string,
   candles: any[]
 ): Promise<void> {
-  for (const c of candles) {
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    // A backtest download can be pre-caching a LOT of candles. If the user hit
+    // "Stop", honor it promptly (between DB awaits) instead of grinding through
+    // every remaining insert. Throws with the exact marker the engine maps to a
+    // clean `stopped` result.
+    if (i % 25 === 0 && checkBacktestAbort(userId)) {
+      const err: any = new Error('Backtest aborted by user');
+      err.name = 'BacktestAbortedError';
+      throw err;
+    }
     try {
       const existing = await strapi.db.query('api::backtest-candle.backtest-candle').findOne({
         where: {

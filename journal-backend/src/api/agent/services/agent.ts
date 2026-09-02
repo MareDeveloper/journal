@@ -262,8 +262,13 @@ function calculateTradeLevels(
 }
 
 /**
- * Get the user's AI configuration (provider + API key)
- * Falls back to the app owner's config if the user doesn't have their own.
+ * Get the user's AI configuration (provider + API key).
+ *
+ * POLICY: ONLY the app owner may supply/use an AI key. The owner always uses their
+ * own config; every non-owner user (learning / AI-Trader / Auto-Trade users) uses
+ * the OWNER's shared AI config — non-owners cannot add/use their own key, for all
+ * engines (mentor, AI-Review, Backtesting, etc.). Their individually-set key on the
+ * user row is ignored by design.
  */
 async function getUserAiConfig(strapi: any, userId: number): Promise<{ provider: string; apiKey: string }> {
   const { decrypt } = await import('../../../utils/encryption.js');
@@ -285,35 +290,49 @@ async function getUserAiConfig(strapi: any, userId: number): Promise<{ provider:
     }
   };
 
-  // 1. Check if the current user has their own AI config
-  if (dbUser.ai_api_key) {
-    return {
-      provider: dbUser.ai_provider || 'gemini',
-      apiKey: decryptValue(dbUser.ai_api_key),
-    };
-  }
-
-  // 2. Fall back to the app owner's AI config (global/shared)
   const ownerEmail = process.env.JOURNAL_USER_EMAIL;
-  if (ownerEmail) {
-    const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
-      where: { email: ownerEmail },
-    });
+  const isOwner = !!ownerEmail && dbUser.email === ownerEmail;
 
+  // POLICY: ONLY the app owner may use an AI API key. Non-owner users (learning /
+  // AI-Trader / Auto-Trade users) always use the OWNER's shared AI config — they
+  // must NOT fall back to (or provide) their own key, for any engine (including
+  // Backtesting). An individually-added key on a non-owner row is intentionally
+  // ignored so behaviour stays identical across all engines.
+  const ownerUser = ownerEmail
+    ? await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { email: ownerEmail },
+      })
+    : null;
+
+  if (isOwner) {
+    // Owner always uses their own config.
+    if (dbUser.ai_api_key) {
+      return {
+        provider: dbUser.ai_provider || 'gemini',
+        apiKey: decryptValue(dbUser.ai_api_key),
+      };
+    }
+    // Owner could not use their own key → fall back to the (same) owner row.
     if (ownerUser?.ai_api_key) {
-      strapi.log.info(`[Agent] Using owner's AI config as fallback for user ${userId}`);
       return {
         provider: ownerUser.ai_provider || 'gemini',
         apiKey: decryptValue(ownerUser.ai_api_key),
       };
     }
+    strapi.log.warn('[Agent] App owner has no AI API key configured.');
+    return { provider: 'gemini', apiKey: '' };
   }
 
-  // 3. No config found at all
-  return {
-    provider: dbUser.ai_provider || 'gemini',
-    apiKey: '',
-  };
+  // Non-owner → ALWAYS the owner's key, never their own.
+  if (ownerUser?.ai_api_key) {
+    return {
+      provider: ownerUser.ai_provider || 'gemini',
+      apiKey: decryptValue(ownerUser.ai_api_key),
+    };
+  }
+
+  // No owner / owner has no key configured → no usable config for a non-owner.
+  return { provider: 'gemini', apiKey: '' };
 }
 
 /**
