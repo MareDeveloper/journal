@@ -209,34 +209,26 @@ export async function runBacktest(
     for (const cand of candidates) {
       assertNotAborted(userId);
       if (useLLM && llmCalls < maxLLMCandidates) {
-        const resolved = await resolveSetupLLM(strapi, userId, opts, cand, candles);
         llmCalls++;
-        if (resolved?.approved) {
+        const resolved = await resolveSetupLLM(strapi, userId, opts, cand, candles);
+        if (resolved && resolved.approved) {
           llmResolved.push({ candidate: cand, resolved });
+        } else if (resolved && resolved.llmError) {
+          // The LLM could not run AT ALL for this user (no/invalid AI key or a
+          // provider/network failure). That is an infra problem, not a market
+          // verdict — a non-owner whose AI provider isn't configured must still
+          // get a real backtest instead of a silent "0 trades". Degrade to the
+          // deterministic ATR setup so tradeable candidates still produce trades.
+          const det = resolveDeterministic(candles, cand, opts);
+          if (det) llmResolved.push({ candidate: cand, resolved: det });
         }
+        // else: the LLM answered and explicitly REJECTED this setup on the
+        // chart → respect it (the deterministic ATR rule is the backstop for the
+        // remaining candidates that go through the same path below).
       } else {
         // Deterministic fallback using calculateSLTP.
-        const direction = opts.strategy.direction || inferDirection(candles, cand);
-        const atr = calculateATRFromCandles(around(candles, cand, 14));
-        const sltp = calculateSLTP({
-          direction,
-          entryPrice: cand.close,
-          atr,
-          riskRewardRatio: opts.strategy.riskRewardRatio,
-          tradingStyle: opts.strategy.style,
-        });
-        if (!sltp.rejected && sltp.stopLoss && sltp.takeProfit) {
-          llmResolved.push({
-            candidate: cand,
-            resolved: {
-              direction,
-              entry: cand.close,
-              sl: sltp.stopLoss,
-              tp: sltp.takeProfit,
-              rr: opts.strategy.riskRewardRatio || DEFAULT_RR,
-            },
-          });
-        }
+        const det = resolveDeterministic(candles, cand, opts);
+        if (det) llmResolved.push({ candidate: cand, resolved: det });
       }
     }
 
@@ -451,6 +443,47 @@ function findCandidates(
   return out;
 }
 
+/**
+ * Deterministic ATR-based setup resolution for a candidate. Used both as the
+ * primary fallback (when LLM is off / over its cap) and as the recovery path
+ * when the LLM call fails so a valid candidate still yields a trade instead of
+ * silently dropping the whole backtest to 0.
+ *
+ * @returns a resolved setup object `{direction, entry, sl, tp, rr}` or null when
+ *          the ATR / SL-TP math cannot produce a sane setup for this candle.
+ */
+function resolveDeterministic(
+  candles: BacktestCandle[],
+  candle: BacktestCandle,
+  opts: BacktestOptions
+): {
+  direction: 'BUY' | 'SELL';
+  entry: number;
+  sl: number;
+  tp: number;
+  rr: number;
+} | null {
+  const direction = opts.strategy.direction || inferDirection(candles, candle);
+  const atr = calculateATRFromCandles(around(candles, candle, 14));
+  const sltp = calculateSLTP({
+    direction,
+    entryPrice: candle.close,
+    atr,
+    riskRewardRatio: opts.strategy.riskRewardRatio,
+    tradingStyle: opts.strategy.style,
+  });
+  if (!sltp.rejected && sltp.stopLoss && sltp.takeProfit) {
+    return {
+      direction,
+      entry: candle.close,
+      sl: sltp.stopLoss,
+      tp: sltp.takeProfit,
+      rr: opts.strategy.riskRewardRatio || DEFAULT_RR,
+    };
+  }
+  return null;
+}
+
 // ================================================================
 // LLM SETUP DISCOVERY (optional; mirrors live for description-only strategies)
 // ================================================================
@@ -465,7 +498,7 @@ async function resolveSetupLLM(
   try {
     const { getUserAiConfig, callLLM } = await import('../api/agent/services/agent.js');
     const aiConfig = await getUserAiConfig(strapi, userId);
-    if (!aiConfig?.apiKey) return { approved: false };
+    if (!aiConfig?.apiKey) return { approved: false, llmError: true };
 
     // Build a rich pre-entry context (mirrors live auto-trader's formatMarketContext)
     // from the candles BEFORE this entry only — no look-ahead. If we lack a full
@@ -560,8 +593,11 @@ Respond with ONLY valid JSON:
       partialTp: parsed.partialTp !== false,
       reason: typeof parsed.reason === 'string' ? parsed.reason.trim() : undefined,
     };
-  } catch {
-    return { approved: false };
+  } catch (err: any) {
+    // Provider failure (invalid/expired key, network, rate limit, non-JSON we
+    // couldn't recover) — this is an INFRA error, not a "no setup today" verdict.
+    strapi.log.warn(`[Backtest] LLM call failed inside resolveSetupLLM: ${err?.message || err}`);
+    return { approved: false, llmError: true };
   }
 }
 

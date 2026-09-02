@@ -111,6 +111,29 @@
     }
 }
 
+/* Left-side hamburger trigger (mobile + desktop). Sized and spaced so it never
+   crowds the logo/title that follows it in .header-left. */
+.nav-trigger {
+    width: 2.5rem;
+    height: 2.5rem;
+    border-radius: 0.5rem;
+    background: none;
+    border: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.2s, color 0.2s;
+
+    &:hover,
+    &.open {
+        background-color: var(--hover-bg);
+        color: var(--accent);
+    }
+}
+
 .notification-btn {
     width: 2.5rem;
     height: 2.5rem;
@@ -231,12 +254,15 @@
 .mobile-menu-panel {
     position: absolute;
     top: 0;
-    right: 0;
+    left: 0;
     width: 16rem;
+    max-height: 100%;
+    overflow-y: auto;
+    margin: 0;
     background-color: var(--bg-card);
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.15);
+    box-shadow: 20px 0 60px rgba(0, 0, 0, 0.15);
     border: 1px solid var(--border-color);
-    border-radius: 0 0 0 1rem;
+    border-radius: 0 0 1rem 0;
     padding: 1rem;
 }
 
@@ -377,6 +403,23 @@
     &:hover {
         background-color: #fef2f2;
         border-color: var(--red);
+    }
+}
+
+/*
+ * Drawer de-duplication:
+ *  - .drawer-hidden      → hidden on every breakpoint (these already exist in
+ *                          the navbar on all screens: Settings gear, Sign out).
+ *  - .drawer-mobile-only → kept only in the mobile drawer (<1024px), because on
+ *                          phones the Account Type isn't shown in the navbar;
+ *                          hidden from the desktop drawer (≥1024px).
+ */
+.drawer-hidden {
+    display: none !important;
+}
+@media (min-width: 1024px) {
+    .drawer-mobile-only {
+        display: none !important;
     }
 }
 

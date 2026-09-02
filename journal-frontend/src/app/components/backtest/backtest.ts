@@ -57,6 +57,8 @@ export class Backtest implements OnInit, OnDestroy {
 
   private statusSub?: Subscription;
   private resultSub?: Subscription;
+  private runPollTimer: any = null;
+  private runStartedAt: number = 0;
 
   constructor(
     private playbookService: PlaybookService,
@@ -93,10 +95,16 @@ export class Backtest implements OnInit, OnDestroy {
         this.error = 'Backtest stopped.';
         this.cdr.detectChanges();
       } else if (ev.status === 'done') {
+        // Backend finished + persisted the result. The long HTTP POST may have
+        // been interrupted/dropped by a proxy timeout (especially on hosted /
+        // free-tier deploys), so ALWAYS refresh from the authoritative server
+        // copy here. This is exactly what re-loading the page does, and it makes
+        // the finished list appear on-screen without needing a manual re-navigate.
         this.running = false;
         this.stopping = false;
         this.message = '';
         this.cdr.detectChanges();
+        this.loadLastResult();
       } else if (ev.status === 'error') {
         this.running = false;
         this.stopping = false;
@@ -126,6 +134,77 @@ export class Backtest implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.statusSub?.unsubscribe();
     this.resultSub?.unsubscribe();
+    this.clearRunPoll();
+  }
+
+  /** Stop the completion poller if it is running. */
+  private clearRunPoll() {
+    if (this.runPollTimer !== null) {
+      clearInterval(this.runPollTimer);
+      this.runPollTimer = null;
+    }
+  }
+
+  /**
+   * Safety-net poller. The backtest is a long synchronous backend job that is
+   * always persisted to `last_backtest_result` BEFORE the HTTP/socket responds.
+   * On hosted/free-tier deploys the long POST or a socket can be dropped mid-run,
+   * so while `running` is true we periodically ask the server whether a fresh
+   * result for THIS run has landed, and render it as soon as it has — without
+   * requiring the user to navigate away and back.
+   */
+  /**
+   * Re-entry recovery: this page was opened while a backtest is still running on
+   * the server (the run outlived leaving the page). We don't know its start time,
+   * so watch the server's `backtestRunning` flag directly and finalize the moment
+   * it flips to false (the result is persisted by then) — independent of HTTP
+   * POST responses / sockets that died while the user was elsewhere.
+   */
+  private startRecoveryPoll() {
+    this.clearRunPoll();
+    // Track the server flag we last saw so we stop as soon as the run ends.
+    this.runPollTimer = setInterval(() => {
+      if (!this.running) {
+        this.clearRunPoll();
+        return;
+      }
+      this.playbookService.getLiveStatus().subscribe({
+        next: (st) => {
+          if (this.running && !st.backtestRunning) {
+            this.running = false;
+            this.stopping = false;
+            this.message = '';
+            this.clearRunPoll();
+            this.loadLastResult();
+          }
+        },
+        error: () => { /* transient — keep polling */ },
+      });
+    }, 2500);
+  }
+
+  private startRunPoll() {
+    this.clearRunPoll();
+    this.runPollTimer = setInterval(() => {
+      if (!this.running) {
+        this.clearRunPoll();
+        return;
+      }
+      this.playbookService.getResult().subscribe({
+        next: (res) => {
+          const saved = res?.data;
+          // A freshly persisted result from a run that started after this one.
+          if (saved && this.runStartedAt > 0 && (saved.runAt || 0) >= this.runStartedAt) {
+            this.running = false;
+            this.stopping = false;
+            this.message = '';
+            this.setResult(saved);
+            this.clearRunPoll();
+          }
+        },
+        error: () => { /* transient — keep polling */ },
+      });
+    }, 2500);
   }
 
   // ==============================
@@ -155,6 +234,10 @@ export class Backtest implements OnInit, OnDestroy {
         if (this.strategies.length && !this.selectedStrategyId) {
           this.selectedStrategyId = this.strategies[0].id;
         }
+        // Default the pair to the first runnable option once inputs are known.
+        if (!this.selectedPair && this.pairOptions.length) {
+          this.selectedPair = this.pairOptions[0];
+        }
         this.cdr.detectChanges();
       },
       error: (err) => {
@@ -167,6 +250,12 @@ export class Backtest implements OnInit, OnDestroy {
   loadLastResult() {
     this.playbookService.getResult().subscribe({
       next: (res) => {
+        // If we're mid-run (a fresh run or a re-entry recovery), don't clobber the
+        // running state with a stale saved result — finalization happens elsewhere.
+        if (this.running) {
+          this.cdr.detectChanges();
+          return;
+        }
         if (res.data) {
           this.lastResult = res.data;
           this.setResult(res.data);
@@ -192,6 +281,28 @@ export class Backtest implements OnInit, OnDestroy {
 
   get selectedStrategy(): Strategy | undefined {
     return this.strategies.find((s) => s.id === this.selectedStrategyId);
+  }
+
+  /**
+   * All pairs the user could meaningfully backtest: the monitored pairs (global,
+   * from Trading Settings — the same list PE/AT monitor and trade) PLUS any pairs
+   * a strategy declares specifically. A strategy can add an instrument (e.g. an
+   * index) that isn't in the global monitored short-list, yet it auto-trades in
+   * PE/AT — so it must be backtestable here too. De-duplicated, order-preserving.
+   */
+  get pairOptions(): string[] {
+    const set = new Set<string>();
+    const out: string[] = [];
+    const push = (p?: string) => {
+      const k = (p || '').trim();
+      if (k && !set.has(k)) {
+        set.add(k);
+        out.push(k);
+      }
+    };
+    (this.monitoredPairs || []).forEach(push);
+    (this.strategies || []).forEach((s) => (s.pairs || []).forEach(push));
+    return out;
   }
 
   /** Whether the current result carries dollar P&L (money mode from real account). */
@@ -229,6 +340,19 @@ export class Backtest implements OnInit, OnDestroy {
       next: (st) => {
         this.liveActive = !!st.liveActive;
         this.userPaused = !!st.userPaused;
+        // If a backtest is STILL running server-side (e.g. this page was left in
+        // the middle of a slow run and re-entered), don't show a stale result as
+        // if it were final — keep the running state and poll for completion.
+        if (st.backtestRunning && !this.runPollTimer) {
+          this.running = true;
+          this.stopping = false;
+          this.result = null;
+          this.message = st.liveActive
+            ? 'A backtest is running on the server… (automatic trading is held until it finishes)'
+            : 'A backtest is running on the server…';
+          this.startRecoveryPoll();
+          this.cdr.detectChanges();
+        }
         this.checkingLive = false;
         this.cdr.detectChanges();
       },
@@ -282,6 +406,8 @@ export class Backtest implements OnInit, OnDestroy {
     this.error = '';
     this.message = `Starting backtest for ${this.selectedPair} (${this.selectedTimeframe})…`;
     this.result = null;
+    this.runStartedAt = Date.now();
+    this.startRunPoll();
 
     this.playbookService
       .runBacktest({
@@ -294,6 +420,7 @@ export class Backtest implements OnInit, OnDestroy {
           this.running = false;
           this.stopping = false;
           this.message = '';
+          this.clearRunPoll();
           if (res.stopped) {
             this.error = 'Backtest stopped.';
             this.cdr.detectChanges();
@@ -312,12 +439,17 @@ export class Backtest implements OnInit, OnDestroy {
             stats: res.data,
           };
           this.setResult(result);
+          // Re-sync from the server's persisted copy too. This guarantees the
+          // on-screen list reflects the authoritative result even if the live
+          // HTTP payload / socket event is dropped mid-flight on the platform.
           this.cdr.detectChanges();
+          this.loadLastResult();
         },
         error: (err) => {
           this.running = false;
           this.stopping = false;
           this.message = '';
+          this.clearRunPoll();
           this.error = this.extractError(err, 'Backtest failed.');
           this.cdr.detectChanges();
         },
@@ -349,6 +481,7 @@ export class Backtest implements OnInit, OnDestroy {
     this.lastResult = result;
     this.result = result.stats || null;
     this.expandedSignalIndex = null;
+    this.clearRunPoll();
     this.cdr.detectChanges();
   }
 

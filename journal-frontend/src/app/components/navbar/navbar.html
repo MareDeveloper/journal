@@ -9,25 +9,21 @@
                 </div>
             </a>
             <h1 class="page-title">{{ title }}</h1>
+            <!-- Hamburger menu after the page title (order: logo | title | hamburger). -->
+            <button
+                class="nav-trigger"
+                (click)="openMenu()"
+                title="Menu"
+                aria-label="Open menu"
+                [class.open]="mobileMenuOpen"
+            >
+                <svg xmlns="http://www.w3.org/2000/svg" width="22px" height="22px" fill="currentColor" viewBox="0 0 256 256">
+                    <path d="M224,128a8,8,0,0,1-8,8H40a8,8,0,0,1,0-16H216A8,8,0,0,1,224,128ZM40,72H216a8,8,0,0,0,0-16H40a8,8,0,0,0,0,16ZM216,184H40a8,8,0,0,0,0,16H216a8,8,0,0,0,0-16Z"></path>
+                </svg>
+            </button>
         </div>
 
         <div class="header-right">
-            <!-- Desktop nav links -->
-            <nav class="nav-links flex-desktop">
-                <a routerLink="/" routerLinkActive="active">Dashboard</a>
-                <a routerLink="/journal" routerLinkActive="active">Journal</a>
-                <a routerLink="/discipline" routerLinkActive="active">Plan & Rules</a>
-                <a routerLink="/analytics" routerLinkActive="active">Analytics</a>
-                <a routerLink="/playbook" routerLinkActive="active" *ngIf="showLearningLink">Playbook</a>
-                <a routerLink="/backtest" routerLinkActive="active" *ngIf="showLearningLink">Backtest</a>
-                <a routerLink="/ai-trader" routerLinkActive="active" *ngIf="showAiTraderLink">
-                    <i class="fa-solid fa-robot"></i> AI Trader
-                </a>
-                <a routerLink="/auto-trader" routerLinkActive="active" *ngIf="showAutoTraderLink">
-                    <i class="fa-solid fa-robot"></i> Auto Trade
-                </a>
-            </nav>
-
             <!-- Account Type Switcher -->
             <div class="account-type-switcher show-tablet-up">
                 <select [(ngModel)]="account_type" (ngModelChange)="onAccountTypeChange()" class="account-type-select">
@@ -35,14 +31,7 @@
                 </select>
             </div>
 
-            <!-- Mobile hamburger -->
-            <button class="notification-btn hidden-desktop" (click)="mobileMenuOpen = !mobileMenuOpen">
-                <svg xmlns="http://www.w3.org/2000/svg" width="20px" height="20px" fill="currentColor" viewBox="0 0 256 256">
-                    <path d="M224,128a8,8,0,0,1-8,8H40a8,8,0,0,1,0-16H216A8,8,0,0,1,224,128ZM40,72H216a8,8,0,0,0,0-16H40a8,8,0,0,0,0,16ZM216,184H40a8,8,0,0,0,0,16H216a8,8,0,0,0,0-16Z"></path>
-                </svg>
-            </button>
-
-            <!-- Mobile dropdown menu -->
+            <!-- General navigation drawer (mobile + desktop) -->
             <div *ngIf="mobileMenuOpen" class="mobile-menu-overlay" (click)="mobileMenuOpen = false">
                 <div class="mobile-menu-panel" (click)="$event.stopPropagation()">
                     <div class="flex justify-end mb-4">
@@ -65,19 +54,19 @@
                         <a routerLink="/auto-trader" routerLinkActive="active" (click)="mobileMenuOpen = false" *ngIf="showAutoTraderLink">
                             <i class="fa-solid fa-robot"></i> Auto Trade
                         </a>
-                        <a routerLink="/settings" routerLinkActive="active" (click)="mobileMenuOpen = false">
-                            <i class="fa-solid fa-gear"></i> Settings
-                        </a>
                     </nav>
-                    <div class="mobile-divider"></div>
-                    <div class="mobile-account-type">
+                    <!-- Account Type stays only in the mobile drawer (on phones it isn't
+                         shown in the navbar); hidden from the desktop drawer. -->
+                    <div class="mobile-divider drawer-mobile-only"></div>
+                    <div class="mobile-account-type drawer-mobile-only">
                         <label class="mobile-account-label">Account Type</label>
                         <select [(ngModel)]="account_type" (ngModelChange)="onAccountTypeChange()" class="mobile-account-select">
                             <option *ngFor="let opt of accountTypes" [value]="opt.value">{{ opt.label }}</option>
                         </select>
                     </div>
-                    <div class="mobile-divider"></div>
-                    <button (click)="logout(); mobileMenuOpen = false" class="mobile-logout-btn">
+                    <!-- Settings gear and Sign-out are already in the navbar (all screen
+                         widths), so they are dropped from the drawer menu entirely. -->
+                    <button (click)="logout(); mobileMenuOpen = false" class="mobile-logout-btn drawer-hidden">
                         <i class="fa-solid fa-right-from-bracket"></i>
                         Sign Out
                     </button>

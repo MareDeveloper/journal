@@ -23,10 +23,10 @@
             <div class="control-group">
                 <label>Pair</label>
                 <select [(ngModel)]="selectedPair" [disabled]="running">
-                    <option *ngFor="let p of monitoredPairs" [value]="p">{{ p }}</option>
-                    <option *ngIf="monitoredPairs.length === 0" value="" disabled>No monitored pairs</option>
+                    <option *ngFor="let p of pairOptions" [value]="p">{{ p }}</option>
+                    <option *ngIf="pairOptions.length === 0" value="" disabled>No monitored pairs</option>
                 </select>
-                <p *ngIf="monitoredPairs.length === 0" class="hint">Add monitored pairs in <a routerLink="/settings">Settings</a> → Trading Settings.</p>
+                <p *ngIf="pairOptions.length === 0" class="hint">Add monitored pairs in <a routerLink="/settings">Settings</a> → Trading Settings.</p>
             </div>
 
             <div class="control-group">
