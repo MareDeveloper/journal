@@ -84,7 +84,7 @@
                 <div class="icon">
                     <i class="material-icons">{{ tradeService.getSymbolIcon(tradeService.getTradeData(trade, 'instrument_name')) }}</i>
                 </div>
-                {{ tradeService.getTradeData(trade, 'currency') }}
+                <div class="symbol-name">{{ tradeService.getTradeData(trade, 'instrument_name') || tradeService.getTradeData(trade, 'currency') }}</div>
             </td>
 
               <td>
