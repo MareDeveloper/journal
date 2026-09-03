@@ -295,7 +295,14 @@ export async function ensureBacktestCandles(
   const cachedMap = new Map<number, BacktestCandle>();
   const cached = cachedRows || [];
   for (const r of cached) {
-    cachedMap.set(new Date(r.open_time).getTime(), r.ohclv as BacktestCandle);
+    // `open_time` lives on the ROW, not inside `r.ohclv`. Re-attach it to each
+    // cached candle so callers (engine simulation → entryTime → signature notes)
+    // always have a real timestamp. Previously these rows leaked NO `open_time`,
+    // so a repeat run served solely from this cache produced `open_time: undefined`
+    // → `new Date(undefined).toISOString()` → RangeError "Invalid time value".
+    const t = new Date(r.open_time).getTime();
+    if (isNaN(t)) continue;
+    cachedMap.set(t, { ...(r.ohclv as BacktestCandle), open_time: t });
   }
 
   const progress: FetchProgress = {

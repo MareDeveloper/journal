@@ -102,10 +102,16 @@ export default ({ strapi }: { strapi: any }) => ({
     }
 
     // Backtest only within the strategy's pairs (or monitored pairs if strategy has none).
+    // Compare canonical instrument ids so that single-token names ("SILVER"), slash
+    // tickers ("XAG/USD") and no-slash tickers ("XAGUSD") all refer to the same metal.
+    // Without this, a strategy that stores one spelling (e.g. XAG/USD from a market
+    // import / old data) while the user monitors & selects the other ("SILVER") is
+    // wrongly rejected the instant the run is started — the "1-element-name" case.
     const stratPairs = Array.isArray(strategy.pairs) && strategy.pairs.length
       ? strategy.pairs
       : monitored;
-    if (!stratPairs.map((p: string) => p.toUpperCase()).includes(pair.toUpperCase())) {
+    const canon = (p: string): string => normalizePair(p).replace(/\s+/g, ' ').trim();
+    if (!stratPairs.map(canon).includes(canon(pair))) {
       return ctx.badRequest('This pair is not selected in the strategy. Choose a pair on the strategy, or remove pairs so it uses your monitored list.');
     }
 
