@@ -1215,6 +1215,27 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         }
       }
 
+      // Approved warning-anti (severity 'warning', e.g. an auto-ingested recurring
+      // loser). NOT a hard block — the design is "explore & learn". Apply a
+      // confidence nudge so sizing is conservative on a setup seen lose repeatedly,
+      // and log it for auditing.
+      if (!sigBlocked && match.warningAnti) {
+        const original = llmResult.confidence || 0;
+        llmResult.confidence = Math.max(0, original - 10);
+        this.strapi.log.warn(
+          `[AutoTrader] RECURRING-LOSER caution "${match.warningAnti.title}": confidence ${original}% -> ${llmResult.confidence}%. Not blocking — sizing conservatively.`
+        );
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'signature_warning',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] Recurring-loser caution: "${match.warningAnti.title}" (confidence -10). Not blocking.`,
+          timestamp: Date.now(),
+        });
+      }
+
       if (sigBlocked) {
         state.lastAnalyzedCandleKey = currentCandleKey;
         return;

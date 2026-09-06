@@ -278,7 +278,7 @@
                     <div class="setting-row">
                         <div class="setting-info">
                             <p class="setting-label">Validated-entry only mode</p>
-                            <p class="setting-desc">When ON (and you have <strong>at least one approved winning setup</strong> in the Playbook), Auto-Trader &amp; Price Engine will <strong>only enter</strong> on a match to an approved winner. Non-matching setups are rejected. Approved losers always block regardless of this toggle.</p>
+                            <p class="setting-desc"><strong>OFF (default):</strong> Auto-Trader &amp; Price Engine can enter any setup the AI deems valid, even if it is not in your Playbook — the Learning Engine keeps learning from those live trades. Approved winners only add a confidence <em>boost</em>, and only approved losers you mark as <strong>Block</strong> are rejected.<br><br><strong>ON:</strong> entries are restricted to exact matches of approved winning setups (a strict "I only trade my proven playbook" phase); non-matching setups are rejected. Leave it OFF to keep exploring &amp; learning.</p>
                         </div>
                         <label class="toggle-switch">
                             <input type="checkbox" [(ngModel)]="validatedEntryMode">

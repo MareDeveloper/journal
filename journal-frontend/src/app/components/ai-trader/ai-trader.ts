@@ -180,8 +180,10 @@ export class AiTrader implements OnInit, OnDestroy {
   // Subscription for incoming alerts from notification bell
   private alertSub: Subscription | null = null;
 
-  // Auto-refresh interval for today's trade log (every 60 seconds)
-  private readonly TRADE_LOG_REFRESH_INTERVAL = 60000;
+  // Auto-refresh interval for today's trade log — 120s (was 60s — bandwidth
+  // optimisation). Live execution/close updates push via Socket.io 'trade:*'
+  // events, so this timer is only a safety-net re-sync.
+  private readonly TRADE_LOG_REFRESH_INTERVAL = 120000;
   private tradeLogRefreshTimer: any = null;
 
   constructor(
@@ -909,46 +911,44 @@ export class AiTrader implements OnInit, OnDestroy {
    * the user executed from, and it resets automatically at midnight.
    */
   loadTodaysLog() {
-    this.authService.getCurrentUser().subscribe({
-      next: () => {
-        const accountType = this.settings.environment === 'real' ? 'real' : 'demo';
+    // Bandwidth optimisation: previously this wrapped getTrades() in a redundant
+    // authService.getCurrentUser() call (an extra GET /user-settings/me HTTP hit
+    // every refresh cycle) just to read the account type. The environment is
+    // already available in this.settings (loaded earlier), so we drop the
+    // redundant full-user fetch entirely.
+    const accountType = this.settings.environment === 'real' ? 'real' : 'demo';
 
-        this.tradeService.getTrades(1, 100, accountType).subscribe({
-          next: (response) => {
-            const trades = response.data || [];
+    this.tradeService.getTrades(1, 100, accountType).subscribe({
+      next: (response) => {
+        const trades = response.data || [];
 
-            // Filter only today's trades by entry_time
-            const today = new Date();
-            today.setHours(0, 0, 0, 0);
+        // Filter only today's trades by entry_time
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
 
-            const todayTrades = trades.filter((t) => {
-              const entryTime = t.entry_time || t.createdAt;
-              if (!entryTime) return false;
-              return new Date(entryTime) >= today;
-            });
-
-            // Build the trade log from today's trades
-            this.tradeLog = todayTrades.map((t) => ({
-              time: new Date(t.entry_time || t.createdAt).toLocaleTimeString(),
-              pair: t.instrument_name || '',
-              direction: t.direction || '',
-              size: t.lot_size || 0,
-              pnl: t.profit_loss || 0,
-              status: t.status_type === 'CLOSED' ? 'closed' as const : 'open' as const,
-              positionId: t.external_id || undefined,
-            }));
-
-            this.todayTradeCount = todayTrades.length;
-            this.cdr.detectChanges();
-          },
-          error: () => {
-            this.todayTradeCount = 0;
-            this.cdr.detectChanges();
-          },
+        const todayTrades = trades.filter((t) => {
+          const entryTime = t.entry_time || t.createdAt;
+          if (!entryTime) return false;
+          return new Date(entryTime) >= today;
         });
+
+        // Build the trade log from today's trades
+        this.tradeLog = todayTrades.map((t) => ({
+          time: new Date(t.entry_time || t.createdAt).toLocaleTimeString(),
+          pair: t.instrument_name || '',
+          direction: t.direction || '',
+          size: t.lot_size || 0,
+          pnl: t.profit_loss || 0,
+          status: t.status_type === 'CLOSED' ? 'closed' as const : 'open' as const,
+          positionId: t.external_id || undefined,
+        }));
+
+        this.todayTradeCount = todayTrades.length;
+        this.cdr.detectChanges();
       },
       error: () => {
         this.todayTradeCount = 0;
+        this.cdr.detectChanges();
       },
     });
   }

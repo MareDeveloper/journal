@@ -79,7 +79,11 @@ export async function refreshPlaybookMemory(strapi: any, userId: number): Promis
       category: p.category,
       conditions: p.conditions,
       meta: p.meta,
-      source: 'historical',
+      source: p.source || 'historical',
+      // Fine-grained setup-level candidates need user review before they can
+      // gate anything; broad, well-supported strategies are auto-approved only
+      // when the miner did NOT flag them as requiringApproval.
+      status: p.requiresApproval ? 'pending' : undefined,
       actor: 'ai',
     });
   }
@@ -91,8 +95,9 @@ export async function refreshPlaybookMemory(strapi: any, userId: number): Promis
       category: p.category,
       conditions: p.conditions,
       meta: p.meta,
-      source: 'historical',
+      source: p.source || 'historical',
       severity: p.severity,
+      status: p.requiresApproval ? 'pending' : undefined,
       actor: 'ai',
     });
   }
@@ -424,8 +429,15 @@ export async function ingestLiveOutcome(
 export interface SignatureMatchResult {
   /** Approved winning pattern whose signature matched (if any). */
   winner: any | null;
-  /** Approved anti/blocking pattern whose signature matched (if any). */
+  /** Approved ANTI pattern with severity === 'block' — only these hard-block. */
   anti: any | null;
+  /**
+   * Approved ANTI pattern with severity === 'warning' (e.g. an auto-ingested
+   * losing trade). These do NOT hard-block — they simply flag the candidate for
+   * extra LLM scrutiny in the gray zone. Cleanly separates "protect me from a
+   * known loser" (warning) from "never let me take this again" (user-declared block).
+   */
+  warningAnti: any | null;
   /** Coarse signature keys that matched a candidate. */
   matchedKeys: string[];
   /** Human-readable summary for logging / UI. */
@@ -444,7 +456,7 @@ export async function matchApprovedSignatures(
   userId: number,
   signature: SetupSignature
 ): Promise<SignatureMatchResult> {
-  const empty: SignatureMatchResult = { winner: null, anti: null, matchedKeys: [], summary: 'no approved patterns' };
+  const empty: SignatureMatchResult = { winner: null, anti: null, warningAnti: null, matchedKeys: [], summary: 'no approved patterns' };
 
   try {
     const svc = strapi.service('api::learned-pattern.learned-pattern');
@@ -453,8 +465,14 @@ export async function matchApprovedSignatures(
     const approvedWinners = patterns.filter(
       (p: any) => p.pattern_type === 'winning_setup' && p.status === 'approved'
     );
-    const approvedAnti = patterns.filter(
-      (p: any) => p.pattern_type === 'anti_pattern' && p.status === 'approved'
+    // Approved anti-patterns split by severity: only `block` hard-blocks. A
+    // `warning` anti (e.g. an auto-ingested losing trade the user left as a
+    // warning) must not silently turn into a hard gate.
+    const approvedBlockAnti = patterns.filter(
+      (p: any) => p.pattern_type === 'anti_pattern' && p.status === 'approved' && p.severity === 'block'
+    );
+    const approvedWarnAnti = patterns.filter(
+      (p: any) => p.pattern_type === 'anti_pattern' && p.status === 'approved' && p.severity !== 'block'
     );
 
     const key = signatureKey(signature);
@@ -462,51 +480,69 @@ export async function matchApprovedSignatures(
     // Deterministic pre-filter: does the candidate's coarse key exist in any
     // approved pattern's stored keys? If not, no winner / no block from memory.
     const winnerKeys = approvedWinners.flatMap((p: any) => p?.conditions?.keys || []);
-    const antiKeys = approvedAnti.flatMap((p: any) => p?.conditions?.keys || []);
+    const blockAntiKeys = approvedBlockAnti.flatMap((p: any) => p?.conditions?.keys || []);
+    const warnAntiKeys = approvedWarnAnti.flatMap((p: any) => p?.conditions?.keys || []);
 
     let winner = null;
     let anti = null;
+    let warningAnti = null;
 
     if (winnerKeys.includes(key)) {
       winner = approvedWinners.find((p: any) => (p?.conditions?.keys || []).includes(key)) || null;
     }
-    if (antiKeys.includes(key)) {
-      anti = approvedAnti.find((p: any) => (p?.conditions?.keys || []).includes(key)) || null;
+    if (blockAntiKeys.includes(key)) {
+      anti = approvedBlockAnti.find((p: any) => (p?.conditions?.keys || []).includes(key)) || null;
+    }
+    if (warnAntiKeys.includes(key)) {
+      warningAnti = approvedWarnAnti.find((p: any) => (p?.conditions?.keys || []).includes(key)) || null;
     }
 
-    // If neither coarse key matched, run a soft similarity scan so a partially-
-    // matching setup (same pattern/direction but different strategy label) can
-    // be caught. Low-confidence ties are left for the caller to decide with LLM.
+    // Soft similarity scan so a partially-matching setup (same pattern/direction
+    // but different strategy label) can still be caught. Low-confidence ties are
+    // left for the caller to decide with LLM.
     //
-    // ⚡ TUNED (Learning Engine): Anti-pattern blok zahteva srceparajući prag 0.8 →
-    // povećano na 0.95. Razlog: sa 0.8 su se realni ulazi (slabo slični odobrenom
-    // anti-pattern-u) lažno blokirali, pa LE nikad nije stigao da trguje i uči od
-    // realnih trejdova. Sada se blokira samo TAČAN (gotovo identičan) match.
-    // Winner boost ostaje tolerantniji (0.8) jer samo povećava confidence, ne blokira.
-    if (!winner && !anti) {
+    // ⚡ TUNED (Learning Engine): Approved-block anti requires a near-exact match
+    // (0.95). With a looser 0.8, real entries (only loosely similar to an approved
+    // anti-pattern) were being false-blocked, so the LE never got to trade & learn
+    // from live trades. Winner boost stays more tolerant (0.8) because it only
+    // raises confidence — it never blocks. Warning-anti (0.9) is in between: it
+    // flags for extra scrutiny but must not hard-block a real entry.
+    if (!winner) {
       for (const p of approvedWinners) {
         for (const s of (p?.conditions?.signatures || [])) {
           if (softSignatureSimilarity(s, signature) >= 0.8) { winner = p; break; }
         }
         if (winner) break;
       }
-      for (const p of approvedAnti) {
+    }
+    if (!anti) {
+      for (const p of approvedBlockAnti) {
         for (const s of (p?.conditions?.signatures || [])) {
           if (softSignatureSimilarity(s, signature) >= 0.95) { anti = p; break; }
         }
         if (anti) break;
       }
     }
+    if (!warningAnti) {
+      for (const p of approvedWarnAnti) {
+        for (const s of (p?.conditions?.signatures || [])) {
+          if (softSignatureSimilarity(s, signature) >= 0.9) { warningAnti = p; break; }
+        }
+        if (warningAnti) break;
+      }
+    }
 
     const matchedKeys = [key];
     const summaryBits: string[] = [];
     if (winner) summaryBits.push(`winner: ${winner.title}`);
-    if (anti) summaryBits.push(`anti: ${anti.title}`);
-    if (!winner && !anti) summaryBits.push('no approved signature match');
+    if (anti) summaryBits.push(`block: ${anti.title}`);
+    if (warningAnti) summaryBits.push(`warn: ${warningAnti.title}`);
+    if (!winner && !anti && !warningAnti) summaryBits.push('no approved signature match');
 
     return {
       winner,
       anti,
+      warningAnti,
       matchedKeys,
       summary: `${key} → ${summaryBits.join(', ') || 'no match'}`,
     };

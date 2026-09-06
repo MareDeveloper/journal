@@ -115,7 +115,10 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   private resizeStartWidth: number = 0;
   private resizeRafId: number | null = null;
 
-  private readonly TRADE_LOG_REFRESH_INTERVAL = 60000;
+  // Trade log refresh: 120s (was 60s — bandwidth optimisation). Live trade
+  // updates (execution/close) already push via Socket.io 'trade:*' events; this
+  // timer is only a safety-net re-sync, so a longer interval is safe.
+  private readonly TRADE_LOG_REFRESH_INTERVAL = 120000;
   private tradeLogRefreshTimer: any = null;
 
   constructor(
@@ -304,39 +307,37 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   }
 
   loadTodaysLog() {
-    this.authService.getCurrentUser().subscribe({
-      next: () => {
-        const accountType = this.settings.environment === 'real' ? 'real' : 'demo';
-        this.tradeService.getTrades(1, 100, accountType).subscribe({
-          next: (response) => {
-            const trades = response.data || [];
-            const today = new Date();
-            today.setHours(0, 0, 0, 0);
-            const todayTrades = trades.filter((t: any) => {
-              const entryTime = t.entry_time || t.createdAt;
-              if (!entryTime) return false;
-              return new Date(entryTime) >= today;
-            });
-            this.tradeLog = todayTrades.map((t: any) => ({
-              time: new Date(t.entry_time || t.createdAt).toLocaleTimeString(),
-              pair: t.instrument_name || '',
-              direction: t.direction || '',
-              size: t.lot_size || 0,
-              pnl: t.profit_loss || 0,
-              status: t.status_type === 'CLOSED' ? 'closed' as const : 'open' as const,
-              positionId: t.external_id || undefined,
-            }));
-            this.todayTradeCount = todayTrades.length;
-            this.cdr.detectChanges();
-          },
-          error: () => {
-            this.todayTradeCount = 0;
-            this.cdr.detectChanges();
-          },
+    // Bandwidth optimisation: previously this wrapped getTrades() in a redundant
+    // authService.getCurrentUser() call (an extra GET /user-settings/me HTTP hit
+    // every refresh cycle) just to read the account type. The environment is
+    // already available in this.settings (loaded earlier), so we drop the
+    // redundant full-user fetch entirely.
+    const accountType = this.settings.environment === 'real' ? 'real' : 'demo';
+    this.tradeService.getTrades(1, 100, accountType).subscribe({
+      next: (response) => {
+        const trades = response.data || [];
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        const todayTrades = trades.filter((t: any) => {
+          const entryTime = t.entry_time || t.createdAt;
+          if (!entryTime) return false;
+          return new Date(entryTime) >= today;
         });
+        this.tradeLog = todayTrades.map((t: any) => ({
+          time: new Date(t.entry_time || t.createdAt).toLocaleTimeString(),
+          pair: t.instrument_name || '',
+          direction: t.direction || '',
+          size: t.lot_size || 0,
+          pnl: t.profit_loss || 0,
+          status: t.status_type === 'CLOSED' ? 'closed' as const : 'open' as const,
+          positionId: t.external_id || undefined,
+        }));
+        this.todayTradeCount = todayTrades.length;
+        this.cdr.detectChanges();
       },
       error: () => {
         this.todayTradeCount = 0;
+        this.cdr.detectChanges();
       },
     });
   }
