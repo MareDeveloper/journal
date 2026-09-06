@@ -73,7 +73,7 @@
                     <span class="trust-dot dot-anti"></span>
                     <div>
                         <b>Approved anti-pattern</b>
-                        <p>Hard-blocks any matching setup. If you’ve lost on this setup repeatedly, this stops you from taking it again.</p>
+                        <p>Two strengths: <strong>Warning</strong> (upset-looking cautions advise and slightly reduce size but never block) vs <strong>Block</strong> (your explicit “never take this again” — hard-rejects any matching setup).</p>
                     </div>
                 </div>
                 <div class="trust-item">
@@ -138,7 +138,7 @@
         </div>
         <div class="empty-state" *ngIf="!loading && activeTab === 'approvals' && approvalsPatterns.length > 0 && approvedWinners === 0">
             <p class="hint-warn"><i class="fa-solid fa-circle-exclamation"></i></p>
-            <p>You have <strong>{{ pendingCount }}</strong> pending pattern(s) but no <strong>approved winners</strong> yet. Approve at least one winning setup below before it can gate live entries (learning mode = no auto-entry until then).</p>
+            <p>You have <strong>{{ pendingCount }}</strong> pending pattern(s) and no <strong>approved winners</strong> yet. You can still explore &amp; learn: with <em>validated-entry</em> mode OFF (default) the engine may try valid setups that aren't in your Playbook. Approve winners here if you later turn on that strict mode.</p>
         </div>
 
         <!-- Manual rule form -->
@@ -273,7 +273,9 @@
                 <div class="approvals-banner">
                     <p><i class="fa-solid fa-clipboard-check"></i>
                         Candidate patterns below are <strong>not used in live trading until you approve them</strong>.
-                        Approve winners you trust; reject ones to avoid. Approved winners unlock live entry matching.</p>
+                        Approve winners you trust; reject what you want to avoid. Approved <em>winners</em> add a confidence boost and
+                        are required only if you switch <strong>validated-entry mode</strong> ON. Approved <em>block</em> losers hard-reject
+                        matching setups; <em>warning</em> losers just flag extra caution without blocking.</p>
                 </div>
                 <div class="pattern-card approval-card" *ngFor="let p of approvalsPatterns; let i = index">
                     <div class="pattern-band" [class]="getBandClass(p)"></div>

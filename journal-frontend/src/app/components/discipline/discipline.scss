@@ -715,6 +715,7 @@ textarea.add-input {
     justify-content: space-between;
     padding: 1.25rem 1.5rem;
     border-bottom: 1px solid var(--border-color);
+    flex-shrink: 0;
 
     h3 {
         margin: 0;
@@ -744,6 +745,13 @@ textarea.add-input {
     padding: 1.5rem;
     overflow-y: auto;
     flex: 1;
+    /* Key for correct flexbox scrolling: without this, a long form body refuses
+       to shrink below its content height, pushing the .modal-footer (Cancel /
+       Add / Update buttons) out of the .modal-panel — which is clipped by its
+       `overflow: hidden`. Setting min-height:0 lets .modal-body scroll internally
+       so the footer stays always visible (fixes missing buttons on mobile). */
+    min-height: 0;
+    -webkit-overflow-scrolling: touch;
 }
 
 .form-group {
@@ -862,6 +870,9 @@ textarea.add-input {
     gap: 0.75rem;
     padding: 1rem 1.5rem;
     border-top: 1px solid var(--border-color);
+    /* Pin footer (Cancel / Add / Update buttons) — never shrink or clip it. */
+    flex-shrink: 0;
+    flex-wrap: wrap;
 }
 
 .btn-cancel {
@@ -1007,7 +1018,11 @@ textarea.add-input {
     .modal-panel {
         max-width: 100%;
         border-radius: 12px 12px 0 0;
+        /* Use dynamic viewport height so the bottom sheet footer stays inside the
+           visible area on mobile (URL bar collapse / on-screen keyboard) instead
+           of being pushed behind them by the old '100vh' unit. */
         max-height: 100vh;
+        max-height: 100dvh;
         margin-top: auto;
         width: 100%;
     }
@@ -1017,16 +1032,27 @@ textarea.add-input {
         padding: 0;
     }
 
+    /* Make the two footer buttons share the full width and remain easy to tap
+       on small screens — prevents the wrap/overflow that previously hid them. */
+    .modal-footer {
+        display: flex;
+        gap: 0.5rem;
+        padding: 0.75rem 1rem;
+
+        .btn-cancel,
+        .btn-save {
+            flex: 1;
+            justify-content: center;
+            text-align: center;
+        }
+    }
+
     .modal-header {
         padding: 1rem 1rem;
     }
 
     .modal-body {
         padding: 1rem;
-    }
-
-    .modal-footer {
-        padding: 0.75rem 1rem;
     }
 }
 

@@ -13,6 +13,16 @@ import {
 
 import 'dotenv/config';
 
+// ===== Crypto seeding TTL cache =====
+// The full Capital.com markets list (size: 500) is heavy (~hundreds of KB) and is
+// fetched solely to seed the crypto 24/7 identifier cache inside market-hours.js.
+// That list barely changes, but getMarketSnapshots() used to re-download it on
+// EVERY market-overview call (which the frontend polls as often as every 30s).
+// Caching the seed result (in-process, TTL) eliminates that redundant download
+// without affecting functionality or cache freshness for hours.
+const CRYPTO_SEED_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+let lastCryptoSeedTime = 0;
+
 interface MarketPrice {
   bid: number;
   ask: number;
@@ -848,26 +858,34 @@ export async function getMarketSnapshots(
   const snapshots: MarketSnapshot[] = [];
 
   // Try to seed the crypto cache from the full Capital.com markets list
-  // This ensures crypto detection works even before individual pair lookups
-  try {
-    const client = await getAuthenticatedClient(strapi, userId, environment);
-    const marketsResponse = await client.get('/markets', { params: { size: 500 } });
-    const allMarkets = marketsResponse.data.markets || marketsResponse.data.instruments || [];
-    const cryptoNames = allMarkets
-      .filter((m: any) => {
-        const type = (m.instrumentType || m.marketType || '').toLowerCase();
-        return type === 'cryptocurrencies' || type === 'crypto' || type === 'cryptocurrency';
-      })
-      .map((m: any) => m.instrumentName || m.name || m.epic || '')
-      .filter(Boolean);
+  // This ensures crypto detection works even before individual pair lookups.
+  // IMPORTANT (bandwidth optimisation): the full markets list is heavy and nearly
+  // static, so we only re-download it once per CRYPTO_SEED_TTL_MS window instead of
+  // on every (commonly ~30s) market-overview poll.
+  const now = Date.now();
+  if (now - lastCryptoSeedTime >= CRYPTO_SEED_TTL_MS) {
+    try {
+      lastCryptoSeedTime = now; // mark attempt even on failure to avoid retry storms
+      const client = await getAuthenticatedClient(strapi, userId, environment);
+      const marketsResponse = await client.get('/markets', { params: { size: 500 } });
+      const allMarkets = marketsResponse.data.markets || marketsResponse.data.instruments || [];
+      const cryptoNames = allMarkets
+        .filter((m: any) => {
+          const type = (m.instrumentType || m.marketType || '').toLowerCase();
+          return type === 'cryptocurrencies' || type === 'crypto' || type === 'cryptocurrency';
+        })
+        .map((m: any) => m.instrumentName || m.name || m.epic || '')
+        .filter(Boolean);
 
-    if (cryptoNames.length > 0) {
-      const { seedCryptoCache } = await import('./market-hours.js');
-      seedCryptoCache(cryptoNames);
-      strapi.log.info(`[MarketData] Seeded crypto cache with ${cryptoNames.length} instruments`);
+      if (cryptoNames.length > 0) {
+        const { seedCryptoCache } = await import('./market-hours.js');
+        seedCryptoCache(cryptoNames);
+        strapi.log.info(`[MarketData] Seeded crypto cache with ${cryptoNames.length} instruments`);
+      }
+    } catch (err: any) {
+      strapi.log.warn(`[MarketData] Could not seed crypto cache: ${err.message}`);
+      // Non-critical — fallback pattern matching will be used
     }
-  } catch {
-    // Non-critical — fallback pattern matching will be used
   }
 
   // try-catch at the top level so individual failures don't block all pairs

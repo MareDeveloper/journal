@@ -179,7 +179,12 @@ export class SocketService implements OnDestroy {
 
     try {
       this.socket = io(apiUrl, {
-        transports: ['polling'],
+        // WebSocket prvo (daleko manje HTTP zahteva od polling-a), pa padamo na
+        // polling samo ako WS ne može da se uspostavi (npr. korporativni proxy).
+        // Ranije smo forsisali isključivo 'polling', što je generisalo ogroman
+        // broj HTTP zahteva (bandwidth na Renderu). Sa 'websocket' na prvom
+        // mestu, heartbeat + svi događaji idu preko perzistentne WS konekcije.
+        transports: ['websocket', 'polling'],
         withCredentials: true,
         autoConnect: true,
       });

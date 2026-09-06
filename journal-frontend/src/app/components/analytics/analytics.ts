@@ -138,18 +138,21 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     // Save chat data before page unload
     window.addEventListener('beforeunload', () => this.persistChatData());
 
-    // Auto-refresh market overview every 30 seconds
+    // Auto-refresh market overview every 60 seconds (was 30s — bandwidth
+    // optimisation on Render; each call refetches live Capital.com snapshots.
+    // A live update on trade execution still arrives instantly via Socket.io).
     this.refreshInterval = setInterval(() => {
       this.loadMarketOverview();
-    }, 30000);
+    }, 60000);
 
-    // Auto-refresh trade stats every 60 seconds (so discipline dashboard updates
-    // when a trade is executed or closed by the AI Trader/AI Monitor sync)
+    // Auto-refresh trade stats every 120 seconds (was 60s — bandwidth
+    // optimisation; fresh data on execution/close arrives via Socket.io
+    // trade:executed events driven from the backend).
     this.tradeRefreshInterval = setInterval(() => {
       const accountType = this.authService.getCurrentAccountType();
       const filterAccountType = accountType === 'all' ? 'all' : accountType;
       this.fetchAndCalculateTrades(filterAccountType);
-    }, 60000);
+    }, 120000);
   }
 
   ngAfterViewChecked() {

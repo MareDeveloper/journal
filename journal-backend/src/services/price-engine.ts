@@ -1298,6 +1298,29 @@ export class PriceEngine {
             }
           }
         }
+        // Approved warning-anti (severity 'warning', e.g. an auto-ingested recurring
+        // loser). NOT a hard block — the design is "explore & learn". Apply a
+        // confidence nudge so sizing is conservative on a setup seen lose repeatedly,
+        // and log it for auditing. (A second gray-zone LLM round would add latency;
+        // the LLM confirmation already ran in Phase 3 — this nudge is the aligned equivalent.)
+        if (!sigBlocked && match.warningAnti) {
+          const original = llmResult.confidence || 0;
+          llmResult.confidence = Math.max(0, original - 10);
+          this.strapi.log.warn(
+            `[PriceEngine] RECURRING-LOSER caution "${match.warningAnti.title}": confidence ${original}% -> ${llmResult.confidence}%. Not blocking — sizing conservatively.`
+          );
+          if (zone.userId) {
+            this.emitSocketEvent('price-engine:log', {
+              userId: zone.userId,
+              phase: 'phase3',
+              status: 'signature_warning',
+              pair: zone.pair,
+              timeframe: zone.timeframe,
+              message: `Recurring-loser caution: "${match.warningAnti.title}" (confidence -10). Not blocking.`,
+              timestamp: Date.now(),
+            });
+          }
+        }
         if (sigBlocked) continue;
       } catch (sigErr: any) {
         // Approve matcher ne sme da blokira normalan rad — soft-degrade.

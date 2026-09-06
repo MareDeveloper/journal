@@ -37,6 +37,15 @@ async function initSocketIO(strapi: any): Promise<void> {
         methods: ['GET', 'POST'],
         credentials: true,
       },
+      // Eksplicitno dozvoljavamo WebSocket transport (uz polling kao fallback).
+      // Frontend je ranije forsisao isključivo polling, što je generisalo ogroman
+      // broj HTTP zahteva. Server podrazumevano podržava i WS; ovo samo pojašnjava
+      // nameru i osigurava da upgrade iz polling->websocket radi i dalje podržava
+      // heartbeat-e i događaje bez dodatnih HTTP zahteva.
+      transports: ['websocket', 'polling'],
+      allowUpgrades: true,
+      pingInterval: 25000,
+      pingTimeout: 20000,
     });
 
     (strapi as any).io = io;

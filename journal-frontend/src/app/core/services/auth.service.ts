@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
-import { Observable, BehaviorSubject } from 'rxjs';
+import { Observable, BehaviorSubject, of } from 'rxjs';
 import { tap } from 'rxjs/operators';
 import { Router } from '@angular/router';
 import { environment } from '../../../environments/environment';
@@ -62,6 +62,15 @@ export class AuthService {
   );
   public learningAccess$ = this.learningAccessSubject.asObservable();
 
+  // ===== /user-settings/me bandwidth cache =====
+  // getCurrentUser() vraća pun red korisnika iz baze i poziva se sa više mesta
+  // (SocketService, Analytics, AutoTraderUi...) praktično istovremeno. Da bismo
+  // izbegli gomilu identičnih HTTP rountrip-ova ka Renderu, keširamo poslednji
+  // uspešno učitani user i vraćamo ga bez HTTP poziva dok je svež (TTL window).
+  private cachedUserSubject = new BehaviorSubject<any>(null);
+  private lastUserFetchTime: number = 0;
+  private readonly USER_CACHE_TTL_MS = 60_000; // 60s
+
   constructor(private http: HttpClient, private router: Router) {
     // Pokrećemo async potvrdu sa servera, ali localStorage već drži poslednju vrednost
     this.loadInitialAccountType();
@@ -101,7 +110,14 @@ export class AuthService {
     this.autoTradeAccessSubject.next(false);
     this.learningAccessSubject.next(false);
 
+    this.invalidateUserCache();
     this.router.navigate(['/login']);
+  }
+
+  /** Prazni bandwidth keš user-a (poziva se na logout). */
+  invalidateUserCache(): void {
+    this.cachedUserSubject.next(null);
+    this.lastUserFetchTime = 0;
   }
 
   getToken(): string | null {
@@ -146,9 +162,18 @@ export class AuthService {
   }
 
   getCurrentUser(): Observable<any> {
-    // Koristimo custom endpoint /api/user-settings/me umesto Strapi-jevog /api/users/me
-    // jer Strapi v5 sanitize output za /users/me uklanja sve custom field-ove
-    // (trading_provider, account_type, ai_provider, itd.)
+    // Bandwidth cache: ako imamo svež keš (učitano pre manje od TTL), vrati ga
+    // odmah bez HTTP poziva. Svi BehaviorSubjects (account_type, role, owner,
+    // access flags) su već ažurirani iz te iste poslednje uspešne fetche.
+    const now = Date.now();
+    const cached = this.cachedUserSubject.getValue();
+    if (cached && now - this.lastUserFetchTime < this.USER_CACHE_TTL_MS) {
+      return of(cached);
+    }
+
+    // Inače: koristimo custom endpoint /api/user-settings/me umesto Strapi-jevog
+    // /api/users/me jer Strapi v5 sanitize output za /users/me uklanja sve custom
+    // field-ove (trading_provider, account_type, ai_provider, itd.)
     return this.http.get(`${this.apiUrl}/user-settings/me`).pipe(
       tap((user: any) => {
         if (user && user.account_type) {
@@ -184,6 +209,9 @@ export class AuthService {
           this.learningAccessSubject.next(user.hasLearningAccess);
           localStorage.setItem('learning_access', String(user.hasLearningAccess));
         }
+        // Popuni bandwidth cache
+        this.cachedUserSubject.next(user);
+        this.lastUserFetchTime = Date.now();
       })
     );
   }
@@ -204,6 +232,10 @@ export class AuthService {
     return this.http.put(`${this.apiUrl}/user-settings/me`, userData).pipe(
       tap({
         next: () => {
+          // Invalidate /user-settings/me cache so the next getCurrentUser()
+          // fetches the freshly-updated profile row.
+          this.cachedUserSubject.next(null);
+          this.lastUserFetchTime = 0;
         },
         error: () => {
           this.accountTypeSubject.next(previousValue);
