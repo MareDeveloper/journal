@@ -20,8 +20,8 @@ export class Navbar implements OnInit, OnDestroy {
   isOwner: boolean = false;
   showAiTraderLink: boolean = false;
   showAutoTraderLink: boolean = false;
-  showLearningLink: boolean = false;
-  
+  // showLearningLink uklonjen — Playbook/Backtest (Learning Engine) je iskljucen.
+  // Kod za ukljucivanje linkova ostaje zakomentarisan ispod u ngOnInit.
   account_type: string = 'all';
   accountTypes: { value: string; label: string }[] = [
     { value: 'all', label: 'All Accounts' },
@@ -42,7 +42,10 @@ export class Navbar implements OnInit, OnDestroy {
     this.isOwner = this.authService.isOwner();
     this.showAiTraderLink = this.authService.hasAiTraderAccess();
     this.showAutoTraderLink = this.authService.hasAutoTradeAccess();
-    this.showLearningLink = this.authService.isOwner() || this.authService.hasLearningAccess();
+    // Learning Engine link je iskljucen. Ranije: showLearningLink =
+    // isOwner() || hasLearningAccess(). Za ponovno ukljucivanje, dodati
+    // property nazad i linkove u navbar.html.
+    // this.showLearningLink = this.authService.isOwner() || this.authService.hasLearningAccess();
 
     // Listen for AI Trader access changes
     this.authService.aiTraderAccess$.subscribe(
@@ -52,13 +55,23 @@ export class Navbar implements OnInit, OnDestroy {
       }
     );
 
-    // Listen for Learning Engine access changes
+    // Listen for Auto-Trade access changes
+    this.authService.autoTradeAccess$.subscribe(
+      (hasAccess) => {
+        this.showAutoTraderLink = hasAccess;
+        this.cdr.detectChanges();
+      }
+    );
+
+    // Learning Access changes subscription uklonjen (Learning Engine iskljucen).
+    /*
     this.authService.learningAccess$.subscribe(
       (hasAccess) => {
         this.showLearningLink = this.authService.isOwner() || hasAccess;
         this.cdr.detectChanges();
       }
     );
+    */
 
     // Listen for account_type changes
     this.accountTypeSubscription = this.authService.accountType$.subscribe(

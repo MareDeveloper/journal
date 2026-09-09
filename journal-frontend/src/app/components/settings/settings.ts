@@ -56,9 +56,9 @@ export class Settings implements OnInit {
   hasAutoTradeAccess: boolean = false;
   /** Whether the auto-trader should keep running when the user is logged out */
   autoTraderRunsLoggedOut: boolean = true;
-  /** Learning Engine: strict "enter only on approved-winner match" mode */
+  /** Learning Engine: strict "enter only on approved-winner match" mode — ISKLJUCENO */
   validatedEntryMode: boolean = false;
-  /** Whether the current user can see/use Learning Engine settings (has access) */
+  /** Whether the current user can see/use Learning Engine settings — ISKLJUCENO (uvek false) */
   showLearningTradingSettings: boolean = false;
 
   // AI Monitor Settings
@@ -200,7 +200,10 @@ export class Settings implements OnInit {
           this.validatedEntryMode = user.validated_entry_mode;
         }
         this.hasAutoTradeAccess = user.hasAutoTradeAccess || false;
-        this.showLearningTradingSettings = this.authService.isOwner() || this.authService.hasLearningAccess();
+        // Learning Engine trading settings su iskljuceni — kontrolisemo da ostane
+        // nevidljivo/zakljucano bez obzira na server access level.
+        // Ranije: this.showLearningTradingSettings = isOwner() || hasLearningAccess().
+        this.showLearningTradingSettings = false;
         
         // Fetch AI config to check role and API key status
         this.authService.getAiConfig().subscribe({
@@ -545,7 +548,8 @@ export class Settings implements OnInit {
       ai_trader_environment: this.traderEnvironment,
       ai_monitor_auto_execute: this.monitorSettings.autoExecute,
       auto_trade_runs_logged_out: this.autoTraderRunsLoggedOut,
-      validated_entry_mode: this.validatedEntryMode,
+      // Learning Engine (validated_entry_mode) se vise ne salje — iskljucen.
+      // validated_entry_mode: this.validatedEntryMode,
     };
 
     // Save monitor settings via monitor API

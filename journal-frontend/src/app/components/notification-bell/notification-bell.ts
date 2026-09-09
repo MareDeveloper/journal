@@ -38,7 +38,11 @@ export class NotificationBell implements OnInit, OnDestroy {
   ) {}
 
   ngOnInit() {
-    this.hasPlaybookAccess = this.authService.isOwner() || this.authService.hasLearningAccess();
+    // Learning Engine (Playbook / backtest) je ISKLJUCEN. hasPlaybookAccess je uvek
+    // false kako zvončić ne bi surfovao Playbook/backtest odobrenja (rute su
+    // uklonjene iz app.routes.ts). Za re-enable, vrati uslov dole.
+    // this.hasPlaybookAccess = this.authService.isOwner() || this.authService.hasLearningAccess();
+    this.hasPlaybookAccess = false;
     this.subs.push(
       this.monitorService.unreadCount$.subscribe(count => {
         this.unreadCount = count;

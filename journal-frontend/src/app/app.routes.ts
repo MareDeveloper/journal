@@ -3,8 +3,8 @@ import { authGuard } from './core/guards/auth.guard';
 import { authRedirectGuard } from './core/guards/auth-redirect.guard';
 import { ownerGuard } from './core/guards/owner.guard';
 import { aiTraderGuard } from './core/guards/ai-trader.guard';
-import { learningGuard } from './core/guards/learning.guard';
-
+// learningGuard import removed — Playbook/Backtest routes are disabled.
+// (Learning Engine je iskljucen. Kod ostaje, ali bez ruta.)
 export const routes: Routes = [
     {
         path: '',
@@ -69,6 +69,9 @@ export const routes: Routes = [
         loadComponent: () => import('./components/documents/documents').then(m => m.Documents),
         canActivate: [authGuard]
     },
+    // playbook i backtest rute su uklonjene — Learning Engine/Backtesting
+    // je iskljucen. Kod komponenti ostaje, ali nije dostupan preko ruta.
+    /* istorijski (zakomentarisano zbog iskljucivanja Learning Engine-a):
     {
         path: 'playbook',
         loadComponent: () => import('./components/playbook/playbook').then(m => m.Playbook),
@@ -79,5 +82,6 @@ export const routes: Routes = [
         loadComponent: () => import('./components/backtest/backtest').then(m => m.Backtest),
         canActivate: [authGuard, learningGuard]
     }
+    */
 ];
 
