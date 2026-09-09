@@ -128,7 +128,10 @@
                 <div class="setting-divider"></div>
 
                 <h2 class="section-title">User Permissions</h2>
-                <p class="section-desc">Grant users access to AI Trader, Auto-Trade, and the Learning Engine (Backtest, Playbook/Anti-Patterns, signature matching). Only the app owner can change these.</p>
+                <!-- Learning Engine pomen uklonjen iz opisa — Learning Engine je iskljucen.
+                     Ranije: "Grant users access to AI Trader, Auto-Trade, and the Learning Engine
+                     (Backtest, Playbook/Anti-Patterns, signature matching). Only the app owner..." -->
+                <p class="section-desc">Grant users access to AI Trader and Auto-Trade tooling. Only the app owner can change these.</p>
 
                 <div class="setting-group">
                     <div class="input-row">
@@ -150,7 +153,7 @@
                                     <th>Email</th>
                                     <th>AI Trader Access</th>
                                     <th>Auto Trade Approved</th>
-                                    <th>Learning Engine</th>
+                                    <!-- "Learning Engine" kolona uklonjena — Learning Engine je iskljucen. -->
                                 </tr>
                             </thead>
                             <tbody>
@@ -173,14 +176,7 @@
                                             <span class="slider"></span>
                                         </label>
                                     </td>
-                                    <td class="user-cell-toggle">
-                                        <label class="toggle-switch">
-                                            <input type="checkbox" 
-                                                   [checked]="isLearningAccessEnabled(user)"
-                                                   (change)="toggleUserLearningAccess(user, $event)">
-                                            <span class="slider"></span>
-                                        </label>
-                                    </td>
+                                    <!-- Learning Engine toggle celija uklonjena — Learning Engine je iskljucen. -->
                                 </tr>
                             </tbody>
                         </table>
@@ -269,6 +265,10 @@
                     </div>
                 </div>
 
+                <!-- ======================================================================
+                     Learning Engine trading settings (Validated-entry only mode) — ISKLJUCENO.
+                     Learning Engine je trenutno iskljucen, pa ovaj sekcija nije prikazana.
+                     Za ponovno ukljucivanje: vrati showLearningTradingSettings uslove i blok ispod.
                 <div class="setting-divider" *ngIf="showLearningTradingSettings"></div>
 
                 <h3 class="subsection-title" *ngIf="showLearningTradingSettings">Learning Engine</h3>
@@ -278,7 +278,7 @@
                     <div class="setting-row">
                         <div class="setting-info">
                             <p class="setting-label">Validated-entry only mode</p>
-                            <p class="setting-desc"><strong>OFF (default):</strong> Auto-Trader &amp; Price Engine can enter any setup the AI deems valid, even if it is not in your Playbook — the Learning Engine keeps learning from those live trades. Approved winners only add a confidence <em>boost</em>, and only approved losers you mark as <strong>Block</strong> are rejected.<br><br><strong>ON:</strong> entries are restricted to exact matches of approved winning setups (a strict "I only trade my proven playbook" phase); non-matching setups are rejected. Leave it OFF to keep exploring &amp; learning.</p>
+                            <p class="setting-desc"><strong>OFF (default):</strong> ...</p>
                         </div>
                         <label class="toggle-switch">
                             <input type="checkbox" [(ngModel)]="validatedEntryMode">
@@ -286,6 +286,7 @@
                         </label>
                     </div>
                 </div>
+                ====================================================================== -->
 
                 <div class="setting-divider"></div>
 

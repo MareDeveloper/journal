@@ -50,6 +50,17 @@ export interface PreTradeInput {
  * Idempotent. Call on demand (UI "Refresh my learning profile") or after trade close.
  */
 export async function refreshPlaybookMemory(strapi: any, userId: number): Promise<any> {
+  // =====================================================================
+  // [LEARNING ENGINE DISABLED]
+  // Learning Engine je u potpunosti iskljucen od strane vlasnika. Ovu funkciju
+  // su ranije pokretali trade-sync (nakon zatvorenog trejda) i learned-pattern
+  // kontroler ("Refresh my learning profile") da ponovo min-zuju pattern-e i
+  // obnove learning_profile. Sada odmah izlazimo - NISTA se ne min-zuje niti
+  // upisuje. Za ponovno ukljucivanje: ukloni sledeci rani `return`.
+  // =====================================================================
+  return { skipped: true, reason: 'Learning Engine disabled (refreshPlaybookMemory)' };
+
+  // ORIGINALNA LOGIKA (ne izvrsava se dok je rani return iznad aktivan):
   // 1. Load closed trades for the user (winners/losers only, not open).
   const trades = await loadClosedTrades(strapi, userId);
 
@@ -149,6 +160,12 @@ export async function refreshPlaybookMemoryThrottled(
   userId: number,
   opts: { minIntervalMs?: number; force?: boolean } = {}
 ): Promise<any> {
+  // =====================================================================
+  // [LEARNING ENGINE DISABLED] - refreshPlaybookMemoryThrottled ne radi nista.
+  // Za ponovno ukljucivanje: ukloni sledeci rani `return`.
+  // =====================================================================
+  return { skipped: true, reason: 'Learning Engine disabled (refreshPlaybookMemoryThrottled)' };
+
   const interval = opts.minIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS;
   const now = Date.now();
   const last = refreshThrottle.get(userId) || 0;
@@ -177,6 +194,16 @@ export async function getPreTradeMemoryCheck(
   input: PreTradeInput,
   opts?: { currentLossStreak?: number }
 ): Promise<MemoryCheckResult> {
+  // =====================================================================
+  // [LEARNING ENGINE DISABLED] - getPreTradeMemoryCheck ne vraca nikakvu
+  // memoriju/blokadu. Ranije je price-engine / auto-trader / agent koristio
+  // ovu funkciju da blokira/pojaca ulaz na osnovu Playbook-a i anti-pattern-a.
+  // Sada uvek vracamo benignu 'unrelated' presudu, pa se ulazak u trejd ne
+  // gating-uje iz memory-ja. News Guard je ipak zaseban i ostaje aktivan.
+  // Za ponovno ukljucivanje: ukloni sledeci rani `return`.
+  // =====================================================================
+  return { verdict: 'unrelated', reasons: [], suggested: 'Learning Engine disabled - proceed with normal flow.' };
+
   const reasons: string[] = [];
 
   const [patterns, prof] = await Promise.all([
@@ -329,6 +356,15 @@ export async function ingestLiveOutcome(
   userId: number,
   trade: any
 ): Promise<void> {
+  // =====================================================================
+  // [LEARNING ENGINE DISABLED] - ingestLiveOutcome ne upisuje trading pattern-e.
+  // Ranije je trade-sync pozivao ovu funkciju nakon zatvorenog realnog trejda
+  // da bi sacuvao winning/losing setup kao PENDING pattern za odobravanje.
+  // Sada odmah izlazimo, pa se pattern-i nakon trejda NE cuvaju.
+  // Za ponovno ukljucivanje: ukloni sledeci rani `return`.
+  // =====================================================================
+  return;
+
   try {
     const snapshot = trade?.setup_snapshot;
     if (!snapshot) return;
@@ -456,6 +492,17 @@ export async function matchApprovedSignatures(
   userId: number,
   signature: SetupSignature
 ): Promise<SignatureMatchResult> {
+  // =====================================================================
+  // [LEARNING ENGINE DISABLED] - matchApprovedSignatures uvek vraca "nema
+  // poklapanja". Ranije je price-engine / auto-trader koristio ovu funkciju
+  // (C5) da HARD-BLOKIRA ulaz protiv odobrenog anti-pattern-a, da pojaca
+  // confidence za odobreni winner setup, i da sprovede "validated-entry mode".
+  // Sada uvek vracamo prazan rezultat, pa ovaj signature gating vise NE
+  // postoji u live trejdovima.
+  // Za ponovno ukljucivanje: ukloni sledeci rani `return`.
+  // =====================================================================
+  return { winner: null, anti: null, warningAnti: null, matchedKeys: [], summary: 'Learning Engine disabled - no signature match' };
+
   const empty: SignatureMatchResult = { winner: null, anti: null, warningAnti: null, matchedKeys: [], summary: 'no approved patterns' };
 
   try {
@@ -586,6 +633,15 @@ export async function getValidatedEntryMode(
   strapi: any,
   userId: number
 ): Promise<{ enabled: boolean; hasApprovedWinner: boolean }> {
+  // =====================================================================
+  // [LEARNING ENGINE DISABLED] - validated-entry mode je uvek OFF.
+  // Ranije je price-engine / auto-trader koristio ovu funkciju (C5) da u
+  // "validated-entry" nacinu ulazi SAMO na odobrene winning setup-ove. Sada
+  // uvek vracamo disabled, pa live ulazi nisu ograniceni na odobreni Playbook.
+  // Za ponovno ukljucivanje: ukloni sledeci rani `return`.
+  // =====================================================================
+  return { enabled: false, hasApprovedWinner: false };
+
   try {
     const user = await strapi.db
       .query('plugin::users-permissions.user')

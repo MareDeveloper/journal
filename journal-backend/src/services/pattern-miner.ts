@@ -133,6 +133,18 @@ function setupFingerprint(t: TradeLike): { key: string } | null {
  * Mine closed trades into structured patterns.
  */
 export function minePatternsFromTrades(trades: TradeLike[]): MiningResult {
+  // =====================================================================
+  // [LEARNING ENGINE / ai_review_extract DISABLED]
+  // Pattern miner je iskljucen od strane vlasnika. Ova funkcija je ranije
+  // (kroz refreshPlaybookMemory) izdvojala winning setups i ANTIPATTERNE
+  // (ukljucujuci behavioral "ai_review_extract" mistakes iz AI trade-review-a)
+  // i upisivala ih u learned-pattern tabelu. Sada odmah vracamo prazan rezultat,
+  // pa se NISTA novu ne min-zuje niti ne pise u bazu (nema ai_review_extract
+  // anti-pattern-a, ni winning/ni recurring-loser zapisa).
+  // Za ponovno ukljucivanje: ukloni sledeci rani `return`.
+  // =====================================================================
+  return { winningSetups: [], antiPatterns: [] };
+
   const byStrategy = new Map<string, TradeLike[]>();
   const mistakeCounts = new Map<string, number>();
   const mistakePnl = new Map<string, number>();
