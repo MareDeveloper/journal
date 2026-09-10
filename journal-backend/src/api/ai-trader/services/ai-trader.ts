@@ -54,9 +54,17 @@ async function resolveUserId(strapi: any, user: any): Promise<number> {
  * Calls GET /markets/{epic} and extracts:
  *   - minDealSize: minimum position size for this instrument
  *   - increment:   the step size (e.g. 0.01 for most forex)
- *   - pipValue:    pip value per lot (from snapshot or instrument info)
+ *   - pipValue:    pip value per lot (heuristic, INFORMATIONAL ONLY — see note below)
  *
  * Results are cached in-memory so we only call the API once per epic per session.
+ *
+ * ⚠️ `pipValue` is NOT used for position sizing. Capital.com's deal `size` is in
+ * units of the underlying, so the money at risk is `size × |entry − SL|` with a
+ * factor of exactly 1.0. This was verified against real executed trades across
+ * instrument classes (EUR/USD, XAU/USD, OIL_CRUDE, US500 — all implied factor
+ * 1.0000). Sizing therefore uses `riskAmount / priceRisk` directly (see
+ * price-engine.ts / auto-trader.ts). A previous pip/pipValue-based sizing attempt
+ * produced wrong sizes (gold ≈10× too small) and was reverted — do NOT reintroduce it.
  */
 export async function getDealingRules(
   strapi: any,
@@ -164,27 +172,47 @@ export async function getDealingRules(
   }
 }
 
+/** Number of decimal places in a step value (handles exponent notation like 1e-5). */
+function countDecimals(value: number): number {
+  const s = String(value);
+  const eIndex = s.toLowerCase().indexOf('e');
+  if (eIndex >= 0) {
+    const base = s.slice(0, eIndex);
+    const exp = parseInt(s.slice(eIndex + 1), 10) || 0;
+    const frac = (base.split('.')[1] || '').length;
+    return Math.max(0, frac - exp);
+  }
+  return (s.split('.')[1] || '').length;
+}
+
 /**
  * Adjust a requested trade size so it complies with the instrument's dealing rules.
  *
- * 1. Rounds the size down to the nearest valid increment (step).
- * 2. Ensures the result is at least the minimum deal size.
+ * 1. Rounds the size DOWN to the nearest valid increment (step) — NEVER up, so the
+ *    dollars actually at risk can never exceed the user's configured risk %.
+ * 2. Reports (via `belowMinimum`) when the rounded size is below the instrument's
+ *    minimum deal size. The caller must then SKIP the trade — silently bumping the
+ *    size up to the broker minimum would risk MORE than the user configured.
  */
 function adjustSizeForDealingRules(
   requestedSize: number,
   minDealSize: number,
   increment: number
-): { adjustedSize: number; wasAdjusted: boolean } {
-  let adjustedSize = requestedSize;
+): { adjustedSize: number; wasAdjusted: boolean; belowMinimum: boolean } {
+  const step = increment > 0 ? increment : 0.01;
 
-  // Round to nearest valid increment (e.g. 0.33 -> 0.33 for step 0.01)
-  const rounded = Math.round(adjustedSize / increment) * increment;
+  // Round DOWN to the nearest valid increment. The tiny epsilon protects against
+  // floating-point residue (e.g. 0.33 / 0.01 = 32.999999... would floor to 0.32).
+  const steps = Math.floor(requestedSize / step + 1e-9);
+  let adjustedSize = steps * step;
 
-  // Clamp to at least the minimum
-  adjustedSize = Math.max(rounded, minDealSize);
+  // Strip floating-point noise (e.g. 0.30000000000000004) by snapping to the
+  // increment's decimal precision.
+  adjustedSize = Number(adjustedSize.toFixed(Math.min(countDecimals(step), 10)));
 
+  const belowMinimum = adjustedSize < minDealSize;
   const wasAdjusted = Math.abs(adjustedSize - requestedSize) > 0.0000001;
-  return { adjustedSize, wasAdjusted };
+  return { adjustedSize, wasAdjusted, belowMinimum };
 }
 
 // ================================================
@@ -273,7 +301,18 @@ export async function executeTrade(
   // 1. Fetch dealing rules for this instrument and validate/adjust size
   // ---------------------------------------------------------------
   const { minDealSize, increment } = await getDealingRules(strapi, userId, environment, epic);
-  const { adjustedSize, wasAdjusted } = adjustSizeForDealingRules(params.size, minDealSize, increment);
+  const { adjustedSize, wasAdjusted, belowMinimum } = adjustSizeForDealingRules(params.size, minDealSize, increment);
+
+  // 🔴 SAFETY: never upsize a trade to the broker minimum. Doing so would risk
+  // MORE than the user's configured risk %. If the risk-based size is below the
+  // instrument's minimum deal size, skip the trade instead of executing it.
+  if (belowMinimum) {
+    const reason =
+      `Position size ${adjustedSize} is below the minimum deal size ${minDealSize} for ${epic}. ` +
+      `Trade skipped to avoid exceeding the configured risk %.`;
+    strapi.log.warn(`[AITrader] 🔴 ${reason}`);
+    return { dealReference: '', status: 'REJECTED', reason };
+  }
 
   if (wasAdjusted) {
     strapi.log.warn(`[AITrader] Adjusted size for ${epic}: ${params.size} → ${adjustedSize} (minDealSize=${minDealSize}, increment=${increment})`);

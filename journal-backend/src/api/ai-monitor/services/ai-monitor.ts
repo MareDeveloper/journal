@@ -5,6 +5,7 @@
 
 import { getMarketContext } from '../../agent/services/market-data';
 import { STYLE_CANDLE_COUNT } from '../../../services/sl-tp-calculator';
+import { capSizeByNotional } from '../../../services/position-sizing';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { getMonitorSettings } from '../controllers/ai-monitor';
@@ -174,7 +175,9 @@ function scheduleAutoExecute(
 
         if (riskPerUnit > 0) {
           size = Math.round((riskAmount / riskPerUnit) * 100) / 100;
-          if (size > 100) size = 100;
+          // Sanity guard only (see position-sizing.ts) — replaces the old hard cap
+          // of 100 units, which under-sized forex/gold/index positions.
+          size = capSizeByNotional(size, entryPrice, accountBalance).size;
           if (size < 0.01) size = 0.01;
         }
       }
@@ -862,7 +865,9 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
       let suggestedSize = 1.0;
       if (riskPerUnit > 0) {
         suggestedSize = Math.round((riskAmount / riskPerUnit) * 100) / 100;
-        if (suggestedSize > 100) suggestedSize = 100;
+        // Sanity guard only (see position-sizing.ts) — replaces the old hard cap
+        // of 100 units, which under-sized forex/gold/index positions.
+        suggestedSize = capSizeByNotional(suggestedSize, avgEntryPrice, accountBalance).size;
         if (suggestedSize < 0.01) suggestedSize = 0.01;
       }
       const riskAmountDisplay = riskAmount.toFixed(2);

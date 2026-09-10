@@ -2006,10 +2006,38 @@ ${checklistStr}
       //
       // Ulogu pipValue-a ovde držimo samo luksuzno u logu (informativno);
       // stvarni izračun koristi direktno priceRisk, kao price-engine.
+      //
+      // Verifikovano na realnim izvršenim trejdovima (EUR/USD, XAU/USD,
+      // OIL_CRUDE, US500): Capital.com `size` je u jedinicama instrumenta, pa je
+      // money = size × priceRisk sa faktorom TAČNO 1.0 → direktna formula je ispravna.
       const calculatedSize = riskAmount > 0 && priceRisk > 0 ? riskAmount / priceRisk : 0;
 
-      // Prilagodi dealing rules (minDealSize, increment)
-      const { adjustedSize } = adjustSizeForDealingRules(calculatedSize, rules.minDealSize, rules.increment);
+      // Prilagodi dealing rules (minDealSize, increment) — zaokružuje NADOLE,
+      // nikad nagore, da rizik ne pređe korisnikov podešeni risk %.
+      const { adjustedSize, belowMinimum } = adjustSizeForDealingRules(calculatedSize, rules.minDealSize, rules.increment);
+
+      // 🔴 Ako je rizikom-definisana veličina ispod minimuma brokera, PRESKOČI trejd.
+      // Upsizing na minDealSize bi riskirao VIŠE od korisnikovog risk %.
+      if (belowMinimum) {
+        this.strapi.log.warn(
+          `[AutoTrader] 🔴 Skipping ${config.pair}: risk-based size ${calculatedSize.toFixed(4)} ` +
+          `is below minDealSize ${rules.minDealSize} (risk=${config.riskPercent}%). ` +
+          `Trading the broker minimum would exceed the configured risk %.`
+        );
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase4',
+          status: 'llm_rejected',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          direction: llmResult.direction,
+          confidence: llmResult.confidence,
+          message: `🔴 Auto-Trader skipped ${config.pair}: position too small (below min ${rules.minDealSize}) — would exceed ${config.riskPercent}% risk.`,
+          timestamp: Date.now(),
+        });
+        return;
+      }
+
       finalSize = adjustedSize;
       
       this.strapi.log.info(
@@ -2493,19 +2521,44 @@ export function getAutoTrader(): AutoTrader | null {
  * Za XAG/USD (Silver): 0.001
  * Za indekse: 1.0
  */
+/** Number of decimal places in a step value (handles exponent notation like 1e-5). */
+function countDecimals(value: number): number {
+  const s = String(value);
+  const eIndex = s.toLowerCase().indexOf('e');
+  if (eIndex >= 0) {
+    const base = s.slice(0, eIndex);
+    const exp = parseInt(s.slice(eIndex + 1), 10) || 0;
+    const frac = (base.split('.')[1] || '').length;
+    return Math.max(0, frac - exp);
+  }
+  return (s.split('.')[1] || '').length;
+}
+
 /**
  * Prilagodi veličinu trejda dealing rules-ima (isto kao u ai-trader.ts).
+ *
+ * Zaokružuje NADOLE na validan increment — nikad nagore — da stvarni rizik
+ * nikada ne pređe korisnikov podešeni risk %. Ako je zaokružena veličina ispod
+ * `minDealSize`, vraća `belowMinimum: true` i pozivalac treba da PRESKOČI trejd
+ * (upsizing na broker minimum bi riskirao VIŠE od podešenog %).
  */
 function adjustSizeForDealingRules(
   requestedSize: number,
   minDealSize: number,
   increment: number
-): { adjustedSize: number; wasAdjusted: boolean } {
-  let adjustedSize = requestedSize;
-  const rounded = Math.round(adjustedSize / increment) * increment;
-  adjustedSize = Math.max(rounded, minDealSize);
+): { adjustedSize: number; wasAdjusted: boolean; belowMinimum: boolean } {
+  const step = increment > 0 ? increment : 0.01;
+
+  // Zaokruži NADOLE; epsilon štiti od floating-point ostatka (0.33 / 0.01 = 32.999...).
+  const steps = Math.floor(requestedSize / step + 1e-9);
+  let adjustedSize = steps * step;
+
+  // Ukloni floating-point šum (npr. 0.30000000000000004).
+  adjustedSize = Number(adjustedSize.toFixed(Math.min(countDecimals(step), 10)));
+
+  const belowMinimum = adjustedSize < minDealSize;
   const wasAdjusted = Math.abs(adjustedSize - requestedSize) > 0.0000001;
-  return { adjustedSize, wasAdjusted };
+  return { adjustedSize, wasAdjusted, belowMinimum };
 }
 
 /**
