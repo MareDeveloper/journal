@@ -14,6 +14,7 @@ import axios from 'axios';
 import 'dotenv/config';
 import { getMarketContext, getMarketSnapshots } from './market-data';
 import { STYLE_CANDLE_COUNT } from '../../../services/sl-tp-calculator';
+import { capSizeByNotional } from '../../../services/position-sizing';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext } from './prompts';
 
 // ================================================
@@ -122,16 +123,22 @@ interface AgentResponse {
  * Calculate ATR (Average True Range) from candle data.
  */
 function calculateATR(candles: Candle[], period: number = 14): number {
-  if (!candles || candles.length < 2) return 0;
-  const usableLength = Math.min(candles.length - 1, period);
-  if (usableLength < 1) return 0;
+  if (!candles || candles.length <= period) return 0;
   
   const trueRanges: number[] = [];
-  for (let i = 1; i <= usableLength; i++) {
+  // Start from the most recent 'period' candles
+  const startIndex = candles.length - period;
+  
+  for (let i = startIndex; i < candles.length; i++) {
     const high = candles[i].high;
     const low = candles[i].low;
     const prevClose = candles[i - 1].close;
-    const tr = Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose));
+    
+    const tr = Math.max(
+      high - low, 
+      Math.abs(high - prevClose), 
+      Math.abs(low - prevClose)
+    );
     trueRanges.push(tr);
   }
   
@@ -229,9 +236,9 @@ function calculateTradeLevels(
     ? Math.round((riskAmount / priceRisk) * 100) / 100
     : 0;
 
-  // Cap to reasonable limits
-  const maxSize = 10; // demo-friendly limit
-  const finalSize = Math.min(calculatedSize, maxSize);
+  // Sanity guard only (see position-sizing.ts). Sizing stays risk-based; the old
+  // `Math.min(size, 10)` treated `size` as lots and under-sized forex/gold/index.
+  const { size: finalSize } = capSizeByNotional(calculatedSize, currentPrice, accountBalance);
   const actualRiskAmount = finalSize * priceRisk;
   const actualRiskPercent = accountBalance > 0
     ? (actualRiskAmount / accountBalance) * 100
@@ -399,7 +406,7 @@ async function callDeepSeek(apiKey: string, systemPrompt: string, userPrompt: st
   const response = await axios.post(
     url,
     {
-      model: 'deepseek-reasoner',
+      model: 'deepseek-flash',
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },

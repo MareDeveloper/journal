@@ -29,6 +29,7 @@ import {
 import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
 import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
 import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
+import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
 
 // ================================================
@@ -2831,7 +2832,17 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     const suggestedSize = priceRisk > 0
       ? Math.round((riskAmount / priceRisk) * 100) / 100
       : 0;
-    const finalSize = Math.min(suggestedSize, 10); // Cap na 10 lotova
+    // Sanity guard only — see position-sizing.ts. Sizing stays risk-based
+    // (riskAmount / priceRisk); this merely prevents absurd sizes produced by a
+    // pathologically tight SL. The old `Math.min(size, 10)` treated `size` as
+    // lots, which under-sized forex/gold/index trades by orders of magnitude.
+    const { size: finalSize, capped } = capSizeByNotional(suggestedSize, entryPrice, accountBalance);
+    if (capped) {
+      this.strapi.log.warn(
+        `[PriceEngine] ⚠️ Size capped by notional ceiling (${MAX_POSITION_LEVERAGE}× balance): ` +
+        `${suggestedSize} → ${finalSize} (${zone.pair} @ ${entryPrice})`
+      );
+    }
     const actualRiskAmount = finalSize * priceRisk;
 
     // ============================================

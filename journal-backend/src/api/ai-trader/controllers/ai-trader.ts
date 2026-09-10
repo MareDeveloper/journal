@@ -1,4 +1,5 @@
 import { getAccountInfo, executeTrade, getOpenPositions, closePosition, modifyPosition, resolveUserId } from '../services/ai-trader';
+import { MAX_REQUESTED_SIZE } from '../../../services/position-sizing';
 import { executeWithRetry } from '../../agent/services/capital-auth';
 import { resolveEpic } from '../../agent/services/market-data';
 
@@ -149,8 +150,8 @@ export default ({ strapi }) => ({
         return ctx.badRequest('Direction must be BUY or SELL');
       }
 
-      if (size <= 0 || size > 100) {
-        return ctx.badRequest('Invalid size. Must be between 0.01 and 100');
+      if (size <= 0 || size > MAX_REQUESTED_SIZE) {
+        return ctx.badRequest(`Invalid size. Must be between 0.01 and ${MAX_REQUESTED_SIZE}`);
       }
 
       const env = environment === 'real' ? 'real' : 'demo';

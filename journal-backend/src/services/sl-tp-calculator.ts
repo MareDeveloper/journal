@@ -131,21 +131,21 @@ const DEFAULT_SL_CAP_MULTIPLIER = 3.0;
  *   day_trading→ 50
  *   swing      → 100
  *   position   → 150
- *   long_term  → 200
+ *   long_term  → 200ß
  */
 export const STYLE_CANDLE_COUNT: Record<string, number> = {
-  scalping:    20,
-  day_trading: 50,
-  s_and_r:     50,
-  s_and_d:     50,
-  combined:    100,
-  swing:       100,
-  position:    150,
-  long_term:   200,
+  scalping:    60,
+  day_trading: 100,
+  s_and_r:     100,
+  s_and_d:     100,
+  combined:    200,
+  swing:       250,
+  position:    250,
+  long_term:   400,
 };
 
 /** Default broj sveća ako stil nije poznat */
-export const DEFAULT_STYLE_CANDLE_COUNT = 50;
+export const DEFAULT_STYLE_CANDLE_COUNT = 150;
 
 // ================================================
 // GLAVNA FUNKCIJA

@@ -262,7 +262,14 @@ export function parseTradingPlan(
   // Ovo su vrednosti koje korisnik podešava u Settings strani
   const globalPairs: string[] = userObj?.ai_monitor_pairs || [];
   const globalTimeframe: string = userObj?.ai_monitor_timeframe || '15m';
-  const globalRiskPercent: number = userObj?.risk_percent || 1.0;
+  // Risk % iz Trading Settings. Polje se zove `ai_trader_risk_percent` (vidi
+  // user schema + user-settings controller). Ranije je ovde čitano `risk_percent`,
+  // polje koje NE postoji — pa je globalRiskPercent uvek padao na 1.0 i gasio
+  // korisnički podešen rizik (npr. 0.5% se izvršavalo kao 1%).
+  const globalRiskPercent: number =
+    typeof userObj?.ai_trader_risk_percent === 'number' && userObj.ai_trader_risk_percent > 0
+      ? userObj.ai_trader_risk_percent
+      : 1.0;
   // autoExecute se sada kontroliše preko posebnog toggle-a u Trading Settings:
   // userObj?.ai_monitor_auto_execute — ako true, PE izvršava odmah bez čekanja
   // ako false, PE samo šalje notifikaciju, korisnik mora ručno da izvrši
@@ -300,7 +307,7 @@ export function parseTradingPlan(
  * Ovo su vrednosti koje korisnik podešava u Settings strani:
  *   - ai_monitor_pairs (parovi za monitoring)
  *   - ai_monitor_timeframe (vremenski okvir)
- *   - risk_percent (procenat rizika)
+ *   - ai_trader_risk_percent (procenat rizika)
  *   - ai_monitor_auto_execute (auto execute toggle)
  */
 interface GlobalSettings {

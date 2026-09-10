@@ -13,6 +13,25 @@ import { MonitorAlert, AiMonitorService } from '../../core/services/ai-monitor.s
 import { SocketService, PriceEngineLogEvent, AiReasoningEvent, ThinkingStep } from '../../core/services/socket.service';
 import { Subscription } from 'rxjs';
 
+/**
+ * Sanity ceiling on a single position's NOTIONAL exposure, expressed as a
+ * multiple of the account balance (implicit leverage). Mirrors the backend
+ * (`journal-backend/src/services/position-sizing.ts`) — keep the two in sync.
+ *
+ * Used ONLY to guard against absurd sizes produced by a pathologically tight SL;
+ * it never scales a normal risk-based size down. Note: Capital.com's `size` is in
+ * UNITS of the underlying, so the previous `environment === 'demo' ? 10 : 1` cap
+ * treated it like lots and under-sized forex/gold/index trades massively.
+ */
+const MAX_POSITION_LEVERAGE = 30;
+
+/** Cap `size` so its notional (`size × price`) ≤ `balance × MAX_POSITION_LEVERAGE`. */
+function capSizeByNotional(size: number, price: number, balance: number): number {
+  if (!(size > 0) || !(price > 0) || !(balance > 0)) return size;
+  const maxSize = (balance * MAX_POSITION_LEVERAGE) / price;
+  return size > maxSize ? Math.floor(maxSize * 100) / 100 : size;
+}
+
 interface TraderSettings {
   riskPercent: number;
   maxDailyTrades: number;
@@ -569,6 +588,12 @@ export class AiTrader implements OnInit, OnDestroy {
   buildSuggestedTradeFromAlert(alert: MonitorAlert) {
     const balance = this.accountInfo?.balance || alert.accountBalance || 10000;
     const riskPercentSetting = alert.riskPercent || this.settings.riskPercent;
+    // The backend computed `alert.riskAmount` against `alert.accountBalance` (the
+    // balance it knew when the alert was created). Use that SAME base for the shown
+    // risk % so it matches the configured risk % even if the live balance drifted.
+    const riskBasisBalance = alert.accountBalance && alert.accountBalance > 0
+      ? alert.accountBalance
+      : balance;
 
     const entryParts = alert.entryZone.split(/[-–]/).map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
     const entryPrice = entryParts.length >= 2
@@ -586,16 +611,10 @@ export class AiTrader implements OnInit, OnDestroy {
       return;
     }
 
-    // Maximum allowed position size based on account environment.
-    // Demo accounts allow larger sizes for testing; real accounts are more conservative.
-    // This prevents absurd sizes from the backend's theoretical calculation
-    // (which doesn't account for market entry price drift).
-    const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
-
     // Use the backend-calculated suggestedSize if available, otherwise calculate here
     let calculatedSize = alert.suggestedSize || 0;
     let actualRiskAmount = alert.riskAmount || 0;
-    let actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+    let actualRiskPercent = riskBasisBalance > 0 ? (actualRiskAmount / riskBasisBalance) * 100 : 0;
 
     // Fallback calculation if backend didn't provide the values (legacy alerts)
     if (calculatedSize <= 0) {
@@ -606,18 +625,18 @@ export class AiTrader implements OnInit, OnDestroy {
         ? Math.round((riskAmount / priceRisk) * 100) / 100 
         : 0;
       actualRiskAmount = calculatedSize * priceRisk;
-      actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+      actualRiskPercent = riskBasisBalance > 0 ? (actualRiskAmount / riskBasisBalance) * 100 : 0;
     }
 
-    // ALWAYS apply the maxSize cap, even when suggestedSize came from the backend.
-    // The backend calculates suggestedSize based on the theoretical entry price
-    // from the AI analysis (e.g. 1.1362), but the actual market entry can differ.
-    // Without this cap, absurd sizes like 100 lots can be sent to Capital.com.
-    if (calculatedSize > maxSize) {
+    // Sanity guard: cap notional exposure (size × entry) to the leverage ceiling.
+    // Keeps normal risk-based sizes intact while preventing absurd sizes from a
+    // pathologically tight SL (mirrors backend position-sizing.ts).
+    const cappedSize = capSizeByNotional(calculatedSize, entryPrice, balance);
+    if (cappedSize !== calculatedSize) {
       const priceRisk = Math.abs(entryPrice - sl);
-      calculatedSize = maxSize;
+      calculatedSize = cappedSize;
       actualRiskAmount = calculatedSize * priceRisk;
-      actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
+      actualRiskPercent = riskBasisBalance > 0 ? (actualRiskAmount / riskBasisBalance) * 100 : 0;
     }
 
     // Estimate R:R using the theoretical entry (from analysis)
@@ -713,8 +732,7 @@ export class AiTrader implements OnInit, OnDestroy {
         ? Math.round((riskAmount / priceRisk) * 100) / 100 
         : 0;
 
-      const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
-      finalSize = Math.min(finalSize, maxSize);
+      finalSize = capSizeByNotional(finalSize, entryPrice, balance);
       actualRiskAmount = finalSize * priceRisk;
       actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
     }
@@ -757,8 +775,7 @@ export class AiTrader implements OnInit, OnDestroy {
       ? Math.round((riskAmount / priceRisk) * 100) / 100 
       : 0;
 
-    const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
-    const finalSize = Math.min(calculatedSize, maxSize);
+    const finalSize = capSizeByNotional(calculatedSize, entryPrice, balance);
     const actualRiskAmount = finalSize * priceRisk;
     const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
 
@@ -1130,8 +1147,7 @@ export class AiTrader implements OnInit, OnDestroy {
     const priceRisk = Math.abs(entryMid - sl);
     const riskAmount = balance * (this.settings.riskPercent / 100);
     let calculatedSize = priceRisk > 0 ? Math.round((riskAmount / priceRisk) * 100) / 100 : 0;
-    const maxSize = this.accountInfo?.environment === 'demo' ? 10 : 1;
-    calculatedSize = Math.min(calculatedSize, maxSize);
+    calculatedSize = capSizeByNotional(calculatedSize, entryMid, balance);
     const actualRiskAmount = calculatedSize * priceRisk;
     const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
     const rMultiple = priceRisk > 0 ? Math.abs(tp - entryMid) / priceRisk : 0;
