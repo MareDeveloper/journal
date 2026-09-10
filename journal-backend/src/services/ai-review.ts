@@ -145,14 +145,18 @@ function buildTradeSummary(trade: any): string {
   const closeReason = trade.close_reason || 'N/A';
   const entryTime = trade.entry_time || 'N/A';
   const exitTime = trade.exit_time || 'N/A';
-  const strategyName = trade.strategy_name || 'Not specified';
-  const riskRR = trade.r_multiple ? `1:${trade.r_multiple}` : 'N/A';
+
+  // Strategy / planned R:R / SL / TP — prefer the dedicated trade fields, then the
+  // setup snapshot captured at entry. "Not recorded" = the value wasn't captured.
+  const snapshot = trade.setup_snapshot || {};
+  const strategyName = trade.strategy_name || snapshot.strategy || 'Not recorded';
+  const plannedRR = trade.r_multiple ?? snapshot.riskReward ?? null;
+  const riskRR = plannedRR ? `1:${plannedRR}` : 'Not recorded';
 
   // SL/TP — prefer the dedicated columns, then fall back to the setup snapshot
   // captured when the position was opened. "Not provided" means the level is
   // simply unknown to us (Capital.com does not expose SL/TP after a trade
   // closes), NOT that the trade had no SL/TP.
-  const snapshot = trade.setup_snapshot || {};
   const stopLoss = trade.stop_loss ?? snapshot.stopLoss ?? snapshot.stop_loss ?? null;
   const takeProfit = trade.take_profit ?? snapshot.takeProfit ?? snapshot.take_profit ?? null;
   const slText = stopLoss !== null && stopLoss !== undefined && stopLoss !== ''
@@ -170,6 +174,8 @@ function buildTradeSummary(trade: any): string {
 - **Exit Price:** ${exitPrice}
 - **Stop Loss (SL):** ${slText}
 - **Take Profit (TP):** ${tpText}
+- **Stop Loss (SL):** ${stopLoss ?? 'Not recorded'}
+- **Take Profit (TP):** ${takeProfit ?? 'Not recorded'}
 - **Lot Size:** ${lotSize}
 - **Entry Time:** ${entryTime}
 - **Exit Time:** ${exitTime}

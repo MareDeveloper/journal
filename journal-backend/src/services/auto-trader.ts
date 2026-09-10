@@ -2127,14 +2127,20 @@ ${checklistStr}
           `[AutoTrader] ✅ Trade EXECUTED: ${llmResult.direction} ${result.actualSize || finalSize} ${config.pair} @ ${entryPrice} (dealRef: ${result.dealReference})`
         );
 
-        // Emituj engine log: trade executed
+        // Emituj engine log: trade executed (uključuje Strategy / RR / SL / TP)
         this.emitSocketEvent('price-engine:log', {
           userId: config.userId,
           phase: 'phase4',
           status: 'trade_executed',
           pair: config.pair,
           timeframe: config.timeframe,
-          message: `[Auto] ✅ ${llmResult.direction} ${result.actualSize || finalSize} ${config.pair} @ ${entryPrice.toFixed(5)}`,
+          strategyName: config.strategyName,
+          riskReward: rrMultiplier,
+          stopLoss,
+          takeProfit,
+          message:
+            `[Auto] ✅ ${llmResult.direction} ${result.actualSize || finalSize} ${config.pair} @ ${entryPrice.toFixed(5)} | ` +
+            `Strategy: ${config.strategyName || 'n/a'} | RR 1:${rrMultiplier} | SL ${stopLoss} | TP ${takeProfit}`,
           timestamp: Date.now(),
         });
 

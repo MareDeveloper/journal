@@ -1410,6 +1410,9 @@ export class PriceEngine {
           stopLoss: llmResult.stopLoss,
           takeProfit: llmResult.takeProfit,
           strategyName: zone.strategyName,
+          // Planned R:R — manual (from the strategy) if set, otherwise the dynamic
+          // target the engine will aim for. Shown in the AI reasoning panel.
+          riskReward: zone.riskRewardRatio ?? null,
           timestamp: Date.now(),
         });
       }
@@ -1524,7 +1527,8 @@ export class PriceEngine {
             pair: zone.pair,
             timeframe: zone.timeframe,
             direction: llmResult.direction,
-            message: `🚀 Phase 4: Trade EXECUTED for ${zone.pair} ${llmResult.direction}`,
+            message: `🚀 Phase 4: Trade EXECUTED for ${zone.pair} ${llmResult.direction} | Strategy: ${zone.strategyName || 'n/a'}`,
+            strategyName: zone.strategyName,
             timestamp: Date.now(),
           });
         }
@@ -3069,8 +3073,28 @@ If ANY check fails: setupValid=false, explain which check failed.`;
         });
 
         this.strapi.log.info(
-          `[PriceEngine] ✅ Trade EXECUTED: ${direction} ${finalSize} ${zone.pair} @ ${entryPrice} | SL: ${stopLoss} TP: ${takeProfit}`
+          `[PriceEngine] ✅ Trade EXECUTED: ${direction} ${finalSize} ${zone.pair} @ ${entryPrice} | ` +
+          `Strategy: ${zone.strategyName || 'n/a'} | RR 1:${rrMultiplier} | SL: ${stopLoss} TP: ${takeProfit}`
         );
+
+        // Engine-log ("Auto-Trader status") entry carrying the full trade context so
+        // the strategy / planned R:R / stop-loss are visible for post-trade review.
+        this.emitSocketEvent('price-engine:log', {
+          userId: zone.userId,
+          phase: 'phase4',
+          status: 'trade_executed',
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          direction,
+          strategyName: zone.strategyName,
+          riskReward: rrMultiplier,
+          stopLoss,
+          takeProfit,
+          message:
+            `🚀 ${direction} ${finalSize} ${zone.pair} | Strategy: ${zone.strategyName || 'n/a'} | ` +
+            `RR 1:${rrMultiplier} | SL ${stopLoss} | TP ${takeProfit}`,
+          timestamp: Date.now(),
+        });
 
         // Pošalji informativnu notifikaciju (bez dugmadi — PE sam odlučuje)
         this.emitSocketEvent('trade:executed', {
