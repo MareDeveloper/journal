@@ -301,8 +301,8 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
       const resistanceDistance = resistanceTP - entryPrice;
       const minTPDistance = priceRisk * rr;
       
-      if (resistanceDistance >= minTPDistance * 0.8 && resistanceDistance <= minTPDistance * 1.5) {
-        // Resistance nivo je blizu RR target-a — koristimo ga
+      if (resistanceDistance >= minTPDistance && resistanceDistance <= minTPDistance * 1.5) {
+        // Resistance nivo je na/iza RR target-a — koristimo ga
         takeProfit = resistanceTP;
         tpMethod = 'resistance_level';
       } else {
@@ -321,7 +321,7 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
       const supportDistance = entryPrice - supportTP;
       const minTPDistance = priceRisk * rr;
       
-      if (supportDistance >= minTPDistance * 0.8 && supportDistance <= minTPDistance * 1.5) {
+      if (supportDistance >= minTPDistance && supportDistance <= minTPDistance * 1.5) {
         takeProfit = supportTP;
         tpMethod = 'resistance_level';
       } else {
@@ -338,6 +338,20 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
 
   // Zaokruži TP na "lep" broj
   takeProfit = roundToNicePrice(takeProfit, direction === 'BUY' ? 'up' : 'down');
+
+  // ================================================
+  // 3b. SAFETY: nikad ne vrati TP bliži od SL distance
+  // ================================================
+  // Bez ovoga bi TP mogao da bude BLIŽI od SL-a (RR < 1:1 — npr. SL 2× veći od TP),
+  // ako strukturni nivo ili zaokruživanje pokvare cilj. Garantujemo najmanje
+  // `rr × risk` (a nikad manje od 1× risk).
+  const minAllowedTPDistance = priceRisk * Math.max(rr, 1.0);
+  if (Math.abs(takeProfit - entryPrice) < minAllowedTPDistance) {
+    takeProfit = direction === 'BUY'
+      ? entryPrice + minAllowedTPDistance
+      : entryPrice - minAllowedTPDistance;
+    takeProfit = roundToNicePrice(takeProfit, direction === 'BUY' ? 'up' : 'down');
+  }
 
   const slDistance = priceRisk;
 

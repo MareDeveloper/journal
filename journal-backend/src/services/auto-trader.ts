@@ -2114,6 +2114,9 @@ ${checklistStr}
             size: finalSize,
             stopLoss: stopLoss > 0 ? stopLoss : undefined,
             takeProfit: takeProfit > 0 ? takeProfit : undefined,
+            // Lets the executor re-anchor SL/TP to the ACTUAL fill so the realized
+            // risk and R:R match the plan even when the broker fills elsewhere.
+            expectedEntryPrice: entryPrice,
           }
         );
 
