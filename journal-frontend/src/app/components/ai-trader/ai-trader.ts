@@ -162,7 +162,9 @@ export class AiTrader implements OnInit, OnDestroy {
   // Engine logs (real-time phase progress from Price Engine)
   engineLogs: PriceEngineLogEvent[] = [];
   engineLogsCollapsed: boolean = false;
-  private readonly MAX_ENGINE_LOGS = 50;
+  private readonly MAX_ENGINE_LOGS = 500;
+  /** localStorage key so engine logs survive page changes / refresh / logout. */
+  private readonly ENGINE_LOG_STORAGE_KEY = 'ai_trader_engine_logs';
   private engineLogSub: Subscription | null = null;
 
   // AI Reasoning logs (Phase 0 & Phase 3 LLM thinking)
@@ -219,6 +221,8 @@ export class AiTrader implements OnInit, OnDestroy {
 
   ngOnInit() {
     this.isOwner = this.authService.isOwner();
+    // Restore persisted engine logs (survive page change / refresh / logout).
+    this.loadEngineLogs();
 
     // Check if user has AI Trader access (owner always has access)
     if (!this.authService.hasAiTraderAccess()) {
@@ -262,10 +266,11 @@ export class AiTrader implements OnInit, OnDestroy {
       }
 
       this.engineLogs.unshift(log);
-      // Keep only the latest entries
+      // Cap: keep only the most recent MAX_ENGINE_LOGS entries (~500 max).
       if (this.engineLogs.length > this.MAX_ENGINE_LOGS) {
-        this.engineLogs.pop();
+        this.engineLogs.length = this.MAX_ENGINE_LOGS;
       }
+      this.persistEngineLogs();
       this.cdr.detectChanges();
     });
 
@@ -1185,11 +1190,39 @@ export class AiTrader implements OnInit, OnDestroy {
   }
 
   /**
-   * Clear engine logs
+   * Persist engine logs so they survive page changes / refresh / logout.
    */
+  private persistEngineLogs(): void {
+    try {
+      localStorage.setItem(this.ENGINE_LOG_STORAGE_KEY, JSON.stringify(this.engineLogs));
+    } catch {
+      // Quota exceeded / private mode — logging is best-effort, never fatal.
+    }
+  }
+
+  /** Load persisted engine logs (bounded to MAX_ENGINE_LOGS). */
+  private loadEngineLogs(): void {
+    try {
+      const raw = localStorage.getItem(this.ENGINE_LOG_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        this.engineLogs = parsed.slice(0, this.MAX_ENGINE_LOGS);
+      }
+    } catch {
+      // Corrupt/legacy payload — ignore it.
+    }
+  }
+
   clearEngineLogs() {
     this.engineLogs = [];
     this.priceLevelLogsSeen.clear();
+    try {
+      localStorage.removeItem(this.ENGINE_LOG_STORAGE_KEY);
+    } catch {
+      // best-effort
+    }
+    this.cdr.detectChanges();
   }
 
   // =========================================

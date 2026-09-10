@@ -25,6 +25,108 @@ function mapCloseSource(source: string): string {
     return sourceMap[source] || source;
 }
 
+// ================================================
+// ALERT → TRADE METADATA ENRICHMENT
+// ================================================
+// Capital.com does not expose SL/TP once a position is closed, and the journal
+// trade does not record the strategy or the planned R:R. The AI Monitor alert
+// that generated the trade DOES carry all of it (SL/TP columns, and `reasoning`
+// containing "Strategy: X" and "RR 1:2.00"). We best-effort copy those onto the
+// journal trade so the AI review can reason about them.
+
+/** How far around the trade's entry an alert may have been created. */
+const ALERT_MATCH_WINDOW_MS = 6 * 60 * 60 * 1000; // 6h
+
+/** Normalise an instrument name/epic so alert.pair and trade.instrument_name compare equal. */
+function canonicalInstrument(name: string): string {
+    const n = String(name || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (/OILCRUDE|CRUDEOIL|USOIL|WTI/.test(n)) return 'CRUDEOIL';
+    if (/XAUUSD|GOLD/.test(n)) return 'GOLD';
+    if (/XAGUSD|SILVER/.test(n)) return 'SILVER';
+    if (/NATURALGAS|NATGAS/.test(n)) return 'NATURALGAS';
+    return n;
+}
+
+/** Extract "Strategy: X" from an alert reasoning string. */
+function parseStrategyFromReasoning(reasoning: string): string | null {
+    const m = /strategy\s*:\s*(.+)/i.exec(reasoning || '');
+    if (!m) return null;
+    const name = m[1].split('\n')[0].trim();
+    return name ? name.slice(0, 200) : null;
+}
+
+/** Extract a planned R:R like "RR 1:2.00" from an alert reasoning string. */
+function parseRRFromReasoning(reasoning: string): number | null {
+    const m = /\bRR\s*1\s*:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(reasoning || '');
+    if (!m) return null;
+    const v = parseFloat(m[1]);
+    return Number.isFinite(v) && v > 0 ? v : null;
+}
+
+/**
+ * Find the AI Monitor alert that most likely generated this trade and extract
+ * strategy / SL / TP / planned R:R from it.
+ *
+ * Matching is conservative: same user + direction + instrument, alert created
+ * within ALERT_MATCH_WINDOW_MS of the trade's entry; the closest alert wins.
+ * Returns an empty object when nothing matches. Never throws.
+ */
+async function enrichTradeFromAlert(
+    strapi: any,
+    userId: number,
+    tradeLike: { instrument_name?: string; direction?: string; entry_time?: any }
+): Promise<{ strategy_name?: string; stop_loss?: number; take_profit?: number; r_multiple?: number }> {
+    try {
+        const pair = canonicalInstrument(tradeLike.instrument_name);
+        const direction = String(tradeLike.direction || '').toUpperCase();
+        if (!pair || !direction) return {};
+
+        const entryMs = tradeLike.entry_time ? new Date(tradeLike.entry_time).getTime() : Date.now();
+
+        const alerts = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
+            where: { user: userId, direction },
+            orderBy: { createdAt: 'desc' },
+            limit: 30,
+        });
+        if (!alerts || alerts.length === 0) return {};
+
+        let best: any = null;
+        let bestDelta = Number.POSITIVE_INFINITY;
+        for (const a of alerts) {
+            if (canonicalInstrument(a.pair) !== pair) continue;
+            const createdMs = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+            const delta = Math.abs(entryMs - createdMs);
+            if (delta <= ALERT_MATCH_WINDOW_MS && delta < bestDelta) {
+                best = a;
+                bestDelta = delta;
+            }
+        }
+        if (!best) return {};
+
+        const out: { strategy_name?: string; stop_loss?: number; take_profit?: number; r_multiple?: number } = {};
+
+        const sl = parseFloat(best.stopLoss);
+        const tp = parseFloat(best.takeProfit);
+        if (Number.isFinite(sl) && sl > 0) out.stop_loss = sl;
+        if (Number.isFinite(tp) && tp > 0) out.take_profit = tp;
+
+        const strategy = parseStrategyFromReasoning(best.reasoning);
+        if (strategy) out.strategy_name = strategy;
+
+        const rr = parseRRFromReasoning(best.reasoning);
+        if (rr) out.r_multiple = rr;
+
+        strapi.log.info(
+            `[Sync] 🔗 Matched trade (${tradeLike.instrument_name}) to alert #${best.id} ` +
+            `→ strategy="${out.strategy_name || '-'}", SL=${out.stop_loss ?? '-'}, TP=${out.take_profit ?? '-'}, RR=${out.r_multiple ?? '-'}`
+        );
+        return out;
+    } catch (err: any) {
+        strapi.log.warn(`[Sync] Alert enrichment skipped: ${err?.message}`);
+        return {};
+    }
+}
+
 /**
  * Best-effort extraction of a position's SL/TP from a Capital.com activity
  * `details` object.
@@ -416,6 +518,25 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     }
                 }
 
+                // Best-effort: fill strategy / planned R:R / SL / TP from the alert
+                // that generated this trade, when the journal trade lacks them.
+                const alertMeta = await enrichTradeFromAlert(strapi, user.id, {
+                    ...matchedLocalTrade,
+                    ...tradeUpdateData,
+                });
+                if (alertMeta.strategy_name && !matchedLocalTrade.strategy_name) {
+                    tradeUpdateData.strategy_name = alertMeta.strategy_name;
+                }
+                if (alertMeta.stop_loss != null && !matchedLocalTrade.stop_loss) {
+                    tradeUpdateData.stop_loss = alertMeta.stop_loss;
+                }
+                if (alertMeta.take_profit != null && !matchedLocalTrade.take_profit) {
+                    tradeUpdateData.take_profit = alertMeta.take_profit;
+                }
+                if (alertMeta.r_multiple != null && !matchedLocalTrade.r_multiple) {
+                    tradeUpdateData.r_multiple = alertMeta.r_multiple;
+                }
+
                 // Do the UPDATE
                 await strapi.db.query('api::trade.trade').update({
                     where: { id: matchedLocalTrade.id },
@@ -623,6 +744,10 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             } catch (snapErr) {
                 // Trade Manager nije dostupan — preskoči snapshot (soft-degrade).
             }
+
+            // Best-effort: copy strategy / planned R:R / SL / TP from the alert that
+            // generated this trade so the AI review can reason about them.
+            Object.assign(tradeData, await enrichTradeFromAlert(strapi, user.id, tradeData));
 
             const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
             strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);

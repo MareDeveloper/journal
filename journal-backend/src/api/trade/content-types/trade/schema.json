@@ -133,6 +133,18 @@
     "strategy_name": {
       "type": "string"
     },
+    "stop_loss": {
+      "type": "float",
+      "description": "Stop-loss price level the position had (best-effort: set at execution time or backfilled from the AI Monitor alert). Capital.com does not expose SL/TP after a trade closes."
+    },
+    "take_profit": {
+      "type": "float",
+      "description": "Take-profit price level the position had (best-effort). See stop_loss."
+    },
+    "r_multiple": {
+      "type": "float",
+      "description": "Planned Risk:Reward ratio of the trade (e.g. 2.0 = 1:2), best-effort backfilled from the alert/reasoning."
+    },
     "setup_snapshot": {
       "type": "json",
       "default": null,

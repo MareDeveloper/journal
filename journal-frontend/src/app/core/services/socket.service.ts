@@ -66,6 +66,14 @@ export interface PriceEngineLogEvent {
   direction?: string | null;
   confidence?: number;
   reasoning?: string;
+  /** Strategy that generated this trade (shown for post-trade review). */
+  strategyName?: string;
+  /** Planned Risk:Reward ratio (e.g. 2 = 1:2). */
+  riskReward?: number;
+  /** Stop-loss price level used. */
+  stopLoss?: number;
+  /** Take-profit price level used. */
+  takeProfit?: number;
   remainingSec?: number;
   isInZone?: boolean;
   error?: string;
@@ -95,6 +103,8 @@ export interface AiReasoningEvent {
   entryZoneMax?: number;
   stopLoss?: number;
   takeProfit?: number;
+  /** Planned Risk:Reward ratio (manual strategy RR, when set). */
+  riskReward?: number;
 }
 
 export interface ThinkingStep {
