@@ -120,7 +120,7 @@
                   <p>Analyzing trade with Gemini AI...</p>
               </div>
 
-              <div *ngIf="aiReviewResult && !analyzing" class="ai-review-result-content">{{ aiReviewResult }}</div>
+              <div *ngIf="aiReviewResult && !analyzing" class="ai-review-result">{{ aiReviewResult }}</div>
           </div>
       </div> 
 
@@ -146,6 +146,14 @@
                   <div class="detail-row">
                       <span class="label">Exit</span>
                       <span class="value">{{ tradeService.getTradeData(tradeData, 'exit_price') | currency:'USD':'symbol':'1.2-5'}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="tradeService.getTradeData(tradeData, 'stop_loss')">
+                      <span class="label">Stop Loss</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'stop_loss') | currency:'USD':'symbol':'1.2-5'}}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="tradeService.getTradeData(tradeData, 'take_profit')">
+                      <span class="label">Take Profit</span>
+                      <span class="value">{{ tradeService.getTradeData(tradeData, 'take_profit') | currency:'USD':'symbol':'1.2-5'}}</span>
                   </div>
                   <div class="detail-row">
                       <span class="label">Size</span>

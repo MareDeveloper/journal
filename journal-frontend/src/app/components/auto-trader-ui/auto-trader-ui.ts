@@ -374,6 +374,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       case 'heartbeat': return 'fa-heart-pulse';
       case 'market_closed': return 'fa-moon';
       case 'daily_limit': return 'fa-ban';
+      case 'circuit_breaker': return 'fa-shield-halved';
       default: return 'fa-circle';
     }
   }
@@ -386,6 +387,10 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
     if (log.status === 'node_gray_zone') return 'fa-arrows-turn-to-dots';
     if (log.status === 'watching') return 'fa-eye';
+    if (log.status === 'activated') return 'fa-triangle-exclamation';
+    if (log.status === 'spread_warning') return 'fa-triangle-exclamation';
+    if (log.status === 'reset') return 'fa-circle-check';
+    if (log.status === 'skipped_spread') return 'fa-circle-xmark';
     return 'fa-circle';
   }
 
@@ -398,6 +403,9 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     if (log.status === 'node_gray_zone') return 'log-pending';
     if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
     if (log.status === 'watching') return 'log-info';
+    if (log.status === 'activated' || log.status === 'spread_warning') return 'log-warning';
+    if (log.status === 'reset') return 'log-success';
+    if (log.status === 'skipped_spread') return 'log-fail';
     return 'log-info';
   }
 

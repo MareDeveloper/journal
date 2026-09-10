@@ -189,6 +189,8 @@ export default ({ strapi }) => ({
             instrument_name: pair,
             direction,
             entry_price: entryPrice || 0,
+            stop_loss: stopLoss ?? null,
+            take_profit: takeProfit ?? null,
             lot_size: actualSize,
             entry_time: new Date(),
             status_type: 'open',

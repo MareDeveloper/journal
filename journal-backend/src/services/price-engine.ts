@@ -149,6 +149,13 @@ export class PriceEngine {
   /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
   public circuitBreaker: SpreadCircuitBreaker | null = null;
 
+  /** Throttle za "spread widening" engine-log poruke (po epic-u) */
+  private spreadWarnLoggedAt: Map<string, number> = new Map();
+  /** Throttle za "tick dropped by breaker" debug log (po epic-u) */
+  private spreadDropLoggedAt: Map<string, number> = new Map();
+  /** Ratio iznad kog logujemo "spread widening" (ispod triggerRatio=3.0) */
+  private readonly SPREAD_WATCH_RATIO = 2.0;
+
   /** Da li je poll ciklus trenutno u toku — sprečava preklapanje */
   private isPollingInProgress: boolean = false;
 
@@ -786,9 +793,42 @@ export class PriceEngine {
     // Ako je breaker aktivan za ovaj epic, tick se tiho ispušta.
     // Breaker ažuriramo sa svakim tick-om da baseline ne bi stagnirao.
     if (this.circuitBreaker) {
-      this.circuitBreaker.update(tick.epic, tick.bid, tick.ask);
-      if (this.circuitBreaker.isCircuitBroken(tick.epic)) {
+      const spreadStatus = this.circuitBreaker.update(tick.epic, tick.bid, tick.ask);
+
+      if (spreadStatus.isBroken) {
+        // Previously SILENT — make the dropped-tick visible (throttled) so it's
+        // obvious the guard is working rather than a mystery.
+        const lastDrop = this.spreadDropLoggedAt.get(tick.epic) || 0;
+        if (Date.now() - lastDrop > 5000) {
+          this.spreadDropLoggedAt.set(tick.epic, Date.now());
+          this.strapi.log.debug(
+            `[PriceEngine] 🔒 SpreadBreaker ACTIVE for ${tick.epic}: ` +
+            `spread=${spreadStatus.currentSpread.toFixed(5)} baseline=${spreadStatus.baselineSpread.toFixed(5)} ` +
+            `(${spreadStatus.ratio.toFixed(1)}×) — tick dropped`
+          );
+        }
         return; // Tick se tiho ispušta
+      }
+
+      // Surface "spread widening" NEAR-MISSES on the engine log so the guard's
+      // activity is visible even before it trips (throttled to once / 60s per epic).
+      if (spreadStatus.ratio >= this.SPREAD_WATCH_RATIO) {
+        const lastWarn = this.spreadWarnLoggedAt.get(tick.epic) || 0;
+        if (Date.now() - lastWarn > 60_000) {
+          this.spreadWarnLoggedAt.set(tick.epic, Date.now());
+          this.strapi.log.info(
+            `[PriceEngine] ⚠️ Spread widening for ${tick.epic}: ${spreadStatus.ratio.toFixed(1)}× baseline ` +
+            `(watch≥${this.SPREAD_WATCH_RATIO}×, trip≥3.0×)`
+          );
+          this.emitSocketEvent('price-engine:log', {
+            userId: 0,
+            phase: 'circuit_breaker',
+            status: 'spread_warning',
+            pair: tick.epic,
+            message: `⚠️ Spread widening for ${tick.epic}: ${spreadStatus.ratio.toFixed(1)}× baseline`,
+            timestamp: Date.now(),
+          });
+        }
       }
     }
     // ================================================

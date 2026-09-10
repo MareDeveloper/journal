@@ -5,6 +5,8 @@ export interface Trade {
   external_id: string;
   entry_price: number;
   exit_price: number;
+  stop_loss?: number;
+  take_profit?: number;
   lot_size: number;
   entry_time: string;
   exit_time: string;

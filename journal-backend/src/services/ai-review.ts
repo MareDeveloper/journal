@@ -95,6 +95,44 @@ function mapPairToEpic(pair: string): string {
 }
 
 /**
+ * Convert a (possibly) HTML-formatted string coming back from the LLM into clean
+ * PLAIN TEXT.
+ *
+ * The journal renders these fields as plain text (a <textarea> for
+ * lessons_learned / mistakes, and interpolation for ai_review), NOT as HTML — so
+ * any tags the model emits would otherwise be shown literally to the user
+ * (e.g. "<p>...</p><ul><li>...</li></ul>"). This both normalises new data and
+ * keeps the stored values clean.
+ */
+export function stripHtmlToText(input: string | null | undefined): string {
+  if (!input) return '';
+  let text = String(input);
+
+  // Preserve block/list structure as newlines / bullets BEFORE stripping tags.
+  text = text.replace(/<\s*br\s*\/?\s*>/gi, '\n');
+  text = text.replace(/<\s*(p|div|ul|ol|h[1-6])\b[^>]*>/gi, '\n');
+  text = text.replace(/<\s*\/\s*(p|div|ul|ol|h[1-6])\s*>/gi, '\n');
+  text = text.replace(/<\s*li[^>]*>/gi, '- ');
+  text = text.replace(/<\s*\/\s*li\s*>/gi, '\n');
+
+  // Drop every remaining tag.
+  text = text.replace(/<\/?[^>]+>/g, '');
+
+  // Decode the few entities the model commonly emits.
+  text = text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
+
+  // Tidy whitespace: no trailing spaces, collapse 3+ blank lines to 2.
+  text = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return text.trim();
+}
+
+/**
  * Build a text summary of the trade for the LLM prompt.
  */
 function buildTradeSummary(trade: any): string {
@@ -110,12 +148,28 @@ function buildTradeSummary(trade: any): string {
   const strategyName = trade.strategy_name || 'Not specified';
   const riskRR = trade.r_multiple ? `1:${trade.r_multiple}` : 'N/A';
 
+  // SL/TP — prefer the dedicated columns, then fall back to the setup snapshot
+  // captured when the position was opened. "Not provided" means the level is
+  // simply unknown to us (Capital.com does not expose SL/TP after a trade
+  // closes), NOT that the trade had no SL/TP.
+  const snapshot = trade.setup_snapshot || {};
+  const stopLoss = trade.stop_loss ?? snapshot.stopLoss ?? snapshot.stop_loss ?? null;
+  const takeProfit = trade.take_profit ?? snapshot.takeProfit ?? snapshot.take_profit ?? null;
+  const slText = stopLoss !== null && stopLoss !== undefined && stopLoss !== ''
+    ? String(stopLoss)
+    : 'Not provided';
+  const tpText = takeProfit !== null && takeProfit !== undefined && takeProfit !== ''
+    ? String(takeProfit)
+    : 'Not provided';
+
   let summary = `
 ## TRADE DETAILS
 - **Pair:** ${pair}
 - **Direction:** ${direction}
 - **Entry Price:** ${entryPrice}
 - **Exit Price:** ${exitPrice}
+- **Stop Loss (SL):** ${slText}
+- **Take Profit (TP):** ${tpText}
 - **Lot Size:** ${lotSize}
 - **Entry Time:** ${entryTime}
 - **Exit Time:** ${exitTime}
@@ -141,13 +195,22 @@ function buildReviewPrompt(
 
 Your task is to review this trade and provide:
 
-1. **Lessons Learned** — What can the trader learn from this trade? Was the strategy followed? What went well? What could be improved? (2-3 paragraphs of rich text with HTML formatting like <strong>, <ul>, <li>)
+1. **Lessons Learned** — What can the trader learn from this trade? Was the strategy followed? What went well? What could be improved? (2-3 short paragraphs of PLAIN TEXT — no HTML)
 
 2. **Mistakes** — List specific mistakes that were made during this trade. If no mistakes were made (perfect trade), write "No significant mistakes. Strategy was followed correctly." Be specific. Use plain text, comma-separated.
 
 3. **AI Review Summary** — A brief 1-2 sentence summary evaluating overall execution quality.
 
 ${tradeSummary}
+
+## TRADE LEVELS (SL/TP) — IMPORTANT
+The Stop Loss (SL) and Take Profit (TP) fields above may read "Not provided". That
+means the level is simply UNKNOWN to you — it does NOT mean the trade had no stop
+loss or take profit.
+- If SL and/or TP are "Not provided", DO NOT state or imply that the trade had no
+  stop loss or take profit, and do not speculate about whether they were set.
+- You MAY still describe how price behaved (e.g. "price moved against the position"),
+  but do not make claims about SL/TP placement you were not given.
 
 ## PRICE ACTION ANALYSIS
 Below are the candlestick data for this pair around the time of the trade. Analyze:
@@ -180,13 +243,14 @@ Respond with ONLY valid JSON. No markdown blocks. Start with the brace.
 The JSON must contain ONLY these fields:
 
 {
-  "lessonsLearned": "HTML-formatted lessons learned text with <strong>, <ul>, <li> tags...",
+  "lessonsLearned": "Plain-text lessons learned (2-3 short paragraphs). Use line breaks between paragraphs and '- ' to start list items. NO HTML tags.",
   "mistakes": "Comma-separated list of specific mistakes. 'No significant mistakes.' if none.",
   "aiReviewSummary": "Brief 1-2 sentence summary."
 }
 
 IMPORTANT:
-- lessonsLearned must use HTML formatting: <strong>bold</strong>, <ul><li>items</li></ul>
+- Output PLAIN TEXT only. Do NOT use any HTML tags (no <p>, <strong>, <ul>, <li>, <br>, <em>, etc.).
+- Use a blank line between paragraphs and "- " (dash + space) for bullet lists.
 - mistakes must be plain text, comma-separated
 - aiReviewSummary is plain text, 1-2 sentences
 - Be honest and constructive. This is for learning, not judgment.
@@ -250,10 +314,12 @@ You ALWAYS respond with valid JSON only. No markdown, no explanation outside the
     cleanText = cleanText.trim();
 
     const parsed = JSON.parse(cleanText);
+    // Defensive: strip any HTML the model may still emit despite instructions,
+    // so the plain-text fields never contain raw tags.
     return {
-      lessonsLearned: parsed.lessonsLearned || '',
-      mistakes: parsed.mistakes || '',
-      aiReviewSummary: parsed.aiReviewSummary || '',
+      lessonsLearned: stripHtmlToText(parsed.lessonsLearned || ''),
+      mistakes: stripHtmlToText(parsed.mistakes || ''),
+      aiReviewSummary: stripHtmlToText(parsed.aiReviewSummary || ''),
     };
   } catch (err) {
     strapi.log.warn(`[AI Review] Failed to parse LLM response as JSON. Raw response: ${responseText.substring(0, 200)}`);

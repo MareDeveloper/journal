@@ -89,6 +89,27 @@ function scheduleAutoExecute(
         return;
       }
 
+      // News Guard — never auto-execute into a high-impact news window.
+      // Mirrors the Price Engine / Auto-Trader gate. On block, the alert is left
+      // pending (with a refreshed publishedAt so the recovery loop doesn't retry
+      // it immediately) so the user can still execute it manually.
+      try {
+        const { getNewsGuardVerdict } = await import('../../../services/news-filter.js');
+        const verdict = await getNewsGuardVerdict(strapi, userId, pair);
+        if (verdict.hasHighImpact) {
+          const events = verdict.blockingEvents.map((e: any) => `${e.country} ${e.event}`).join(', ');
+          strapi.log.warn(`[AI Monitor] 🗞️ Auto-execute BLOCKED by News Guard for alert #${alertId}: ${events}`);
+          await strapi.db.query('api::ai-monitor.ai-monitor').update({
+            where: { id: alertId },
+            data: { status: 'pending_review', publishedAt: new Date() },
+          });
+          return;
+        }
+      } catch (newsErr: any) {
+        // News filter unavailable → soft-degrade, proceed (consistent with PE/AutoTrader).
+        strapi.log.warn(`[AI Monitor] News Guard check skipped: ${newsErr?.message}`);
+      }
+
       strapi.log.info(`[AI Monitor] 🚀 Auto-executing trade for alert #${alertId}: ${direction} ${pair}`);
 
       // 2. Mark the alert as executed
@@ -214,6 +235,8 @@ function scheduleAutoExecute(
               instrument_name: pair,
               direction,
               entry_price: entryPrice,
+              stop_loss: parsedSL > 0 ? parsedSL : null,
+              take_profit: parsedTP > 0 ? parsedTP : null,
               lot_size: size,
               entry_time: new Date(),
               status_type: 'open',
@@ -242,6 +265,8 @@ function scheduleAutoExecute(
                   instrument_name: pair,
                   direction,
                   entry_price: entryPrice,
+                  stop_loss: parsedSL > 0 ? parsedSL : null,
+                  take_profit: parsedTP > 0 ? parsedTP : null,
                   lot_size: size,
                   entry_time: new Date(),
                   status_type: 'open',

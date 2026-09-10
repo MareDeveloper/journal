@@ -777,8 +777,10 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
     >;
     setup_snapshot: Schema.Attribute.JSON;
     status_type: Schema.Attribute.String;
+    stop_loss: Schema.Attribute.Float;
     strategy_name: Schema.Attribute.String;
     tags: Schema.Attribute.Relation<'manyToMany', 'api::tag.tag'>;
+    take_profit: Schema.Attribute.Float;
     updatedAt: Schema.Attribute.DateTime;
     updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
       Schema.Attribute.Private;

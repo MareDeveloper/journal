@@ -11,6 +11,35 @@ import { BehaviorSubject, Subject, of } from 'rxjs';
 import { switchMap, catchError, tap, takeUntil } from 'rxjs/operators';
 import { environment } from '../../../../environments/environment';
 
+/**
+ * Convert a (possibly) HTML-formatted string into clean PLAIN TEXT.
+ *
+ * The "Lessons learned", "Mistakes" and "AI Review" values are shown in plain
+ * <textarea> / interpolation (not rendered as HTML), so any tags would appear
+ * literally (e.g. "<p>...</p><ul><li>...</li></ul>"). Older AI-generated reviews
+ * were stored with HTML, so we normalise on display as well as at the source.
+ * Mirrors `stripHtmlToText()` in journal-backend/src/services/ai-review.ts.
+ */
+function stripHtmlToText(input: string | null | undefined): string {
+  if (!input) return '';
+  let text = String(input);
+  text = text.replace(/<\s*br\s*\/?\s*>/gi, '\n');
+  text = text.replace(/<\s*(p|div|ul|ol|h[1-6])\b[^>]*>/gi, '\n');
+  text = text.replace(/<\s*\/\s*(p|div|ul|ol|h[1-6])\s*>/gi, '\n');
+  text = text.replace(/<\s*li[^>]*>/gi, '- ');
+  text = text.replace(/<\s*\/\s*li\s*>/gi, '\n');
+  text = text.replace(/<\/?[^>]+>/g, '');
+  text = text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
+  text = text.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return text.trim();
+}
+
 @Component({
   selector: 'app-trade-detail',
   standalone: true,
@@ -147,9 +176,10 @@ export class TradeDetail implements OnInit, OnDestroy {
       // Učitavamo sve dostupne tagove korisnika
       this.loadAllTags();
 
-      this.lessonsLearned = this.tradeService.getTradeData(data, 'lessons_learned') || '';
-      this.mistakes = this.tradeService.getTradeData(data, 'mistakes') || '';
-      this.aiReviewResult = this.tradeService.getTradeData(data, 'ai_review') || null;
+      this.lessonsLearned = stripHtmlToText(this.tradeService.getTradeData(data, 'lessons_learned')) || '';
+      this.mistakes = stripHtmlToText(this.tradeService.getTradeData(data, 'mistakes')) || '';
+      const aiReviewRaw = this.tradeService.getTradeData(data, 'ai_review') || null;
+      this.aiReviewResult = aiReviewRaw ? stripHtmlToText(aiReviewRaw) : null;
       this.currency = this.tradeService.getTradeData(data, 'currency') || 'CNA';
       this.profit = this.tradeService.getTradeData(data, 'profit_loss') ?? null;
       

@@ -1087,6 +1087,7 @@ export class AiTrader implements OnInit, OnDestroy {
       case 'phase4': return 'fa-rocket';
       case 'session': return 'fa-user-check';
       case 'cooldown': return 'fa-hourglass-half';
+      case 'circuit_breaker': return 'fa-shield-halved';
       default: return 'fa-circle';
     }
   }
@@ -1102,6 +1103,10 @@ export class AiTrader implements OnInit, OnDestroy {
     if (failStatuses.includes(log.status)) return 'fa-circle-xmark';
     if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
     if (log.status === 'node_gray_zone') return 'fa-arrows-turn-to-dots';
+    if (log.status === 'activated') return 'fa-triangle-exclamation';
+    if (log.status === 'spread_warning') return 'fa-triangle-exclamation';
+    if (log.status === 'reset') return 'fa-circle-check';
+    if (log.status === 'skipped_spread') return 'fa-circle-xmark';
     return 'fa-circle';
   }
 
@@ -1117,6 +1122,9 @@ export class AiTrader implements OnInit, OnDestroy {
     if (log.status === 'llm_calling') return 'log-pending';
     if (log.status === 'node_gray_zone') return 'log-pending';
     if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
+    if (log.status === 'activated' || log.status === 'spread_warning') return 'log-warning';
+    if (log.status === 'reset') return 'log-success';
+    if (log.status === 'skipped_spread') return 'log-fail';
     return 'log-info';
   }
 

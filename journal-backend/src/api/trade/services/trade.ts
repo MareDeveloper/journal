@@ -26,6 +26,25 @@ function mapCloseSource(source: string): string {
 }
 
 /**
+ * Best-effort extraction of a position's SL/TP from a Capital.com activity
+ * `details` object.
+ *
+ * NOTE: Capital.com does not reliably expose stop-loss / take-profit levels for
+ * CLOSED positions (they are present while a position is open, and on order
+ * creation). So callers must treat the result as optional — a `null` simply
+ * means the level was not available, NOT that the trade had no SL/TP.
+ */
+function extractActivitySlTp(details: any): { stopLoss: number | null; takeProfit: number | null } {
+    if (!details) return { stopLoss: null, takeProfit: null };
+    const sl = details.stopLevel ?? details.stop_loss ?? null;
+    const tp = details.profitLevel ?? details.take_profit ?? null;
+    return {
+        stopLoss: typeof sl === 'number' && sl > 0 ? sl : null,
+        takeProfit: typeof tp === 'number' && tp > 0 ? tp : null,
+    };
+}
+
+/**
  * Get an authenticated API client using the shared auth module.
  * This reuses the existing auth cache (8h TTL) instead of authenticating
  * fresh on every sync cycle, reducing API calls and avoiding rate limits.
@@ -344,6 +363,15 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                         if (closeActivity.source) {
                             tradeUpdateData.close_reason = mapCloseSource(closeActivity.source);
                         }
+
+                        // Best-effort: capture SL/TP from the open activity if available.
+                        const openSlTp = extractActivitySlTp(openActivity.details);
+                        if (openSlTp.stopLoss != null && !matchedLocalTrade.stop_loss) {
+                            tradeUpdateData.stop_loss = openSlTp.stopLoss;
+                        }
+                        if (openSlTp.takeProfit != null && !matchedLocalTrade.take_profit) {
+                            tradeUpdateData.take_profit = openSlTp.takeProfit;
+                        }
                     } else if (closeActivities.length === 1) {
                         const activity = closeActivities[0];
                         tradeUpdateData.exit_price = activity.details.level;
@@ -354,6 +382,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                         }
                         if (activity.source) {
                             tradeUpdateData.close_reason = mapCloseSource(activity.source);
+                        }
+                        // Best-effort SL/TP capture (may be absent for closed positions).
+                        const singleSlTp = extractActivitySlTp(activity.details);
+                        if (singleSlTp.stopLoss != null && !matchedLocalTrade.stop_loss) {
+                            tradeUpdateData.stop_loss = singleSlTp.stopLoss;
+                        }
+                        if (singleSlTp.takeProfit != null && !matchedLocalTrade.take_profit) {
+                            tradeUpdateData.take_profit = singleSlTp.takeProfit;
                         }
                     }
                 } catch (err) {
@@ -522,6 +558,11 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     tradeData.lot_size = openActivity.details.size;
                     tradeData.direction = openActivity.details.direction;
 
+                    // Best-effort: capture SL/TP from the open activity if available.
+                    const openSlTp = extractActivitySlTp(openActivity.details);
+                    if (openSlTp.stopLoss != null) tradeData.stop_loss = openSlTp.stopLoss;
+                    if (openSlTp.takeProfit != null) tradeData.take_profit = openSlTp.takeProfit;
+
                     if (closeActivity.source) {
                         closeReason = mapCloseSource(closeActivity.source);
                     }
@@ -531,6 +572,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     tradeData.exit_price = closeActivity.details.level;
                     tradeData.lot_size = closeActivity.details.size;
                     tradeData.direction = closeActivity.details.direction;
+
+                    // Best-effort SL/TP capture (may be absent for closed positions).
+                    const singleSlTp = extractActivitySlTp(closeActivity.details);
+                    if (singleSlTp.stopLoss != null) tradeData.stop_loss = singleSlTp.stopLoss;
+                    if (singleSlTp.takeProfit != null) tradeData.take_profit = singleSlTp.takeProfit;
+
                     const closeDate = parseDate(closeActivity.dateUTC || closeActivity.date);
                     tradeData.exit_time = closeDate;
                     // Use NOW for entry_time so today's filter works correctly.
@@ -564,6 +611,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 const snapshot = getSetupSnapshot(user.id, trans.dealId);
                 if (snapshot) {
                     tradeData.setup_snapshot = snapshot;
+                    // Also lift SL/TP into the dedicated columns when we don't have
+                    // them yet (the snapshot carries them for bot-generated trades).
+                    if (snapshot.stopLoss != null && tradeData.stop_loss == null) {
+                        tradeData.stop_loss = snapshot.stopLoss;
+                    }
+                    if (snapshot.takeProfit != null && tradeData.take_profit == null) {
+                        tradeData.take_profit = snapshot.takeProfit;
+                    }
                 }
             } catch (snapErr) {
                 // Trade Manager nije dostupan — preskoči snapshot (soft-degrade).
