@@ -265,6 +265,33 @@
                     </div>
                 </div>
 
+                <div class="setting-divider"></div>
+
+                <h3 class="subsection-title">News Guard</h3>
+                <p class="section-desc">Block new automated entries around high-impact economic news (e.g. FOMC, NFP, CPI). Applies to the Price Engine, Auto-Trader and AI Monitor auto-execution.</p>
+
+                <div class="setting-group">
+                    <div class="setting-row">
+                        <div class="setting-info">
+                            <p class="setting-label">Enable News Guard</p>
+                            <p class="setting-desc">When ON: entries are skipped while a high-impact event is within &plusmn;30 minutes of the entry time.<br>When OFF: news is ignored.</p>
+                        </div>
+                        <label class="toggle-switch">
+                            <input type="checkbox" [(ngModel)]="newsGuardEnabled">
+                            <span class="slider"></span>
+                        </label>
+                    </div>
+
+                    <div class="input-row" *ngIf="newsGuardEnabled">
+                        <label>Event filter (optional)</label>
+                        <input type="text" [(ngModel)]="newsGuardEventsText" class="settings-input" placeholder="e.g. FOMC, NFP, CPI">
+                        <p class="input-hint">Comma-separated keywords to block around (e.g. FOMC, NFP, CPI). Leave empty to block around <strong>all</strong> high-impact events.</p>
+                        <p class="setting-warning" *ngIf="!newsGuardConfigured">
+                            ⚠ News provider is not configured on the server (FINNHUB_API_KEY missing) — the guard cannot fetch events and will not block any trade.
+                        </p>
+                    </div>
+                </div>
+
                 <!-- ======================================================================
                      Learning Engine trading settings (Validated-entry only mode) — ISKLJUCENO.
                      Learning Engine je trenutno iskljucen, pa ovaj sekcija nije prikazana.

@@ -1,4 +1,28 @@
 import { encrypt } from '../../../utils/encryption';
+import { isNewsProviderConfigured } from '../../../services/news-filter';
+
+/**
+ * Normalize an incoming `news_guard_events` value (array | JSON-encoded array |
+ * comma-separated string) into an uppercase string array. Never throws.
+ */
+function normalizeEventList(raw: any): string[] {
+  if (raw === null || raw === undefined) return [];
+  let list: any[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      list = Array.isArray(parsed) ? parsed : String(parsed).split(',');
+    } catch {
+      // Not JSON → treat as a comma-separated list.
+      list = trimmed.split(',');
+    }
+  }
+  return list.map((e) => String(e).trim().toUpperCase()).filter(Boolean);
+}
 
 /**
  * Helper: fetch all users and return safe data
@@ -118,6 +142,8 @@ export default {
         hasApiKey: !!dbUser.ai_api_key,
         hasAiApiKey: !!dbUser.ai_api_key,
         hasCapitalCredentials: dbUser.trading_provider === 'Capital' && !!dbUser.api_key && !!dbUser.api_identifier && !!dbUser.api_password,
+        /** Whether the server has a news provider key configured (News Guard can only work if true). */
+        newsGuardConfigured: isNewsProviderConfigured(),
         isOwner,
         hasAiTraderAccess,
         hasAutoTradeAccess,
@@ -160,10 +186,8 @@ export default {
     if (partial_tp_default !== undefined) updateData.partial_tp_default = !!partial_tp_default;
     if (news_guard_enabled !== undefined) updateData.news_guard_enabled = !!news_guard_enabled;
     if (news_guard_events !== undefined) {
-      // JSON array moze doci kao niz ili kao JSON string — osiguraj da je array.
-      updateData.news_guard_events = Array.isArray(news_guard_events)
-        ? news_guard_events.map((e: any) => String(e).toUpperCase())
-        : Array.isArray(JSON.parse(String(news_guard_events))) ? JSON.parse(String(news_guard_events)) : [];
+      // Accept an array, a JSON-encoded array, or a comma-separated string.
+      updateData.news_guard_events = normalizeEventList(news_guard_events);
     }
     if (validated_entry_mode !== undefined) updateData.validated_entry_mode = !!validated_entry_mode;
 

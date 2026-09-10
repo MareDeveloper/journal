@@ -130,6 +130,8 @@ export class AutoTrader {
   private circuitBreaker: SpreadCircuitBreaker | null = null;
   /** Da li je spread breaker upravo aktivirao (za logovanje bez dupliranja) */
   private lastBrokenLogged: Map<string, number> = new Map();
+  /** Throttle za "skipped due to spread breaker" engine-log poruke (po epic-u) */
+  private lastSpreadSkipLogged: Map<string, number> = new Map();
 
   /** 
    * Keš zona za intra-candle touch detection.
@@ -565,9 +567,24 @@ export class AutoTrader {
     //
     // Ako je breaker aktivan za ovaj epic, preskačemo proveru setup-a.
     if (this.circuitBreaker && this.circuitBreaker.isCircuitBroken(config.epic)) {
-      this.strapi.log.debug(
-        `[AutoTrader] SpreadBreaker ACTIVE for ${config.epic}, skipping checkSetup`
-      );
+      // Visible now (it used to be log.debug, which is suppressed at the default
+      // info level) + surfaced on the engine log. Throttled to once / 30s per epic.
+      const lastSkip = this.lastSpreadSkipLogged.get(config.epic) || 0;
+      if (Date.now() - lastSkip > 30_000) {
+        this.lastSpreadSkipLogged.set(config.epic, Date.now());
+        this.strapi.log.info(
+          `[AutoTrader] 🔒 SpreadBreaker ACTIVE for ${config.epic}, skipping checkSetup`
+        );
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'circuit_breaker',
+          status: 'skipped_spread',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `🔒 Skipped ${config.pair}: spread circuit breaker active (abnormal spread)`,
+          timestamp: Date.now(),
+        });
+      }
       return;
     }
     // ================================================

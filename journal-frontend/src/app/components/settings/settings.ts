@@ -61,6 +61,14 @@ export class Settings implements OnInit {
   /** Whether the current user can see/use Learning Engine settings — ISKLJUCENO (uvek false) */
   showLearningTradingSettings: boolean = false;
 
+  // News Guard
+  /** Block automated entries (PE / Auto-Trader / AI Monitor) around high-impact economic news */
+  newsGuardEnabled: boolean = false;
+  /** Comma-separated high-impact event filter (e.g. "FOMC, NFP, CPI"). Empty = all high-impact events. */
+  newsGuardEventsText: string = '';
+  /** Whether the server has a news provider (Finnhub) key configured. */
+  newsGuardConfigured: boolean = true;
+
   // AI Monitor Settings
   monitorSettings: MonitorSettings = {
     enabled: false,
@@ -198,6 +206,15 @@ export class Settings implements OnInit {
         }
         if (user.validated_entry_mode !== undefined) {
           this.validatedEntryMode = user.validated_entry_mode;
+        }
+        if (user.news_guard_enabled !== undefined) {
+          this.newsGuardEnabled = user.news_guard_enabled;
+        }
+        if (user.news_guard_events !== undefined) {
+          this.newsGuardEventsText = this.normalizeEventList(user.news_guard_events).join(', ');
+        }
+        if (user.newsGuardConfigured !== undefined) {
+          this.newsGuardConfigured = user.newsGuardConfigured;
         }
         this.hasAutoTradeAccess = user.hasAutoTradeAccess || false;
         // Learning Engine trading settings su iskljuceni — kontrolisemo da ostane
@@ -537,6 +554,30 @@ export class Settings implements OnInit {
     });
   }
 
+  /**
+   * Normalize a news-guard event list into an uppercase string array.
+   * Accepts a value from the server (array | JSON-encoded array | comma-separated
+   * string) or the raw text from the input field. Never throws.
+   */
+  private normalizeEventList(raw: any): string[] {
+    if (raw === null || raw === undefined) return [];
+    let list: any[] = [];
+    if (Array.isArray(raw)) {
+      list = raw;
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return [];
+      try {
+        const parsed = JSON.parse(trimmed);
+        list = Array.isArray(parsed) ? parsed : String(parsed).split(',');
+      } catch {
+        // Not JSON → treat as a comma-separated list.
+        list = trimmed.split(',');
+      }
+    }
+    return list.map((e) => String(e).trim().toUpperCase()).filter(Boolean);
+  }
+
   saveTradingSettings() {
     this.saveTradingStatus = 'saving';
     this.cdr.detectChanges();
@@ -548,6 +589,9 @@ export class Settings implements OnInit {
       ai_trader_environment: this.traderEnvironment,
       ai_monitor_auto_execute: this.monitorSettings.autoExecute,
       auto_trade_runs_logged_out: this.autoTraderRunsLoggedOut,
+      // News Guard (high-impact economic news filter)
+      news_guard_enabled: this.newsGuardEnabled,
+      news_guard_events: this.normalizeEventList(this.newsGuardEventsText),
       // Learning Engine (validated_entry_mode) se vise ne salje — iskljucen.
       // validated_entry_mode: this.validatedEntryMode,
     };

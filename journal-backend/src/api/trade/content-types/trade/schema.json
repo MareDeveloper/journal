@@ -21,6 +21,14 @@
     "exit_price": {
       "type": "float"
     },
+    "stop_loss": {
+      "type": "float",
+      "description": "Stop-loss price level the position had (when known — set at execution time or captured from the setup snapshot). Capital.com does not expose SL/TP after a trade closes."
+    },
+    "take_profit": {
+      "type": "float",
+      "description": "Take-profit price level the position had (when known). See stop_loss."
+    },
     "lot_size": {
       "type": "float"
     },
