@@ -215,6 +215,7 @@ function scheduleAutoExecute(
         size,
         stopLoss: parsedSL > 0 ? parsedSL : undefined,
         takeProfit: parsedTP > 0 ? parsedTP : undefined,
+        expectedEntryPrice: entryPrice,
       });
 
       if (result.status === 'ACCEPTED') {

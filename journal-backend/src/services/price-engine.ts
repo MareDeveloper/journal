@@ -2990,6 +2990,32 @@ If ANY check fails: setupValid=false, explain which check failed.`;
         );
 
         // ============================================
+        // RE-ANCHOR SL/TP TO THE ACTUAL FILL
+        // ============================================
+        // The SL/TP were derived from the price we saw when placing the order, but
+        // the broker can fill elsewhere — which drifts (or inverts) the realized R:R.
+        // Recompute from the real fill, keeping the planned risk distance so the
+        // % risked stays as configured.
+        try {
+          const { reanchorSltpToFill } = await import('../api/ai-trader/services/ai-trader.js');
+          const anchor = await reanchorSltpToFill(this.strapi, zone.userId, zone.environment, {
+            epic: zone.epic,
+            direction,
+            expectedEntryPrice: entryPrice,
+            stopLoss,
+            takeProfit,
+          });
+          if (anchor?.reanchored) {
+            this.strapi.log.info(
+              `[PriceEngine] 🎯 Re-anchored SL/TP to fill ${anchor.fillPrice}: ` +
+              `SL ${stopLoss}→${anchor.stopLoss}, TP ${takeProfit}→${anchor.takeProfit}`
+            );
+          }
+        } catch (anchorErr: any) {
+          this.strapi.log.warn(`[PriceEngine] SL/TP re-anchor skipped: ${anchorErr.message}`);
+        }
+
+        // ============================================
         // TRADE MANAGER — prati poziciju za partial TP + SL→BE
         // ============================================
         if (orderResult?.positionId) {
@@ -3238,10 +3264,14 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     // NIVO 1: MANUAL — korisnik postavio RR u strategiji
     // ============================================
     if (zone.riskRewardRatio && zone.riskRewardRatio > 0) {
+      // Clamp manual RR to a sane range (1:1 .. 1:5) — same as the LLM branch.
+      // Without this, a strategy RR < 1 would make the TP CLOSER than the SL.
+      const clampedManualRR = Math.min(Math.max(zone.riskRewardRatio, 1.0), 5.0);
       this.strapi.log.info(
-        `[PriceEngine] 📐 Using MANUAL RR: 1:${zone.riskRewardRatio} for strategy "${zone.strategyName}"`
+        `[PriceEngine] 📐 Using MANUAL RR: 1:${clampedManualRR} for strategy "${zone.strategyName}"` +
+        (clampedManualRR !== zone.riskRewardRatio ? ` (clamped from ${zone.riskRewardRatio})` : '')
       );
-      return { ratio: zone.riskRewardRatio, source: 'manual' };
+      return { ratio: clampedManualRR, source: 'manual' };
     }
 
     // ============================================

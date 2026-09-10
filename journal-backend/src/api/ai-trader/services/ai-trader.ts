@@ -282,6 +282,8 @@ export async function executeTrade(
     size: number;
     stopLoss?: number;
     takeProfit?: number;
+    /** Price the SL/TP were computed from — enables post-fill SL/TP re-anchoring. */
+    expectedEntryPrice?: number;
   }
 ): Promise<{
   dealReference: string;
@@ -289,6 +291,12 @@ export async function executeTrade(
   status: string;
   reason?: string;
   actualSize?: number;
+  /** Actual fill price (when resolved). */
+  fillPrice?: number;
+  /** Re-anchored levels (when the fill drifted from expectedEntryPrice). */
+  stopLoss?: number;
+  takeProfit?: number;
+  reanchored?: boolean;
 }> {
   // Resolve EPIC dynamically — supports ANY pair from Capital.com
   // Uses the shared runtime cache from market-data.ts, with API fallback
@@ -354,8 +362,34 @@ export async function executeTrade(
 
     strapi.log.info(`[AITrader] Trade executed: ${params.direction} ${adjustedSize} ${params.pair} (env: ${environment}) - dealRef: ${dealReference}`);
 
+    // Re-anchor SL/TP to the ACTUAL fill so the realized risk and R:R match the plan
+    // (the broker can fill away from the price the levels were derived from).
+    let anchor: Awaited<ReturnType<typeof reanchorSltpToFill>> = null;
+    if (params.expectedEntryPrice) {
+      anchor = await reanchorSltpToFill(strapi, userId, environment, {
+        epic,
+        direction: params.direction,
+        expectedEntryPrice: params.expectedEntryPrice,
+        stopLoss: params.stopLoss,
+        takeProfit: params.takeProfit,
+      });
+    }
+
     // Return actualSize so the caller (controller) can log the real executed size
-    return { dealReference, positionId, status: 'ACCEPTED', actualSize: adjustedSize };
+    return {
+      dealReference,
+      positionId,
+      status: 'ACCEPTED',
+      actualSize: adjustedSize,
+      ...(anchor
+        ? {
+            fillPrice: anchor.fillPrice,
+            stopLoss: anchor.stopLoss,
+            takeProfit: anchor.takeProfit,
+            reanchored: anchor.reanchored,
+          }
+        : {}),
+    };
   } catch (error: any) {
     const errorMsg = error.response?.data?.errorCode || error.message;
     strapi.log.error(`[AITrader] Trade execution failed: ${errorMsg}`);
@@ -505,6 +539,113 @@ export async function modifyPosition(
   } catch (error: any) {
     const errorMsg = error.response?.data?.errorCode || error.message;
     return { status: 'REJECTED', reason: errorMsg };
+  }
+}
+
+/**
+ * Re-anchor SL/TP to the ACTUAL fill price right after an entry executes.
+ *
+ * Why: the SL/TP are derived from the price the engine saw when it placed the
+ * order, but the broker can fill at a different price. When that happens the
+ * realized risk and R:R drift — the stop can end up as far as (or further than)
+ * the target (e.g. planned 1:2 becomes 1:1 or worse).
+ *
+ * This keeps the PLANNED risk distance (so the % risked — and the position size —
+ * stay exactly as configured) but anchors both the stop and the target to the real
+ * fill, so the realized R:R matches the strategy's target.
+ *
+ * Fully best-effort: never throws, returns null when there is nothing to do.
+ */
+export async function reanchorSltpToFill(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real',
+  params: {
+    epic: string;
+    direction: 'BUY' | 'SELL';
+    /** Price the SL/TP were computed from (the engine's entry). */
+    expectedEntryPrice?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+    /** Ignore sub-threshold drift (fraction of the planned risk distance). Default 0.02. */
+    toleranceFraction?: number;
+  }
+): Promise<{
+  fillPrice: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  reanchored: boolean;
+  reason?: string;
+} | null> {
+  try {
+    const { epic, direction, expectedEntryPrice, stopLoss, takeProfit } = params;
+    if (!expectedEntryPrice || !stopLoss) return null;
+
+    const plannedRisk = Math.abs(expectedEntryPrice - stopLoss);
+    if (!(plannedRisk > 0)) return null;
+
+    // R:R implied by the planned levels (never below 1:1).
+    const plannedRR = takeProfit
+      ? Math.max(Math.abs(takeProfit - expectedEntryPrice) / plannedRisk, 1.0)
+      : 2.0;
+
+    // Resolve the just-opened position (retry — the broker may lag a moment).
+    const epicUpper = String(epic).toUpperCase();
+    let fillPrice: number | null = null;
+    let positionId: string | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const positions = await getOpenPositions(strapi, userId, environment);
+      const match = (positions || [])
+        .filter((p: any) =>
+          String(p.epic || '').toUpperCase() === epicUpper &&
+          String(p.direction || '').toUpperCase() === direction &&
+          typeof p.entryLevel === 'number' && p.entryLevel > 0
+        )
+        .sort((a: any, b: any) =>
+          new Date(b.createdDate || 0).getTime() - new Date(a.createdDate || 0).getTime()
+        )[0];
+      if (match) {
+        fillPrice = match.entryLevel;
+        positionId = match.positionId;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 700));
+    }
+
+    if (fillPrice == null || !positionId) {
+      strapi.log.warn(`[AITrader] SL/TP re-anchor: could not resolve the fill for ${epic} ${direction}`);
+      return null;
+    }
+
+    const drift = Math.abs(fillPrice - expectedEntryPrice);
+    if (drift < plannedRisk * (params.toleranceFraction ?? 0.02)) {
+      return { fillPrice, reanchored: false };
+    }
+
+    const round = (v: number) => Math.round(v * 100000) / 100000;
+    const newStopLoss = direction === 'BUY' ? fillPrice - plannedRisk : fillPrice + plannedRisk;
+    const newTakeProfit = direction === 'BUY'
+      ? fillPrice + plannedRisk * plannedRR
+      : fillPrice - plannedRisk * plannedRR;
+
+    const res = await modifyPosition(strapi, userId, environment, positionId, {
+      stopLoss: round(newStopLoss),
+      takeProfit: round(newTakeProfit),
+    });
+
+    if (res.status === 'MODIFIED') {
+      strapi.log.info(
+        `[AITrader] 🎯 SL/TP re-anchored to fill ${round(fillPrice)} (planned ${round(expectedEntryPrice)}, drift ${round(drift)}): ` +
+        `SL ${stopLoss}→${round(newStopLoss)}, TP ${takeProfit ?? '-'}→${round(newTakeProfit)} | RR 1:${plannedRR.toFixed(2)}`
+      );
+      return { fillPrice, stopLoss: round(newStopLoss), takeProfit: round(newTakeProfit), reanchored: true };
+    }
+
+    strapi.log.warn(`[AITrader] SL/TP re-anchor not applied (${res.status}${res.reason ? `: ${res.reason}` : ''})`);
+    return { fillPrice, reanchored: false, reason: res.reason };
+  } catch (err: any) {
+    strapi.log.warn(`[AITrader] SL/TP re-anchor skipped: ${err?.message}`);
+    return null;
   }
 }
 

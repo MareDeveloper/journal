@@ -162,6 +162,7 @@ export default ({ strapi }) => ({
         size,
         stopLoss,
         takeProfit,
+        expectedEntryPrice: entryPrice,
       });
 
       if (result.status === 'REJECTED') {
