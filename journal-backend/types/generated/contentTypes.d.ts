@@ -771,6 +771,7 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
     >;
     profit_loss: Schema.Attribute.Float;
     publishedAt: Schema.Attribute.DateTime;
+    r_multiple: Schema.Attribute.Float;
     screenshots: Schema.Attribute.Media<
       'images' | 'files' | 'videos' | 'audios',
       true
@@ -1363,12 +1364,20 @@ export interface PluginUsersPermissionsUser
       }>;
     provider: Schema.Attribute.String;
     publishedAt: Schema.Attribute.DateTime;
+    refresh_token_expires_at: Schema.Attribute.DateTime &
+      Schema.Attribute.Private;
+    refresh_token_hash: Schema.Attribute.String & Schema.Attribute.Private;
     resetPasswordToken: Schema.Attribute.String & Schema.Attribute.Private;
     role: Schema.Attribute.Relation<
       'manyToOne',
       'plugin::users-permissions.role'
     >;
     tags: Schema.Attribute.Relation<'oneToMany', 'api::tag.tag'>;
+    terms_accepted_at: Schema.Attribute.DateTime;
+    terms_version: Schema.Attribute.String;
+    token_version: Schema.Attribute.Integer &
+      Schema.Attribute.Private &
+      Schema.Attribute.DefaultTo<0>;
     trades: Schema.Attribute.Relation<'oneToMany', 'api::trade.trade'>;
     trading_plan: Schema.Attribute.JSON;
     trading_provider: Schema.Attribute.Enumeration<['None', 'Capital']> &

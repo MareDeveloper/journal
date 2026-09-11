@@ -225,6 +225,32 @@
       "private": false,
       "default": [],
       "description": "Owner-controlled allow-list of user IDs granted access to the Learning Engine features (Backtest, Playbook/Anti-Patterns, signature matching). Empty = nobody else has access."
+    },
+    "token_version": {
+      "type": "integer",
+      "default": 0,
+      "private": true,
+      "description": "Bumped on password change / 'sign out everywhere'. Access tokens carry the version they were issued with; a mismatch invalidates them."
+    },
+    "refresh_token_hash": {
+      "type": "string",
+      "private": true,
+      "description": "SHA-256 hash of the current 'Remember me' refresh token (never stored in plain text)."
+    },
+    "refresh_token_expires_at": {
+      "type": "datetime",
+      "private": true,
+      "description": "Expiry of the current refresh token (Remember me window)."
+    },
+    "terms_accepted_at": {
+      "type": "datetime",
+      "private": false,
+      "description": "When the user accepted the Terms of Service / Privacy Policy."
+    },
+    "terms_version": {
+      "type": "string",
+      "private": false,
+      "description": "Version of the Terms/Privacy the user accepted (e.g. '2026-09')."
     }
   }
 }

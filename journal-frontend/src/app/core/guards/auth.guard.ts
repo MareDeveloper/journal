@@ -1,6 +1,7 @@
 
 import { inject } from '@angular/core';
 import { CanActivateFn, Router } from '@angular/router';
+import { map } from 'rxjs/operators';
 import { AuthService } from '../services/auth.service';
 
 export const authGuard: CanActivateFn = (route, state) => {
@@ -9,8 +10,16 @@ export const authGuard: CanActivateFn = (route, state) => {
 
   if (authService.isLoggedIn()) {
     return true;
-  } else {
-    router.navigate(['/login']);
-    return false;
   }
+
+  // Access token missing/expired but "Remember me" is on — restore the session
+  // from the refresh token before deciding to block the navigation.
+  if (authService.hasRefreshToken()) {
+    return authService.ensureSession().pipe(
+      map((restored) => (restored ? true : router.createUrlTree(['/login'])))
+    );
+  }
+
+  router.navigate(['/login']);
+  return false;
 };

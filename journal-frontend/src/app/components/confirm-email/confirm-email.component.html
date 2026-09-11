@@ -1,0 +1,49 @@
+<div class="auth-container">
+  <div class="auth-card check-email">
+
+    <!-- ===== Verifying ===== -->
+    <ng-container *ngIf="status === 'pending'">
+      <div class="check-email-icon">⏳</div>
+      <h2>Confirming your email…</h2>
+      <p class="check-email-text">Please wait a moment while we verify your confirmation link.</p>
+    </ng-container>
+
+    <!-- ===== Success ===== -->
+    <ng-container *ngIf="status === 'success'">
+      <div class="check-email-icon">✅</div>
+      <h2>Email confirmed</h2>
+      <p class="check-email-text">Your email address has been verified successfully.</p>
+      <p class="check-email-hint">You can now sign in to your account.</p>
+      <a class="btn-primary" routerLink="/login">Go to login</a>
+    </ng-container>
+
+    <!-- ===== Error + resend ===== -->
+    <ng-container *ngIf="status === 'error'">
+      <div class="check-email-icon">⚠️</div>
+      <h2>Confirmation failed</h2>
+      <p class="check-email-text">{{ errorMessage }}</p>
+
+      <form class="resend-form" [formGroup]="resendForm" (ngSubmit)="onResend()">
+        <div class="form-group">
+          <label for="resendEmail">Resend confirmation email</label>
+          <input type="email" id="resendEmail" formControlName="email" autocomplete="email"
+                 placeholder="you@example.com" required>
+        </div>
+
+        <app-captcha (tokenChange)="resendCaptchaToken = $event"></app-captcha>
+
+        <div *ngIf="resendMessage" class="info-message">{{ resendMessage }}</div>
+        <div *ngIf="resendError" class="error-message">{{ resendError }}</div>
+
+        <button type="submit" [disabled]="resendForm.invalid || isResending">
+          {{ isResending ? 'Sending…' : 'Resend confirmation email' }}
+        </button>
+      </form>
+
+      <p class="check-email-hint">
+        Already confirmed? <a routerLink="/login">Sign in</a>
+      </p>
+    </ng-container>
+
+  </div>
+</div>

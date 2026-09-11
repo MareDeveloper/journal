@@ -386,6 +386,55 @@ export async function sendTradeAlertEmail(
 }
 
 /**
+ * Send a welcome email right after a user registers.
+ */
+export async function sendWelcomeEmail(
+  toEmail: string,
+  username?: string
+): Promise<{ success: boolean; message: string }> {
+  try {
+    const transporter = getTransporter();
+    if (!transporter) {
+      return { success: false, message: 'Email not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS in .env' };
+    }
+
+    const config = getEmailConfig()!;
+    const name = username || 'there';
+    const appUrl = (process.env.APP_URL || '').replace(/\/+$/, '');
+    const loginUrl = appUrl ? `${appUrl}/login` : '';
+
+    const html = `
+<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;color:#1f2937">
+  <h2 style="margin:0 0 12px">Welcome, ${name}! 🎉</h2>
+  <p>Thanks for joining <strong>${config.fromName}</strong> — your trading journal and AI trade assistant.</p>
+  <p><strong>One more step:</strong> confirm your email address so we know it's really you (we sent a separate confirmation email with the link).</p>
+  <p>Once confirmed you can log in and start journaling your trades, reviewing them with AI, and tracking your discipline.</p>
+  ${loginUrl ? `<p style="margin:24px 0"><a href="${loginUrl}" style="background:#2563eb;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none">Go to login</a></p>` : ''}
+  <p style="color:#6b7280;font-size:12px">If you didn't create this account, you can safely ignore this email.</p>
+</div>`.trim();
+
+    const text =
+      `Welcome, ${name}!\n\n` +
+      `Thanks for joining ${config.fromName}.\n\n` +
+      `One more step: confirm your email address (we sent a separate confirmation email with the link).\n\n` +
+      (loginUrl ? `Login: ${loginUrl}\n\n` : '') +
+      `If you didn't create this account, you can safely ignore this email.`;
+
+    const info = await transporter.sendMail({
+      from: `"${config.fromName}" <${config.fromEmail}>`,
+      to: toEmail,
+      subject: '🎉 Welcome to your Trading Journal',
+      text,
+      html,
+    });
+
+    return { success: true, message: `Welcome email sent to ${toEmail} (messageId: ${info.messageId})` };
+  } catch (error: any) {
+    return { success: false, message: `Failed to send welcome email: ${error.message}` };
+  }
+}
+
+/**
  * Verify SMTP connection
  */
 export async function verifyEmailConfig(): Promise<{ valid: boolean; message: string }> {
