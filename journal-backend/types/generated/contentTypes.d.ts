@@ -771,6 +771,7 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
     >;
     profit_loss: Schema.Attribute.Float;
     publishedAt: Schema.Attribute.DateTime;
+    r_multiple: Schema.Attribute.Float;
     screenshots: Schema.Attribute.Media<
       'images' | 'files' | 'videos' | 'audios',
       true
