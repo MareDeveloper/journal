@@ -96,6 +96,14 @@ export interface NodeFunnelInput {
    * GRAY ZONE garantujemo da pending stavke UVIJEK stignu do LLM-a.
    */
   pendingChecklistCount?: number;
+  /** Ako true → odbij ako actualRR < targetRR (strogi minimum RR iz strategije). */
+  enforceTargetRR?: boolean;
+  /** Ako true → trend-following only: odbij ako je bilo koji trend PROTIV smera. */
+  trendFollowingOnly?: boolean;
+  /** Ako true → zahtevaj confirmation candle (curr close u smeru, beyond prev close). */
+  requireConfirmationCandle?: boolean;
+  /** Prethodna zatvorena sveća (za confirmation-candle proveru). */
+  prevCandle?: { high: number; low: number; open: number; close: number };
 }
 
 /** Rezultat node funnel klasifikacije. */
@@ -235,6 +243,61 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
       actualRR,
       sltp,
     };
+  }
+
+  // 4. RR target hard floor — per-strategy opt-in ("no exceptions" minimum RR).
+  if (input.enforceTargetRR && actualRR < targetRR - 1e-9) {
+    return {
+      classification: 'reject',
+      reason: `Actual RR 1:${actualRR.toFixed(2)} is below the strategy's required minimum 1:${targetRR.toFixed(2)} (enforce-target-RR ON).`,
+      confidence: 0,
+      actualRR,
+      sltp,
+    };
+  }
+
+  // 5. Trend-following only — per-strategy opt-in. Reject if ANY trend is against.
+  if (
+    input.trendFollowingOnly &&
+    (isTrendAgainst(input.primaryTrend, direction) || isTrendAgainst(input.higherTrend, direction))
+  ) {
+    const which = isTrendAgainst(input.primaryTrend, direction) ? 'primary' : 'higher TF';
+    return {
+      classification: 'reject',
+      reason: `Trend-following-only ON: ${direction} is against the ${which} trend (primary ${input.primaryTrend}, higher ${input.higherTrend || 'n/a'}).`,
+      confidence: 0,
+      actualRR,
+      sltp,
+    };
+  }
+
+  // 6. Confirmation candle — per-strategy opt-in. Require the just-closed candle
+  // to close in the trade direction AND beyond the previous candle's close.
+  if (input.requireConfirmationCandle) {
+    const curr = input.lastCandle;
+    const prev = input.prevCandle;
+    if (!curr || !prev) {
+      return {
+        classification: 'reject',
+        reason: `Confirmation candle required, but prior-candle data is unavailable.`,
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
+    const confirmed =
+      direction === 'BUY'
+        ? curr.close > curr.open && curr.close > prev.close
+        : curr.close < curr.open && curr.close < prev.close;
+    if (!confirmed) {
+      return {
+        classification: 'reject',
+        reason: `Confirmation candle required: the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation).`,
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
   }
 
   // ================================================

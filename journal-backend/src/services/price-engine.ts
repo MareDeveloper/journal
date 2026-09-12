@@ -2411,6 +2411,11 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         tradingStyle: zone.style,
         marketCtx: nodeCtx?.marketCtxAny,
         pendingChecklistCount: pendingChecklist,
+        // Per-strategy trade-quality gates (opt-in)
+        enforceTargetRR: zone.enforceTargetRR === true,
+        trendFollowingOnly: zone.trendFollowingOnly === true,
+        requireConfirmationCandle: zone.requireConfirmationCandle === true,
+        prevCandle: nodeCtx?.candles?.length ? nodeCtx.candles[nodeCtx.candles.length - 1] : undefined,
       });
 
       this.strapi.log.info(
@@ -2757,6 +2762,11 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
         tradingStyle: zone.style,
         marketCtx: nodeCtx?.marketCtxAny,
         pendingChecklistCount: pendingChecklist,
+        // Per-strategy trade-quality gates (opt-in)
+        enforceTargetRR: zone.enforceTargetRR === true,
+        trendFollowingOnly: zone.trendFollowingOnly === true,
+        requireConfirmationCandle: zone.requireConfirmationCandle === true,
+        prevCandle: nodeCtx?.candles?.length ? nodeCtx.candles[nodeCtx.candles.length - 1] : undefined,
       });
       if (llmParsed.setupValid && nodeRecheck.classification === 'reject') {
         this.strapi.log.warn(
@@ -2899,9 +2909,20 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
     //   2. llmResult.suggestedRR (LLM suggested)
     //   3. calculateDynamicRR() (PE calculated from confidence + wick + ATR)
     //   4. Fallback 1:2
-    const { ratio: rrMultiplier, source: rrSource } = this.determineRiskRewardRatio(
+    const { ratio: engineRr, source: rrSource } = this.determineRiskRewardRatio(
       zone, llmResult, candleEvent, atr, entryPrice
     );
+    // Per-strategy opt-in: force the EXECUTED RR to meet the strategy's minimum.
+    // The node evaluates RR at `targetRR`, but the engine can pick a LOWER RR
+    // (LLM/dynamic); this guarantees the executed trade respects the minimum.
+    const rrMultiplier = zone.enforceTargetRR
+      ? Math.max(engineRr, zone.riskRewardRatio || 2.0)
+      : engineRr;
+    if (zone.enforceTargetRR && rrMultiplier > engineRr) {
+      this.strapi.log.info(
+        `[PriceEngine] 📐 RR floored to strategy minimum 1:${rrMultiplier.toFixed(2)} (enforce-target-RR ON; engine computed 1:${engineRr.toFixed(2)}).`
+      );
+    }
 
     // Izračunaj Take Profit sa dinamičkim RR umesto fiksnog 1:2
     const takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss, rrMultiplier);

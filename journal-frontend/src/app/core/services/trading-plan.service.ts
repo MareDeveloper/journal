@@ -91,6 +91,12 @@ export interface Strategy {
    * Samo jedna strategija može imati ovo uključeno istovremeno.
    */
   autoTradeEnabled?: boolean;
+  /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
+  enforceTargetRR?: boolean;
+  /** Per-strategy: trend-following only — odbij counter-trend ulaze. */
+  trendFollowingOnly?: boolean;
+  /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
+  requireConfirmationCandle?: boolean;
   /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.

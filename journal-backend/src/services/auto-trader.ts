@@ -40,6 +40,12 @@ export interface AutoTradeConfig {
   riskRewardRatio?: number;   // Iz strategije
   /** Da li je partial TP + SL-to-BE uključen za ovu strategiju (default true) */
   partialTpEnabled?: boolean;
+  /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
+  enforceTargetRR?: boolean;
+  /** Per-strategy: trend-following only — odbij counter-trend ulaze. */
+  trendFollowingOnly?: boolean;
+  /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
+  requireConfirmationCandle?: boolean;
   /** Da li auto-trader sme da trguje za ovog korisnika i kada je izlogovan (nema aktivnu sesiju) */
   runsWhenLoggedOut: boolean;
 }
@@ -886,6 +892,14 @@ export class AutoTrader {
     // node ih ne ume deterministički oproveriti (semantičke su).
     const pendingChecklist = await this.getPendingChecklistCount(config);
 
+    // Previous closed candle (for the confirmation-candle gate). If the market
+    // context already includes the just-closed candle, take the one before it.
+    const ctxCandles = marketCtx?.candles || [];
+    const lastCtx = ctxCandles[ctxCandles.length - 1];
+    const prevCandle = (lastCtx && lastCandle && lastCtx.close === lastCandle.close && ctxCandles.length >= 2)
+      ? ctxCandles[ctxCandles.length - 2]
+      : lastCtx;
+
     const nodeFunnel = nodeDecisionFunnel({
       direction: matchedZone.direction as 'BUY' | 'SELL',
       entryPrice: nodeEntryPrice,
@@ -898,6 +912,11 @@ export class AutoTrader {
       tradingStyle: config.style,
       marketCtx: marketCtx || undefined,
       pendingChecklistCount: pendingChecklist,
+      // Per-strategy trade-quality gates (opt-in)
+      enforceTargetRR: config.enforceTargetRR === true,
+      trendFollowingOnly: config.trendFollowingOnly === true,
+      requireConfirmationCandle: config.requireConfirmationCandle === true,
+      prevCandle,
     });
 
     this.strapi.log.info(
@@ -1887,6 +1906,17 @@ ${checklistStr}
       this.strapi.log.info(`[AutoTrader] 📐 Using AI-dynamic RR: 1:${rrMultiplier} (confidence: ${llmResult.confidence}%)`);
     }
 
+    // Per-strategy opt-in: force the executed RR to meet the strategy's minimum.
+    if (config.enforceTargetRR) {
+      const minRR = config.riskRewardRatio && config.riskRewardRatio > 0 ? config.riskRewardRatio : 2.0;
+      if (rrMultiplier < minRR) {
+        this.strapi.log.info(
+          `[AutoTrader] 📐 RR floored to strategy minimum 1:${minRR.toFixed(2)} (enforce-target-RR ON; computed 1:${rrMultiplier.toFixed(2)}).`
+        );
+        rrMultiplier = minRR;
+      }
+    }
+
     const sltpResult = calculateSLTP({
       direction: llmResult.direction,
       entryPrice,
@@ -2268,6 +2298,9 @@ ${checklistStr}
             maxDailyTrades: maxDailyTrades > 0 ? maxDailyTrades : Infinity,
             riskRewardRatio: activeStrategy.riskRewardRatio || undefined,
             partialTpEnabled: activeStrategy.partialTpEnabled !== false, // default true
+            enforceTargetRR: activeStrategy.enforceTargetRR === true,
+            trendFollowingOnly: activeStrategy.trendFollowingOnly === true,
+            requireConfirmationCandle: activeStrategy.requireConfirmationCandle === true,
             runsWhenLoggedOut,
           };
 

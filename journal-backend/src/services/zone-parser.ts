@@ -79,6 +79,12 @@ export interface ActiveZone {
   autoTradeEnabled?: boolean;
   /** Da li je partial TP + SL-to-breakeven uključen za ovu strategiju (default true) */
   partialTpEnabled?: boolean;
+  /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
+  enforceTargetRR?: boolean;
+  /** Per-strategy: trend-following only — odbij counter-trend ulaze. */
+  trendFollowingOnly?: boolean;
+  /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
+  requireConfirmationCandle?: boolean;
 }
 
 /**
@@ -130,6 +136,21 @@ export interface StrategyRaw {
    * Korisnik samo uključi/isključi; backend koristi fiksne vrednosti (50% @ 1R, SL→BE).
    */
   partialTpEnabled?: boolean;
+  /**
+   * Per-strategy opt-in: ako je true, trejd se odbija ukoliko actual RR padne
+   * ispod `riskRewardRatio` (strogi "no exceptions" minimum RR).
+   */
+  enforceTargetRR?: boolean;
+  /**
+   * Per-strategy opt-in: trend-following only. Ako je true, counter-trend ulazi
+   * se odbijaju (bilo koji trend — primarni ili viši — protiv smera).
+   */
+  trendFollowingOnly?: boolean;
+  /**
+   * Per-strategy opt-in: zahtevaj confirmation candle. Ulaz se dozvoljava samo
+   * ako se poslednja sveća zatvorila u smeru trejda i iznad/ispod prethodne.
+   */
+  requireConfirmationCandle?: boolean;
   /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.
@@ -464,6 +485,10 @@ function parseStrategy(
         active: true,
         autoTradeEnabled: strategy.autoTradeEnabled === true,
         partialTpEnabled: strategy.partialTpEnabled !== false, // default true
+        // Per-strategy trade-quality gates (opt-in)
+        enforceTargetRR: strategy.enforceTargetRR === true,
+        trendFollowingOnly: strategy.trendFollowingOnly === true,
+        requireConfirmationCandle: strategy.requireConfirmationCandle === true,
         // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
         ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
       });

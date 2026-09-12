@@ -372,6 +372,40 @@
                         Your zones will be updated when better levels are found.
                     </p>
                 </div>
+
+                <!-- Trade-quality gates (opt-in) -->
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormEnforceRR" id="enforce-rr-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Enforce minimum Risk:Reward</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, a trade is rejected unless it offers at least the Risk:Reward set above (the target is extended if the engine would otherwise pick a lower RR).
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormTrendOnly" id="trend-only-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Trend-following only (no counter-trend)</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, entries are rejected if the primary or higher-timeframe trend is against the trade direction.
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormConfirmation" id="confirmation-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Require a confirmation candle</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, entry is allowed only after a candle closes in the trade direction beyond the previous candle (signal candle → confirmation candle).
+                    </p>
+                </div>
             </div>
 
             <div class="modal-footer">
