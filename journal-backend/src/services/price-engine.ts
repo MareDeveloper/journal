@@ -119,6 +119,14 @@ export interface LLMConfirmation {
    * estimate that made the SL too tight on higher timeframes).
    */
   atr?: number;
+  /**
+   * The live market-context candle window (oldest → newest) the node used at
+   * decision time. Carried through to executeTrade so the entry/candidate setup
+   * signatures are built from REAL candles — the old readRecentCachedCandles()
+   * path returns [] in live (the backtest-candle cache is no longer filled),
+   * which degraded every signature to a single candle.
+   */
+  candles?: { open: number; high: number; low: number; close: number; volume?: number }[];
 }
 
 // ================================================
@@ -1245,13 +1253,11 @@ export class PriceEngine {
       let lostBlocked = false;
       try {
         const { checkLostTradeMemory } = await import('./learning-engine.js');
-        const { readRecentCachedCandles } = await import('./backtest-data.js');
         const { buildSetupSignature, signatureKey } = await import('./setup-signature.js');
-        // Build a live entry signature from recent cached candles (cheap, cached)
-        // plus the current closing candle + the decided direction.
-        const recent = await readRecentCachedCandles(
-          this.strapi, zone.userId, zone.pair, zone.timeframe, 30
-        );
+        // Build the candidate signature from the SAME real candle window the node
+        // used at decision time (carried on llmResult.candles). The old
+        // readRecentCachedCandles() returned [] in live (the backtest-candle cache
+        // is no longer filled), degrading every signature to a single candle.
         const currentCandle = {
           open: candleEvent.candle.open,
           high: candleEvent.candle.high,
@@ -1259,6 +1265,9 @@ export class PriceEngine {
           close: candleEvent.candle.close,
           volume: candleEvent.candle.volume,
         };
+        const recent = (llmResult.candles && llmResult.candles.length > 0)
+          ? llmResult.candles
+          : [];
         const window = recent.length > 0
           ? [...recent, currentCandle].slice(-30)
           : [currentCandle];
@@ -2408,6 +2417,7 @@ ${zone.pair} ${zone.zoneDirection}: ${nodeFunnel.reason} (RR 1:${nodeFunnel.actu
           stopLoss: nodeFunnel.sltp.stopLoss ?? undefined,
           takeProfit: nodeFunnel.sltp.takeProfit ?? undefined,
           atr: nodeAtr,
+          candles: nodeCtx?.candles,
         };
       }
 
@@ -2726,6 +2736,11 @@ If ANY check fails: setupValid=false, explain which check failed.`;
       if (!llmParsed.atr || llmParsed.atr <= 0) {
         llmParsed.atr = nodeAtr;
       }
+      // Carry the live candle window too, so execution builds the setup signature
+      // from REAL candles (not the now-unfilled backtest cache).
+      if (!llmParsed.candles || llmParsed.candles.length === 0) {
+        llmParsed.candles = nodeCtx?.candles || [];
+      }
 
       return llmParsed;
 
@@ -3000,11 +3015,13 @@ If ANY check fails: setupValid=false, explain which check failed.`;
             // ingest a rich, comparable signature for this outcome at close.
             let entrySignature: any = null;
             try {
-              const { readRecentCachedCandles } = await import('./backtest-data.js');
               const { buildSetupSignature } = await import('./setup-signature.js');
-              const recent = await readRecentCachedCandles(
-                this.strapi, zone.userId, zone.pair, zone.timeframe, 30
-              );
+              // Use the SAME real candle window the node decided on (carried on
+              // llmResult.candles) so the stored signature is rich and comparable.
+              // The old readRecentCachedCandles() returned [] in live.
+              const recent = (llmResult.candles && llmResult.candles.length > 0)
+                ? llmResult.candles
+                : [];
               const currentCandle = {
                 open: candleEvent.candle.open,
                 high: candleEvent.candle.high,
