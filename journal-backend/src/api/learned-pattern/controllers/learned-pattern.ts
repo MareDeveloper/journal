@@ -163,21 +163,5 @@ export default ({ strapi }: { strapi: any }) => ({
       return ctx.badRequest(err.message);
     }
   },
-
-  /** POST /api/learned-pattern/refresh — recompute learning profile + mine patterns from journal */
-  async refresh(ctx: any) {
-    const user = ctx.state.user;
-    if (!user) return ctx.unauthorized('You must be logged in');
-    const userId = await resolveNumericId(strapi, user);
-
-    try {
-      const { refreshPlaybookMemory } = await import('../../../services/learning-engine.js');
-      const result = await refreshPlaybookMemory(strapi, userId);
-      return { data: result };
-    } catch (err: any) {
-      strapi.log.error('[LearnedPattern] refresh failed:', err.message);
-      return ctx.badRequest(err.message);
-    }
-  },
 });
 

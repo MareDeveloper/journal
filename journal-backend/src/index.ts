@@ -237,19 +237,6 @@ export default {
         'api::learned-pattern.learned-pattern.delete',
         'api::learned-pattern.learned-pattern.reset',
         'api::learned-pattern.learned-pattern.refresh',
-        // Backtest
-        'api::backtest.backtest.getPairs',
-        'api::backtest.backtest.get-pairs',
-        'api::backtest.backtest.getResult',
-        'api::backtest.backtest.get-result',
-        'api::backtest.backtest.run',
-        'api::backtest.backtest.stop',
-        'api::backtest.backtest.liveStatus',
-        'api::backtest.backtest.live-status',
-        'api::backtest.backtest.pauseLive',
-        'api::backtest.backtest.pause-live',
-        'api::backtest.backtest.resumeLive',
-        'api::backtest.backtest.resume-live',
         // AI Trader
         'api::ai-trader.ai-trader.accountInfo',
         'api::ai-trader.ai-trader.account-info',
@@ -281,8 +268,6 @@ export default {
         'api::user-settings.user-settings.toggle-ai-trader-access',
         'api::user-settings.user-settings.toggleAutoTradeAccess',
         'api::user-settings.user-settings.toggle-auto-trade-access',
-        'api::user-settings.user-settings.toggleLearningEngineAccess',
-        'api::user-settings.user-settings.toggle-learning-engine-access',
       ];
 
       for (const action of permissionsToGrant) {

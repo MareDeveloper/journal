@@ -61,39 +61,6 @@
       </div>
     </ng-template>
 
-    <!-- ===== Playbook approval notifications (backtest / live-learned) ===== -->
-    <div class="learn-section" *ngIf="hasPlaybookAccess && pendingPatterns.length > 0">
-      <div class="learn-header">
-        <h4>Playbook approvals</h4>
-        <span class="learn-count">{{ pendingPatterns.length }}</span>
-      </div>
-      <div class="learn-list">
-        <div class="learn-item" *ngFor="let pattern of pendingPatterns" (click)="reviewPattern(pattern)">
-          <div class="learn-icon" [class.anti]="pattern.pattern_type === 'anti_pattern'">
-            <i class="fa-solid" [class.fa-triangle-exclamation]="pattern.pattern_type === 'anti_pattern'"
-               [class.fa-trophy]="pattern.pattern_type === 'winning_setup'"
-               [class.fa-book]="pattern.pattern_type === 'trade_rule'"></i>
-          </div>
-          <div class="learn-body">
-            <div class="learn-title">{{ pattern.title }}</div>
-            <div class="learn-meta">
-              <span class="learn-source" *ngIf="pattern.source">{{ pattern.source }}</span>
-              <span class="learn-type" *ngIf="pattern.pattern_type === 'anti_pattern'">Anti-pattern</span>
-              <span class="learn-type" *ngIf="pattern.pattern_type === 'winning_setup'">Winner</span>
-              <span class="learn-block" *ngIf="pattern.severity === 'block'">Blocks entry</span>
-            </div>
-          </div>
-          <button class="learn-review-btn" title="Review in Playbook">Review</button>
-        </div>
-      </div>
-      <div class="learn-footer">
-        <a class="learn-all-link" (click)="reviewPattern(null); $event.stopPropagation()">
-          Review all pending patterns <i class="fa-solid fa-arrow-right"></i>
-        </a>
-        <span class="learn-hint">Only approved patterns take effect live.</span>
-      </div>
-    </div>
-
     <div class="panel-footer" *ngIf="pendingAlerts.length > 0">
       <button class="clear-all-btn" (click)="clearAll()" title="Clear all notifications">
         <svg xmlns="http://www.w3.org/2000/svg" width="16px" height="16px" fill="currentColor" viewBox="0 0 256 256">

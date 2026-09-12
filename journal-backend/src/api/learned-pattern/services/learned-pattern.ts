@@ -1,10 +1,9 @@
 /**
  * learned-pattern service
  *
- * Central persistence layer for the Learning Engine's memory:
- * winning setups (Playbook), anti-patterns, and trade rules.
- * These records are created by pattern-miner (from journal + backtests)
- * and consumed by memory-check.ts at every trade decision.
+ * Central persistence layer for the losses-only learning memory.
+ * These records are created by learning-engine.ingestLostTrade (losses only)
+ * and consumed by learning-engine.checkLostTradeMemory at entry time.
  */
 
 export default ({ strapi }: { strapi: any }) => ({
