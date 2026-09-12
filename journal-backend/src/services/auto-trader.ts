@@ -18,6 +18,7 @@ import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
 import { nodeDecisionFunnel } from './node-decision';
+import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
 // ================================================
@@ -2029,9 +2030,20 @@ ${checklistStr}
       // money = size × priceRisk sa faktorom TAČNO 1.0 → direktna formula je ispravna.
       const calculatedSize = riskAmount > 0 && priceRisk > 0 ? riskAmount / priceRisk : 0;
 
+      // Guard against a pathologically tight SL producing an absurd notional
+      // size (tight SL → huge risk-based size). Parity with Price Engine:
+      // cap so `size × price ≤ balance × MAX_POSITION_LEVERAGE`.
+      const { size: cappedSize, capped } = capSizeByNotional(calculatedSize, entryPrice, accountBalance);
+      if (capped) {
+        this.strapi.log.warn(
+          `[AutoTrader] ⚠️ Size capped by notional ceiling (${MAX_POSITION_LEVERAGE}× balance): ` +
+          `${calculatedSize.toFixed(4)} → ${cappedSize.toFixed(4)} (${config.pair} @ ${entryPrice})`
+        );
+      }
+
       // Prilagodi dealing rules (minDealSize, increment) — zaokružuje NADOLE,
       // nikad nagore, da rizik ne pređe korisnikov podešeni risk %.
-      const { adjustedSize, belowMinimum } = adjustSizeForDealingRules(calculatedSize, rules.minDealSize, rules.increment);
+      const { adjustedSize, belowMinimum } = adjustSizeForDealingRules(cappedSize, rules.minDealSize, rules.increment);
 
       // 🔴 Ako je rizikom-definisana veličina ispod minimuma brokera, PRESKOČI trejd.
       // Upsizing na minDealSize bi riskirao VIŠE od korisnikovog risk %.

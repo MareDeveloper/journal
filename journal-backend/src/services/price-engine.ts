@@ -112,6 +112,13 @@ export interface LLMConfirmation {
    */
   stopLoss?: number;
   takeProfit?: number;
+  /**
+   * ATR(14) the node computed from the live market-context candle window at
+   * decision time. Carried through to executeTrade so SL/TP placement and
+   * position sizing use a REAL, volatility-aware ATR (instead of a flat 0.1%
+   * estimate that made the SL too tight on higher timeframes).
+   */
+  atr?: number;
 }
 
 // ================================================
@@ -2446,6 +2453,7 @@ ${zone.pair} ${zone.zoneDirection}: ${nodeFunnel.reason} (RR 1:${nodeFunnel.actu
           confidence: nodeFunnel.confidence,
           stopLoss: nodeFunnel.sltp.stopLoss ?? undefined,
           takeProfit: nodeFunnel.sltp.takeProfit ?? undefined,
+          atr: nodeAtr,
         };
       }
 
@@ -2746,6 +2754,12 @@ If ANY check fails: setupValid=false, explain which check failed.`;
         llmParsed.reasoning = `[Node override] ${nodeRecheck.reason}`;
       }
 
+      // Carry the node's real ATR(14) (from the live market-context window) into
+      // execution so SL/TP + sizing are volatility-aware.
+      if (!llmParsed.atr || llmParsed.atr <= 0) {
+        llmParsed.atr = nodeAtr;
+      }
+
       return llmParsed;
 
     } catch (err: any) {
@@ -2832,7 +2846,20 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     // 1. Izračunaj SL/TP/Size sa dinamičkim RR
     // ============================================
     const entryPrice = direction === 'BUY' ? tick.ask : tick.bid;
-    const atr = this.calculateSimpleATR(zone.epic);
+
+    // Real ATR(14): prefer the ATR the node computed from the live market-context
+    // candle window (the SAME context the decision was based on). The old
+    // calculateSimpleATR() returned a FLAT 0.1% of price regardless of
+    // timeframe/volatility → the SL was far too close on higher timeframes →
+    // oversized positions stopped by ordinary noise. Fall back to the simple
+    // estimate ONLY when the node ATR is unavailable.
+    const atr = llmResult.atr && llmResult.atr > 0
+      ? llmResult.atr
+      : this.calculateSimpleATR(zone.epic);
+    this.strapi.log.info(
+      `[PriceEngine] 📊 ATR for ${zone.pair} ${zone.timeframe}: ${atr.toFixed(5)} ` +
+      `(source: ${llmResult.atr && llmResult.atr > 0 ? 'node market-context ATR(14)' : 'simple 0.1% fallback'})`
+    );
 
     // Izračunaj Stop Loss — strukturalni (iza candle) ili ATR-based
     const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style);
