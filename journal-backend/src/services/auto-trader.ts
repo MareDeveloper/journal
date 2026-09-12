@@ -1546,6 +1546,13 @@ ${config.strategyDescription ? `Strategy description: ${config.strategyDescripti
 Trading style: ${config.style || 'Not specified'}
 Target Risk:Reward Ratio: 1:${config.riskRewardRatio || 2.0} ${config.riskRewardRatio ? '(from strategy)' : '(default 1:2)'}
 
+## HARD REJECTION FILTER — STRATEGY DESCRIPTION & CHECKLIST
+The strategy description above AND the pre-trade checklist in the setup data are HARD REJECTION CRITERIA, not suggestions.
+- Go through EVERY requirement in the strategy description and EVERY checklist item.
+- If the setup fails even ONE listed requirement (e.g. wrong candle pattern, missing confirmation candle, RR below the stated minimum, wrong trend context), you MUST set setupValid=false.
+- Do NOT approve a setup that fails a listed rule just because the zone or trend looks good. One failed item = REJECT.
+- In "reasoning", explicitly name which requirements PASSED and which FAILED.
+
 Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,

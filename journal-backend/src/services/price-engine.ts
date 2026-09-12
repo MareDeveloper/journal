@@ -127,6 +127,13 @@ export interface LLMConfirmation {
    * which degraded every signature to a single candle.
    */
   candles?: { open: number; high: number; low: number; close: number; volume?: number }[];
+  /**
+   * The live market context (candles + support/resistance + S/D zones) the node
+   * used at decision time. Carried through so the execution stop-loss can be
+   * placed BEYOND real structure (not just an ATR distance), matching auto-trader
+   * and the node's own worst-case/RR decision.
+   */
+  marketCtx?: any;
 }
 
 // ================================================
@@ -158,7 +165,7 @@ export class PriceEngine {
    * Checklista se menja samo ručnim editovanjem, pa je keš od 5 min dovoljan.
    * key: `${userId}`, value: { pendingCount: number, timestamp: number }
    */
-  private checklistCache: Map<string, { pendingCount: number; pendingItems: string[]; timestamp: number }> = new Map();
+  private checklistCache: Map<string, { pendingCount: number; checklistStr: string; timestamp: number }> = new Map();
   private readonly CHECKLIST_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minuta
 
   /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
@@ -2157,30 +2164,58 @@ Respond with this EXACT JSON structure. No other text:
   }
 
   /**
-   * Broj pending checklist stavki za korisnika (uz Cache, 5 min).
-   * Pending (semantičke) stavke prisiljavaju GRAY ZONE — LLM ih mora uvek
-   * da proveri (node ih ne ume deterministički, i ako bi ih "propuštao" na
-   * clean ACCEPT-u, ostale bi neproverene → bezbednosna rupa).
+   * Checklist podaci za korisnika (uz Cache, 5 min): broj pending stavki + tekst
+   * (pending + već potvrđene) spreman za LLM prompt.
+   *
+   * Pending stavke prisiljavaju GRAY ZONE (node ih ne ume deterministički
+   * proveriti), a njihov TEKST se sada šalje LLM-u kao HARD rejection filter.
+   * Ranije se slao SAMO broj, pa LLM nije znao KOJE stavke treba da proveri.
    */
-  private async getPendingChecklistCount(userId: number): Promise<number> {
+  private async getChecklistData(
+    userId: number
+  ): Promise<{ pendingCount: number; checklistStr: string }> {
     const cacheKey = `${userId}`;
     const cached = this.checklistCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < this.CHECKLIST_CACHE_TTL_MS) {
-      return cached.pendingCount || 0;
+      return { pendingCount: cached.pendingCount || 0, checklistStr: cached.checklistStr || '' };
     }
     try {
       const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
         where: { id: userId },
       });
-      const pendingItems = (user?.trading_plan?.checklistItems || [])
+      const items = (user?.trading_plan?.checklistItems || []) as any[];
+      const pendingItems = items
         .filter((item: any) => !item.checked)
-        .map((item: any) => String(item.text || '').trim());
-      const pendingCount = pendingItems.length;
-      this.checklistCache.set(cacheKey, { pendingCount, pendingItems, timestamp: Date.now() });
-      return pendingCount;
+        .map((item: any) => String(item.text || '').trim())
+        .filter(Boolean);
+      const checkedItems = items
+        .filter((item: any) => item.checked)
+        .map((item: any) => String(item.text || '').trim())
+        .filter(Boolean);
+
+      let checklistStr = '';
+      if (pendingItems.length > 0) {
+        checklistStr =
+          "## TRADER'S PRE-TRADE CHECKLIST — HARD REJECTION FILTER\n" +
+          'The setup MUST satisfy EVERY item below. If ANY item is NOT satisfied, set setupValid=false.\n' +
+          pendingItems.map((t: string) => `- [ ] ${t}`).join('\n');
+      }
+      if (checkedItems.length > 0) {
+        checklistStr +=
+          (checklistStr ? '\n\n' : '') +
+          '## PRE-TRADE CHECKLIST (already confirmed by the trader)\n' +
+          checkedItems.map((t: string) => `- [x] ${t}`).join('\n');
+      }
+
+      this.checklistCache.set(cacheKey, {
+        pendingCount: pendingItems.length,
+        checklistStr,
+        timestamp: Date.now(),
+      });
+      return { pendingCount: pendingItems.length, checklistStr };
     } catch {
       // non-critical — nastavi bez checkliste
-      return 0;
+      return { pendingCount: 0, checklistStr: '' };
     }
   }
 
@@ -2358,8 +2393,9 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         : (zone.entryZoneMin + zone.entryZoneMax) / 2 * 0.001;
 
       // Pending checklist stavke prisiljavaju GRAY ZONE da ih LLM proveri —
-      // node ih ne ume deterministički oproveriti (semantičke su).
-      const pendingChecklist = await this.getPendingChecklistCount(zone.userId);
+      // node ih ne ume deterministički oproveriti (semantičke su). Ovde uzimamo
+      // i TEKST stavki (checklistStr) da ga prosledimo LLM-u u promptu.
+      const { pendingCount: pendingChecklist, checklistStr } = await this.getChecklistData(zone.userId);
 
       const nodeFunnel = nodeDecisionFunnel({
         direction: zone.zoneDirection,
@@ -2418,6 +2454,7 @@ ${zone.pair} ${zone.zoneDirection}: ${nodeFunnel.reason} (RR 1:${nodeFunnel.actu
           takeProfit: nodeFunnel.sltp.takeProfit ?? undefined,
           atr: nodeAtr,
           candles: nodeCtx?.candles,
+          marketCtx: nodeCtx?.marketCtxAny,
         };
       }
 
@@ -2530,6 +2567,13 @@ If it says "doji" - look for a very small body candle showing indecision.
 Whatever patterns the trader describes, use THOSE patterns as your filter.
 Do NOT invent your own patterns. The trader's description is the PRIMARY source of truth.
 
+## HARD REJECTION FILTER — STRATEGY DESCRIPTION & CHECKLIST
+The trader's strategy description AND their pre-trade checklist are HARD REJECTION CRITERIA, not suggestions.
+- Go through EVERY requirement in the strategy description and EVERY checklist item.
+- If the setup fails even ONE listed requirement (e.g. wrong candle pattern, missing confirmation candle, RR below the stated minimum, wrong trend context), you MUST set setupValid=false.
+- Do NOT approve a setup that fails a listed rule just because the zone or trend looks good. One failed item = REJECT.
+- In the "reasoning" and the "rule_check" step, explicitly name which requirements PASSED and which FAILED.
+
 ## TREND RULE — CRITICAL: MULTI-TIMEFRAME ANALYSIS
 You will receive:
 1. **Primary timeframe** market data (EMA levels, trend direction, RSI, S/R levels, Supply/Demand zones)
@@ -2639,9 +2683,9 @@ ${trendInfo || '  (Market structure data unavailable)'}${aiZoneContextStr}
 - Upper wick ratio: ${candleRange > 0 ? ((candleWick / candleRange) * 100).toFixed(1) : '0'}%
 - Lower tail ratio: ${candleRange > 0 ? ((candleTail / candleRange) * 100).toFixed(1) : '0'}%
 - Body ratio: ${candleRange > 0 ? ((candleBody / candleRange) * 100).toFixed(1) : '0'}%
-
+${checklistStr ? '\n' + checklistStr + '\n' : ''}
 ## QUESTION
-Does this candle satisfy the trader's strategy rules (described above)?
+Does this candle satisfy the trader's strategy rules (described above) AND every pre-trade checklist item?
 Consider the trend direction, market structure, and candle pattern together.
 
 ### MULTI-TIMEFRAME CHECKLIST (answer these in your reasoning):
@@ -2649,9 +2693,10 @@ Consider the trend direction, market structure, and candle pattern together.
 2. ✅ / ❌ Is the higher timeframe trend aligned with the trade direction?
 3. ✅ / ❌ If trends conflict, does the candle show a clear rejection at a key level (Supply/Demand/ S-R)?
 4. ✅ / ❌ Does the candle pattern match the trader's strategy description?
+5. ✅ / ❌ Does the setup satisfy EVERY pre-trade checklist item listed above?
 
 If ALL checks pass: confirm setupValid=true.
-If ANY check fails: setupValid=false, explain which check failed.`;
+If ANY check fails: setupValid=false, and NAME the exact requirement(s) that failed.`;
 
       // Fakticki LLM poziv (gray zone) — broji se u statistiku.
       // Pre-LLM loss-memory hint: if this setup resembles a PAST LOSS, hand the
@@ -2740,6 +2785,9 @@ If ANY check fails: setupValid=false, explain which check failed.`;
       // from REAL candles (not the now-unfilled backtest cache).
       if (!llmParsed.candles || llmParsed.candles.length === 0) {
         llmParsed.candles = nodeCtx?.candles || [];
+      }
+      if (!llmParsed.marketCtx) {
+        llmParsed.marketCtx = nodeCtx?.marketCtxAny || undefined;
       }
 
       return llmParsed;
@@ -2844,7 +2892,7 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     );
 
     // Izračunaj Stop Loss — strukturalni (iza candle) ili ATR-based
-    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style);
+    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style, llmResult.marketCtx);
 
     // Odredi Risk:Reward ratio — dinamički, na osnovu prioriteta:
     //   1. zone.riskRewardRatio (manual, user-set)
@@ -3206,11 +3254,16 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     entryPrice: number,
     atr: number,
     candle?: CandleCloseEvent,
-    tradingStyle?: string
+    tradingStyle?: string,
+    structuralCtx?: any
   ): number {
-    // Ako imamo candle event, koristimo ga za strukturalni context
+    // Prefer the FULL live market context (candles + support/resistance + S/D
+    // zones) so the SL is placed BEYOND real structure. Fall back to the single
+    // just-closed candle only when the context is unavailable.
     let marketCtxForSL: any = undefined;
-    if (candle) {
+    if (structuralCtx && Array.isArray(structuralCtx.candles) && structuralCtx.candles.length > 0) {
+      marketCtxForSL = structuralCtx;
+    } else if (candle) {
       marketCtxForSL = {
         candles: [candle.candle],
       };
