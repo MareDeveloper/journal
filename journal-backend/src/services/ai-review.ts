@@ -403,14 +403,14 @@ export async function reviewClosedTrade(
   credentials: { apiKey: string; identifier: string; password: string },
   baseUrl: string,
   userId: number
-): Promise<void> {
+): Promise<{ lessonsLearned: string; mistakes: string; aiReviewSummary: string } | null> {
   try {
     const pair = trade.instrument_name;
     const direction = trade.direction;
 
     if (!pair) {
       strapi.log.warn(`[AI Review] Skipping trade #${trade.id}: no pair name`);
-      return;
+      return null;
     }
 
     strapi.log.info(`[AI Review] Starting review for trade #${trade.id} (${pair} ${direction})`);
@@ -429,7 +429,7 @@ export async function reviewClosedTrade(
 
     if (candles.length === 0) {
       strapi.log.warn(`[AI Review] No candle data for ${pair}, skipping review`);
-      return;
+      return null;
     }
 
     // Format candles for LLM
@@ -457,12 +457,12 @@ export async function reviewClosedTrade(
       aiConfig = await getUserAiConfig(strapi, userId);
     } catch (configErr: any) {
       strapi.log.warn(`[AI Review] Failed to get AI config for user ${userId}: ${configErr.message}`);
-      return;
+      return null;
     }
 
     if (!aiConfig.apiKey) {
       strapi.log.warn(`[AI Review] No AI API key for user ${userId}, skipping review`);
-      return;
+      return null;
     }
 
     // 6. Call LLM
@@ -471,7 +471,7 @@ export async function reviewClosedTrade(
 
     if (!review) {
       strapi.log.warn(`[AI Review] LLM returned no valid review for trade #${trade.id}`);
-      return;
+      return null;
     }
 
     // 7. Save to trade record
@@ -496,7 +496,12 @@ export async function reviewClosedTrade(
       strapi.log.info(`[AI Review] Lessons: ${review.lessonsLearned?.substring(0, 100)}...`);
       strapi.log.info(`[AI Review] Mistakes: ${review.mistakes?.substring(0, 100)}...`);
     }
+
+    // Return the review so trade-sync can feed the losses-only learning memory
+    // (the `mistakes` text) without a second DB read.
+    return review;
   } catch (err: any) {
     strapi.log.error(`[AI Review] Error reviewing trade #${trade.id}: ${err.message}`);
+    return null;
   }
 }

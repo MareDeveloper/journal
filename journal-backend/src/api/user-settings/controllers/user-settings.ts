@@ -120,23 +120,6 @@ export default {
         }
       }
 
-      // Check if user has Learning Engine features access (i owner mora biti u listi)
-      let hasLearningAccess = false;
-      if (ownerEmail) {
-        try {
-          const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
-            where: { email: ownerEmail },
-          });
-          if (ownerUser) {
-            const rawAccess = ownerUser.ai_learning_users;
-            const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
-            hasLearningAccess = accessUsers.includes(numericId);
-          }
-        } catch (e) {
-          // Default to false on error
-        }
-      }
-
       return {
         ...safeUser,
         hasApiKey: !!dbUser.ai_api_key,
@@ -147,8 +130,6 @@ export default {
         isOwner,
         hasAiTraderAccess,
         hasAutoTradeAccess,
-        hasLearningAccess,
-        validated_entry_mode: !!dbUser.validated_entry_mode,
         role: dbUser.role ? {
           id: dbUser.role.id,
           name: dbUser.role.name,
@@ -609,69 +590,6 @@ export default {
     }
   },
 
-  /** Owner-only: grant/revoke a user's access to the Learning Engine features. */
-  async toggleLearningEngineAccess(ctx) {
-    const user = ctx.state.user;
-    if (!user) return ctx.unauthorized('You must be logged in');
 
-    const { userId: targetUserId, allow } = ctx.request.body;
-    if (!targetUserId || allow === undefined) {
-      return ctx.badRequest('Missing required fields: userId, allow');
-    }
-
-    try {
-      let numericId;
-      if (typeof user.id === 'number') {
-        numericId = user.id;
-      } else if (typeof user.id === 'string' && /^[0-9]+$/.test(user.id)) {
-        numericId = parseInt(user.id, 10);
-      } else {
-        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
-          where: { documentId: user.id },
-        });
-        if (!userByDocId) return ctx.notFound('User not found');
-        numericId = userByDocId.id;
-      }
-
-      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
-        where: { id: numericId },
-      });
-      if (!dbUser) return ctx.notFound('Authenticated user not found');
-
-      const ownerEmail = process.env.JOURNAL_USER_EMAIL;
-      strapi.log.info(
-        `[UserSettings] Learning toggle DEBUG: ctxUser.id=${typeof user.id === 'string' ? user.id : JSON.stringify(user.id)}, numericId=${numericId}, targetUserId=${targetUserId}, dbUser.email=${dbUser.email}, ownerEmail=${ownerEmail}, isOwner=${dbUser.email === ownerEmail}`
-      );
-      if (!ownerEmail || dbUser.email !== ownerEmail) {
-        return ctx.forbidden('Only the app owner can manage Learning Engine access');
-      }
-
-      const rawAccess = dbUser.ai_learning_users;
-      const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
-      const targetId = Number(targetUserId);
-
-      let updatedList;
-      if (allow) {
-        updatedList = accessUsers.includes(targetId) ? accessUsers : [...accessUsers, targetId];
-      } else {
-        updatedList = accessUsers.filter((id: number) => id !== targetId);
-      }
-
-      await strapi.db.query('plugin::users-permissions.user').update({
-        where: { id: numericId },
-        data: { ai_learning_users: updatedList },
-      });
-
-      strapi.log.info(
-        '[UserSettings] Learning Engine access ' + (allow ? 'granted' : 'revoked') +
-        ' for user ' + targetUserId + ' by owner (' + ownerEmail + ')'
-      );
-
-      return { ok: true, learningUsers: updatedList };
-    } catch (error) {
-      strapi.log.error('Failed to toggle Learning Engine access:', error);
-      return ctx.badRequest(error.message);
-    }
-  },
 };
 

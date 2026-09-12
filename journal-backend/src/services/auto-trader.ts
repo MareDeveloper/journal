@@ -1053,7 +1053,130 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       return;
     }
 
-    // Emituj engine log: LLM confirmed (ili Node accepted bez LLM-a)
+    // ================================================
+    // NEWS GUARD — pre izvršenja trejda
+    // ================================================
+    // Node je (i LLM u sivoj zoni) već prihvatio setup. Ako je visoko-imaktan
+    // ekonomski događaj blizu ulaza, ne ulazimo u trejd.
+    let newsBlocked = false;
+    let newsReason = '';
+    try {
+      // News Guard — proveri high-impact news oko entry-a. Automatski preskače
+      // kada korisnik nije uključio News Guard ili nema Finnhub ključ.
+      const { getNewsGuardVerdict } = await import('./news-filter.js');
+      const verdict = await getNewsGuardVerdict(this.strapi, config.userId, config.pair);
+      if (verdict.hasHighImpact) {
+        const events = verdict.blockingEvents.map((e: any) => `${e.country} ${e.event}`).join(', ');
+        newsBlocked = true;
+        newsReason = `High-impact news near entry: ${events}`;
+        this.strapi.log.warn(`[AutoTrader] 🗞️ News Guard: ${newsReason}`);
+      }
+    } catch {
+      // news-filter nije dostupan — nastavi bez news-guard-a (soft-degrade).
+    }
+
+    // News Guard — high-impact news near entry → do not enter.
+    if (newsBlocked) {
+      this.strapi.log.warn(`[AutoTrader] 🗞️ News Guard block ${config.pair}: ${newsReason}`);
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'news_blocked',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message: `[Auto] 🗞️ Blocked: ${newsReason}`,
+        timestamp: Date.now(),
+      });
+      state.lastAnalyzedCandleKey = currentCandleKey;
+      return;
+    }
+
+    // ============================================
+    // LOST-SETUP MEMORY — avoid repeating a losing setup
+    // --------------------------------------------
+    // Silent, losses-only learning. If this EXACT setup (same signature key)
+    // was already closed at a loss, skip the entry to prevent a repeat loss.
+    // A merely SIMILAR setup is NOT skipped — it only trims confidence. This
+    // never hard-blocks the system; it just avoids repeating a known mistake.
+    // ============================================
+    let lostBlocked = false;
+    try {
+      const { checkLostTradeMemory } = await import('./learning-engine.js');
+      const { buildSetupSignature, signatureKey } = await import('./setup-signature.js');
+
+      // Build a live entry signature from the already-fetched market context.
+      const liveCtx = marketCtx?.candles || [];
+      const liveSig = buildSetupSignature(liveCtx, {
+        strategy: config.strategyName,
+        pair: config.pair,
+        timeframe: config.timeframe,
+        direction: (matchedZone.direction as 'BUY' | 'SELL') || 'BUY',
+        entry: 0,
+        stopLoss: 0,
+        fallbackRR: 0,
+      });
+
+      const lost = await checkLostTradeMemory(this.strapi, config.userId, liveSig);
+
+      if (lost.matched && lost.exact) {
+        // Identical setup already lost before → skip this entry.
+        lostBlocked = true;
+        const reason = `Trade rejected: an identical setup was lost before — avoiding a repeat loss.`;
+        this.strapi.log.warn(`[AutoTrader] 🛑 ${config.pair}: ${reason} (matched "${lost.title}")`);
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'loss_history_blocked',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] 🛑 ${reason}`,
+          signatureKey: signatureKey(liveSig),
+          timestamp: Date.now(),
+        });
+        // AI REASONING polje mora prikazati ODBIJANJE, a ne "approved" — jer je
+        // Node tiho odbio trejd zbog istorije gubitka.
+        this.emitSocketEvent('price-engine:ai-reasoning', {
+          userId: config.userId,
+          phase: 'phase3',
+          type: 'llm_rejected',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          strategyName: config.strategyName,
+          direction: matchedZone.direction,
+          confidence: 0,
+          reasoning: reason,
+          timestamp: Date.now(),
+        });
+      } else if (lost.matched) {
+        // Similar (not identical) past loss → keep the trade but size conservatively.
+        const original = llmResult.confidence || 0;
+        llmResult.confidence = Math.max(0, original - 10);
+        this.strapi.log.warn(
+          `[AutoTrader] ⚠️ Similar to a past loss "${lost.title}": confidence ${original}% -> ${llmResult.confidence}%. Not blocking — sizing conservatively.`
+        );
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'loss_history_similar',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] ⚠️ Similar to a past losing setup — confidence reduced. Not blocking.`,
+          timestamp: Date.now(),
+        });
+      }
+
+      if (lostBlocked) {
+        state.lastAnalyzedCandleKey = currentCandleKey;
+        return;
+      }
+    } catch (sigErr: any) {
+      // Loss-history check must never break normal operation — soft-degrade.
+      this.strapi.log.warn(`[AutoTrader] ⚠️ Loss-history check skipped: ${sigErr.message}`);
+    }
+
+    // Emituj engine log: LLM confirmed (ili Node accepted bez LLM-a) — TEK SADA,
+    // NAKON što su prošli svi tihi odbijački filteri (news guard + loss-history),
+    // da front-end nikad ne prikaže "approved" za trejd koji je zapravo odbijen.
     this.emitSocketEvent('price-engine:log', {
       userId: config.userId,
       phase: 'phase3',
@@ -1079,188 +1202,6 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       entryZoneMax: matchedZone.max,
       timestamp: Date.now(),
     });
-
-    // ================================================
-    // LEARNING ENGINE MEMORY CHECK — pre izvršenja trejda
-    // ================================================
-    // Node je (i LLM u sivoj zoni) već prihvatio setup. Ovde primenjujemo
-    // "memory" — šta je korisnik ranije naučio (Playbook-winning setups,
-    // anti-patterns, news-guard, streak). Hard-blocking anti-pattern ili
-    // high-impact news → ne ulazimo u trejd.
-    let newsBlocked = false;
-    let newsReason = '';
-    try {
-      // News Guard — proveri high-impact news oko entry-a. Automatski preskače
-      // kada korisnik nije uključio News Guard ili nema Finnhub ključ.
-      const { getNewsGuardVerdict } = await import('./news-filter.js');
-      const verdict = await getNewsGuardVerdict(this.strapi, config.userId, config.pair);
-      if (verdict.hasHighImpact) {
-        const events = verdict.blockingEvents.map((e: any) => `${e.country} ${e.event}`).join(', ');
-        newsBlocked = true;
-        newsReason = `High-impact news near entry: ${events}`;
-        this.strapi.log.warn(`[AutoTrader] 🗞️ News Guard: ${newsReason}`);
-      }
-    } catch {
-      // news-filter nije dostupan — nastavi bez news-guard-a (soft-degrade).
-    }
-
-    try {
-      const { getPreTradeMemoryCheck } = await import('./learning-engine.js');
-      const memory = await getPreTradeMemoryCheck(this.strapi, config.userId, {
-        pair: config.pair,
-        timeframe: config.timeframe,
-        direction: (matchedZone.direction as 'BUY' | 'SELL') || undefined,
-        strategyName: config.strategyName,
-        style: config.style,
-        atr: nodeAtr,
-      });
-      if (newsBlocked) {
-        this.strapi.log.warn(`[AutoTrader] 🧠 News Guard block ${config.pair}: ${newsReason}`);
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'news_blocked',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] 🗞️ Blocked: ${newsReason}`,
-          timestamp: Date.now(),
-        });
-        state.lastAnalyzedCandleKey = currentCandleKey;
-        return;
-      }
-
-      if (memory.blocked || memory.verdict === 'matches_block_anti' || memory.verdict === 'news_high_impact') {
-        this.strapi.log.warn(
-          `[AutoTrader] 🧠 Memory BLOCK ${config.pair}: ${memory.suggested || memory.verdict} (${memory.reasons.join('; ')})`
-        );
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'memory_blocked',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] 🧠 Blocked by learning memory: ${memory.suggested || memory.verdict}`,
-          timestamp: Date.now(),
-        });
-        state.lastAnalyzedCandleKey = currentCandleKey;
-        return;
-      }
-
-      // Winning setup → mali confidence boost (samo ako je već inače prošao sve).
-      if (memory.verdict === 'matches_winning' && memory.boost) {
-        llmResult.confidence = Math.min(99, Math.round((llmResult.confidence || 0) + memory.boost * 100));
-        this.strapi.log.info(
-          `[AutoTrader] 🧠 Memory boost: recognized winning setup "${memory.matchedPattern?.title}" → confidence ${llmResult.confidence}%`
-        );
-      }
-      if (memory.verdict === 'streak_warning') {
-        this.strapi.log.warn(`[AutoTrader] 🧠 Memory streak warning: ${memory.suggested}`);
-      }
-    } catch (memoryErr: any) {
-      // Memory check ne sme da blokira normalan rad — soft-degrade.
-      this.strapi.log.warn(`[AutoTrader] ⚠️ Memory check skipped: ${memoryErr.message}`);
-    }
-
-    // ============================================
-    // C5 — APPROVED SIGNATURE MATCHER (Auto-Trader)
-    // --------------------------------------------
-    // Same gating as Price Engine: compare the candidate against approved
-    // winning / anti patterns by entry signature.
-    //   • approved anti match         → BLOCK (don't enter)
-    //   • approved winner match       → boost confidence + proceed
-    //   • validated-entry mode + no winner match → BLOCK (strict)
-    // ============================================
-    let sigBlocked = false;
-    let sigBlockReason = '';
-    try {
-      const { matchApprovedSignatures, getValidatedEntryMode } = await import('./learning-engine.js');
-      const { buildSetupSignature } = await import('./setup-signature.js');
-
-      // Build a live entry signature from the already-fetched market context
-      // candle window (mirrors what backtest uses: a real pre-entry window).
-      const liveCtx = marketCtx?.candles || [];
-      const liveSig = buildSetupSignature(liveCtx, {
-        strategy: config.strategyName,
-        pair: config.pair,
-        timeframe: config.timeframe,
-        direction: (matchedZone.direction as 'BUY' | 'SELL') || 'BUY',
-        entry: 0,
-        stopLoss: 0,
-        fallbackRR: 0,
-      });
-
-      const match = await matchApprovedSignatures(this.strapi, config.userId, liveSig);
-
-      // Approved anti-pattern/blocking match → no entry.
-      if (match.anti) {
-        sigBlocked = true;
-        sigBlockReason = `Matches approved losing/anti-pattern "${match.anti.title}". Not entering.`;
-        this.strapi.log.warn(`[AutoTrader] 🚫 Signature block ${config.pair}: ${sigBlockReason}`);
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'signature_blocked',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] 🚫 Signature block: ${sigBlockReason}`,
-          timestamp: Date.now(),
-        });
-      } else {
-        // Approved winner match → boost confidence.
-        if (match.winner) {
-          llmResult.confidence = Math.min(99, Math.round((llmResult.confidence || 0) + 5));
-          this.strapi.log.info(
-            `[AutoTrader] 🧠 Approved-signature WINNER match "${match.winner.title}" → confidence ${llmResult.confidence}%`
-          );
-        } else {
-          // Validated-entry "strict" mode.
-          const mode = await getValidatedEntryMode(this.strapi, config.userId);
-          if (mode.enabled && mode.hasApprovedWinner) {
-            sigBlocked = true;
-            sigBlockReason = `Validated-entry mode ON: candidate does not match any approved winning setup. Not entering.`;
-            this.strapi.log.warn(`[AutoTrader] 🚫 ${sigBlockReason}`);
-            this.emitSocketEvent('price-engine:log', {
-              userId: config.userId,
-              phase: 'phase3',
-              status: 'validated_no_match',
-              pair: config.pair,
-              timeframe: config.timeframe,
-              message: `[Auto] 🚫 ${sigBlockReason}`,
-              timestamp: Date.now(),
-            });
-          }
-        }
-      }
-
-      // Approved warning-anti (severity 'warning', e.g. an auto-ingested recurring
-      // loser). NOT a hard block — the design is "explore & learn". Apply a
-      // confidence nudge so sizing is conservative on a setup seen lose repeatedly,
-      // and log it for auditing.
-      if (!sigBlocked && match.warningAnti) {
-        const original = llmResult.confidence || 0;
-        llmResult.confidence = Math.max(0, original - 10);
-        this.strapi.log.warn(
-          `[AutoTrader] RECURRING-LOSER caution "${match.warningAnti.title}": confidence ${original}% -> ${llmResult.confidence}%. Not blocking — sizing conservatively.`
-        );
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'signature_warning',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] Recurring-loser caution: "${match.warningAnti.title}" (confidence -10). Not blocking.`,
-          timestamp: Date.now(),
-        });
-      }
-
-      if (sigBlocked) {
-        state.lastAnalyzedCandleKey = currentCandleKey;
-        return;
-      }
-    } catch (sigErr: any) {
-      // Approve matcher ne sme da blokira normalan rad — soft-degrade.
-      this.strapi.log.warn(`[AutoTrader] ⚠️ Signature matcher skipped: ${sigErr.message}`);
-    }
 
     // Proveri daily limit PRE izvršenja trejda (dodatna sigurnosna provera).
     // Po korisniku (svi parovi), identično price-engine-u.
@@ -1635,22 +1576,35 @@ ${checklistStr}
 `;
 
     try {
-      // Pre-LLM learning-memory hint so the user's historical patterns weigh in.
+      // Pre-LLM loss-memory hint: if this setup resembles a PAST LOSS, hand the
+      // recorded `mistakes` to the LLM so it can weigh avoiding the same error.
       let memoryHint = '';
       try {
-        const { getPreTradeMemoryCheck } = await import('./learning-engine.js');
-        const preMemory = await getPreTradeMemoryCheck(this.strapi, config.userId, {
-          pair: config.pair, timeframe: config.timeframe,
-          direction: (zones?.[0]?.direction as 'BUY' | 'SELL') || undefined,
-          strategyName: config.strategyName, style: config.style,
+        const { checkLostTradeMemory } = await import('./learning-engine.js');
+        const { buildSetupSignature } = await import('./setup-signature.js');
+        const liveCtx = marketCtx?.candles?.length
+          ? marketCtx.candles
+          : (lastCandle ? [lastCandle] : []);
+        const liveSig = buildSetupSignature(liveCtx, {
+          strategy: config.strategyName,
+          pair: config.pair,
+          timeframe: config.timeframe,
+          direction: (zones?.[0]?.direction as 'BUY' | 'SELL') || 'BUY',
+          entry: 0,
+          stopLoss: 0,
+          fallbackRR: 0,
         });
-        if (preMemory.verdict === 'matches_warning_anti') {
-          memoryHint = 'WARNING: flagged as a setup you have historically struggled with.\n' + (preMemory.suggested || '') + '\nReasons: ' + (preMemory.reasons || []).join(' ') + '\nIf not clearly strong, lean REJECT.';
-        } else if (preMemory.verdict === 'matches_winning' && preMemory.matchedPattern) {
-          memoryHint = 'HINT: matches a winning setup you profit from ("' + preMemory.matchedPattern.title + '"). Mild positive, still apply filters.';
+        const lost = await checkLostTradeMemory(this.strapi, config.userId, liveSig);
+        if (lost.matched) {
+          memoryHint =
+            'PAST LOSS ON A VERY SIMILAR SETUP' +
+            (lost.title ? ` ("${lost.title}")` : '') +
+            '. You previously lost on this setup. Recorded mistakes were: ' +
+            (lost.mistakes || 'not recorded') +
+            '. If this setup is not clearly stronger than before, lean REJECT.';
         }
       } catch (memErr) { /* non-blocking soft-degrade */ }
-      if (memoryHint) userPrompt += '\n\n## LEARNING MEMORY\n' + memoryHint;
+      if (memoryHint) userPrompt += '\n\n## PAST LOSS MEMORY\n' + memoryHint;
 
       const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
       const cleaned = rawResponse.replace(/```json\n?/gi, '').replace(/```\n?/g, '').trim();
@@ -1840,27 +1794,6 @@ ${checklistStr}
     }
     // ================================================
     // KRAJ SPREAD CIRCUIT BREAKER
-    // ================================================
-
-    // ================================================
-    // BACKTEST GATE — ne izvršavaj trejd dok se skida istorijski data
-    // ================================================
-    // Kada backtest engine vuče 90 dana istorije kroz globalni rate limiter,
-    // privremeno preskačemo live egzekuciju da ne bi iscrpili budžet zahteva.
-    try {
-      const { checkBacktestGate } = await import('./backtest-data.js');
-      const gate = checkBacktestGate();
-      if (gate.busy) {
-        this.strapi.log.warn(
-          `[AutoTrader] ⏭️ Skipping execution for ${config.pair}: backtest data download in progress (${gate.details}). Live trade deferred.`
-        );
-        return;
-      }
-    } catch {
-      // backtest-data nije dostupan — nastavi bez gate-a (soft-degrade).
-    }
-    // ================================================
-    // KRAJ BACKTEST GATE
     // ================================================
 
     this.strapi.log.info(

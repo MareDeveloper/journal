@@ -1,25 +1,21 @@
 /**
- * Backtest Data Service
+ * Candle Cache Service (shared)
  *
- * Request-budget-safe historical candle loader for the Backtesting Engine.
+ * Request-budget-safe candle loader shared by the live engines (Price Engine /
+ * Auto-Trader) to build PRE-ENTRY setup signatures WITHOUT extra HTTP calls.
+ *
+ * NOTE: this used to be the Backtest Engine's data layer. The backtest feature
+ * was removed, but the candle cache remains because live signature building
+ * (`readRecentCachedCandles`) depends on it. Live engines no longer consult a
+ * backtest gate.
  *
  * KEY DESIGN GOALS (rate-limit discipline):
  *   1. CACHE-FIRST — before any Capital.com call, check the `backtest-candle`
- *      cache. Repeat backtests and the live Playbook scanner cost ZERO requests.
+ *      cache. Repeat reads cost ZERO requests.
  *   2. RESOLUTION-AWARE — 90-day scans use HOUR / HOUR_4 / DAY (bounded pages).
  *      5m/15m are capped to Capital's limited intraday depth (~a few days).
  *   3. SEQUENTIAL, RATE-LIMITED — every fetch goes through executeWithRetry()
  *      (global 3 req/s token bucket) and pages run one-after-another.
- *   4. BACKTEST GATE — while a large download is draining the bucket, live
- *      auto-execution (Price Engine / Auto-Trader) can pause via checkGate().
- *
- * 90-day request budget (worst case, per pair):
- *   - HOUR   ≈ 2160 candles  → ~3 pages of 1000 →  ~3 requests
- *   - HOUR_4 ≈  540 candles  →  ~1 page          →  ~1 request
- *   - DAY    ≈   90 candles  →  ~1 page          →  ~1 request
- *   - 5m/15m → capped window (see below)         →  2-4 requests
- * With ≤ 2 monitored pairs, a full 90-day backtest ≈ 2-8 requests first run,
- * then 0 forever.
  */
 
 import 'dotenv/config';

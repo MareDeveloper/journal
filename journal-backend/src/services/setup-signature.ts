@@ -4,9 +4,8 @@
  * Captures a compact, comparable "entry signature" from the PRE-ENTRY candle
  * context so the Learning Engine can recognize the SAME setup appearing again
  * on live price (from memory) OR a clearly-distinct (losing) setup it should
- * avoid. Used identically by:
- *   - price-engine (live decision, Phase 3)
- *   - backtest-engine (simulated setups)
+ * avoid. Used by the live engines:
+ *   - price-engine / auto-trader (live decision)
  * and stored inside `learned-pattern.conditions` for later matching.
  *
  * "Node-first, LLM-as-filter": the signature is produced deterministically by

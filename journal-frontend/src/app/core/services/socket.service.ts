@@ -14,7 +14,6 @@ import { Observable, Subject, filter } from 'rxjs';
 import { io, Socket } from 'socket.io-client';
 import { environment } from '../../../environments/environment';
 import { AuthService } from './auth.service';
-import { BacktestStatusEvent, BacktestStats } from './playbook.service';
 
 export interface TradeAlertEvent {
   type: 'pending_review' | 'executed' | 'pending';
@@ -130,10 +129,6 @@ export class SocketService implements OnDestroy {
   private priceEngineLogSubject = new Subject<PriceEngineLogEvent>();
   /** Subject za price-engine:ai-reasoning događaje */
   private aiReasoningSubject = new Subject<AiReasoningEvent>();
-  /** Subject za backtest:status događaje */
-  private backtestStatusSubject = new Subject<BacktestStatusEvent>();
-  /** Subject za backtest:result događaje (final BacktestStats emitted when done) */
-  private backtestResultSubject = new Subject<BacktestStats>();
 
   /** Heartbeat timer za održavanje aktivne sesije */
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -149,8 +144,6 @@ export class SocketService implements OnDestroy {
     this.tradeExecutedSubject.complete();
     this.priceEngineLogSubject.complete();
     this.aiReasoningSubject.complete();
-    this.backtestStatusSubject.complete();
-    this.backtestResultSubject.complete();
   }
 
   /**
@@ -235,14 +228,6 @@ export class SocketService implements OnDestroy {
         this.aiReasoningSubject.next(data);
       });
 
-      this.socket.on('backtest:status', (data: BacktestStatusEvent) => {
-        this.backtestStatusSubject.next(data);
-      });
-
-      this.socket.on('backtest:result', (data: BacktestStats) => {
-        this.backtestResultSubject.next(data);
-      });
-
     } catch (err: any) {
       this.isConnecting = false;
     }
@@ -306,20 +291,6 @@ export class SocketService implements OnDestroy {
         return this.userId === null || data.userId === this.userId;
       })
     );
-  }
-
-  /**
-   * Observable za backtest:status događaje (running / done / error).
-   */
-  onBacktestStatus(): Observable<BacktestStatusEvent> {
-    return this.backtestStatusSubject.asObservable();
-  }
-
-  /**
-   * Observable za backtest:result događaje (final BacktestStats emitted when done).
-   */
-  onBacktestResult(): Observable<BacktestStats> {
-    return this.backtestResultSubject.asObservable();
   }
 
   /**

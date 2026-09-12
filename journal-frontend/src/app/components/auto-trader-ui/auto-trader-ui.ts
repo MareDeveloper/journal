@@ -386,12 +386,13 @@ export class AutoTraderUi implements OnInit, OnDestroy {
 
   getEngineLogStatusIcon(log: PriceEngineLogEvent): string {
     const success = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed', 'node_accepted'];
-    const fail = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject'];
+    const fail = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject', 'loss_history_blocked', 'news_blocked'];
     if (success.includes(log.status)) return 'fa-circle-check';
     if (fail.includes(log.status)) return 'fa-circle-xmark';
     if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
     if (log.status === 'node_gray_zone') return 'fa-arrows-turn-to-dots';
     if (log.status === 'watching') return 'fa-eye';
+    if (log.status === 'loss_history_similar') return 'fa-triangle-exclamation';
     if (log.status === 'activated') return 'fa-triangle-exclamation';
     if (log.status === 'spread_warning') return 'fa-triangle-exclamation';
     if (log.status === 'reset') return 'fa-circle-check';
@@ -401,13 +402,14 @@ export class AutoTraderUi implements OnInit, OnDestroy {
 
   getEngineLogStatusClass(log: PriceEngineLogEvent): string {
     const success = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed', 'node_accepted'];
-    const fail = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject'];
+    const fail = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject', 'loss_history_blocked', 'news_blocked'];
     if (success.includes(log.status)) return 'log-success';
     if (fail.includes(log.status)) return 'log-fail';
     if (log.status === 'llm_calling') return 'log-pending';
     if (log.status === 'node_gray_zone') return 'log-pending';
     if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
     if (log.status === 'watching') return 'log-info';
+    if (log.status === 'loss_history_similar') return 'log-warning';
     if (log.status === 'activated' || log.status === 'spread_warning') return 'log-warning';
     if (log.status === 'reset') return 'log-success';
     if (log.status === 'skipped_spread') return 'log-fail';
