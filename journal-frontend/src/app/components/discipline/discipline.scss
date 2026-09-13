@@ -1261,6 +1261,30 @@ textarea.add-input {
     }
 }
 
+/* Trade-quality gate badges on strategy card */
+.card-gates {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-top: 0.25rem;
+}
+
+.gate-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    background: rgba(139, 92, 246, 0.12);
+    color: #8b5cf6;
+    padding: 0.2rem 0.5rem;
+    border-radius: 4px;
+    font-size: 0.7rem;
+    font-weight: 700;
+
+    i {
+        font-size: 0.65rem;
+    }
+}
+
 /* Auto-Trade toggle switch in card-actions */
 .auto-trade-toggle {
     position: relative;

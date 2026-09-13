@@ -85,6 +85,8 @@ export interface ActiveZone {
   trendFollowingOnly?: boolean;
   /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
   requireConfirmationCandle?: boolean;
+  /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
+  avoidRangingMarket?: boolean;
 }
 
 /**
@@ -151,6 +153,11 @@ export interface StrategyRaw {
    * ako se poslednja sveća zatvorila u smeru trejda i iznad/ispod prethodne.
    */
   requireConfirmationCandle?: boolean;
+  /**
+   * Per-strategy opt-in: odbij ulaz kada tržište rangira / je choppy
+   * (EMA20/50 blizu = flat, ili česte promene smera = whipsaw).
+   */
+  avoidRangingMarket?: boolean;
   /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.
@@ -489,6 +496,7 @@ function parseStrategy(
         enforceTargetRR: strategy.enforceTargetRR === true,
         trendFollowingOnly: strategy.trendFollowingOnly === true,
         requireConfirmationCandle: strategy.requireConfirmationCandle === true,
+        avoidRangingMarket: strategy.avoidRangingMarket === true,
         // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
         ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
       });

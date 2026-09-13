@@ -77,6 +77,10 @@ export interface NodeFunnelInput {
   /** Market context (za SL/TP strukturalnu analizu). */
   marketCtx?: {
     candles: { high: number; low: number; close: number; open: number }[];
+    ema20?: number;
+    ema50?: number;
+    rsi14?: number;
+    trend?: string;
     supportLevels?: number[];
     resistanceLevels?: number[];
     supplyZones?: { min: number; max: number }[];
@@ -104,6 +108,8 @@ export interface NodeFunnelInput {
   requireConfirmationCandle?: boolean;
   /** Prethodna zatvorena sveća (za confirmation-candle proveru). */
   prevCandle?: { high: number; low: number; open: number; close: number };
+  /** Ako true → odbij ulaz kada tržište rangira / je choppy. */
+  avoidRangingMarket?: boolean;
 }
 
 /** Rezultat node funnel klasifikacije. */
@@ -168,6 +174,64 @@ function assessWick(
   if (rejectionRatio >= 0.4) return 75;   // dobra reakcija
   if (rejectionRatio >= 0.25) return 60;  // prosečna
   return 40;                              // slaba / bez jasne reakcije
+}
+
+/**
+ * Deterministička procena režima tržišta iz dostupnih indikatora (bez LLM-a).
+ *
+ * 'ranging' = EMA20 i EMA50 su blizu (flat, nema trenda) ILI dolazi do čestih
+ * promena smera (choppy/whipsaw) uz slabu separaciju EMA. 'trending' = EMA jasno
+ * razdvojene i bez whipsaw-a. 'unknown' = nedovoljno podataka (ne blokira).
+ */
+function assessMarketRegime(
+  ctx: NodeFunnelInput['marketCtx'] | undefined,
+  price: number
+): { regime: 'trending' | 'ranging' | 'unknown'; reason: string } {
+  const ema20 = ctx?.ema20;
+  const ema50 = ctx?.ema50;
+  const emaSepPct =
+    ema20 && ema50 && price > 0 ? (Math.abs(ema20 - ema50) / price) * 100 : null;
+
+  // Choppiness: udeo promena smera među uzastopnim zatvaranjima.
+  const closes = (ctx?.candles || [])
+    .map((c) => c.close)
+    .filter((n) => Number.isFinite(n));
+  let chopRatio: number | null = null;
+  if (closes.length >= 6) {
+    const win = closes.slice(-15);
+    let flips = 0;
+    for (let i = 2; i < win.length; i++) {
+      const d1 = win[i - 1] - win[i - 2];
+      const d2 = win[i] - win[i - 1];
+      if (d1 !== 0 && d2 !== 0 && Math.sign(d1) !== Math.sign(d2)) flips++;
+    }
+    chopRatio = flips / (win.length - 2);
+  }
+
+  const trend = (ctx?.trend || '').toLowerCase();
+
+  // Jasno trending: EMA dobro razdvojene i bez izraženog whipsaw-a.
+  if (emaSepPct !== null && emaSepPct >= 0.25 && (chopRatio === null || chopRatio < 0.55)) {
+    return {
+      regime: 'trending',
+      reason: `EMA20/50 separated ${emaSepPct.toFixed(3)}% of price, no whipsaw`,
+    };
+  }
+
+  const flatEma = emaSepPct !== null && emaSepPct < 0.10;
+  const choppy =
+    chopRatio !== null && chopRatio >= 0.55 && (emaSepPct === null || emaSepPct < 0.22);
+  const neutralFlat = trend === 'neutral' && (emaSepPct === null || emaSepPct < 0.15);
+
+  if (flatEma || choppy || neutralFlat) {
+    const bits: string[] = [];
+    if (emaSepPct !== null) bits.push(`EMA20/50 separation ${emaSepPct.toFixed(3)}%`);
+    if (chopRatio !== null) bits.push(`direction-flip ratio ${chopRatio.toFixed(2)}`);
+    if (trend) bits.push(`trend ${trend}`);
+    return { regime: 'ranging', reason: bits.join(', ') || 'flat/choppy context' };
+  }
+
+  return { regime: 'unknown', reason: 'insufficient/neutral context' };
 }
 
 // ================================================
@@ -293,6 +357,20 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
       return {
         classification: 'reject',
         reason: `Confirmation candle required: the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation).`,
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
+  }
+
+  // 7. Avoid ranging/choppy market — per-strategy opt-in.
+  if (input.avoidRangingMarket) {
+    const regime = assessMarketRegime(input.marketCtx, entryPrice);
+    if (regime.regime === 'ranging') {
+      return {
+        classification: 'reject',
+        reason: `Avoid-ranging ON: market looks ranging/choppy (${regime.reason}). Waiting for a trending market.`,
         confidence: 0,
         actualRR,
         sltp,

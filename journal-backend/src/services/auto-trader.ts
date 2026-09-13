@@ -46,6 +46,8 @@ export interface AutoTradeConfig {
   trendFollowingOnly?: boolean;
   /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
   requireConfirmationCandle?: boolean;
+  /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
+  avoidRangingMarket?: boolean;
   /** Da li auto-trader sme da trguje za ovog korisnika i kada je izlogovan (nema aktivnu sesiju) */
   runsWhenLoggedOut: boolean;
 }
@@ -916,6 +918,7 @@ export class AutoTrader {
       enforceTargetRR: config.enforceTargetRR === true,
       trendFollowingOnly: config.trendFollowingOnly === true,
       requireConfirmationCandle: config.requireConfirmationCandle === true,
+      avoidRangingMarket: config.avoidRangingMarket === true,
       prevCandle,
     });
 
@@ -1571,6 +1574,12 @@ The strategy description above AND the pre-trade checklist in the setup data are
 - If the setup fails even ONE listed requirement (e.g. wrong candle pattern, missing confirmation candle, RR below the stated minimum, wrong trend context), you MUST set setupValid=false.
 - Do NOT approve a setup that fails a listed rule just because the zone or trend looks good. One failed item = REJECT.
 - In "reasoning", explicitly name which requirements PASSED and which FAILED.
+${config.avoidRangingMarket ? `
+## MARKET REGIME — AVOID RANGING/CHOPPY (this strategy's rule)
+This strategy is set to AVOID ranging/choppy markets. If the price action looks
+ranging (flat, oscillating between levels, no directional structure) or choppy
+(frequent reversals/whipsaws, no follow-through), you MUST set setupValid=false
+regardless of how good the zone looks.` : ''}
 
 Respond with this EXACT JSON structure:
 {
@@ -2301,6 +2310,7 @@ ${checklistStr}
             enforceTargetRR: activeStrategy.enforceTargetRR === true,
             trendFollowingOnly: activeStrategy.trendFollowingOnly === true,
             requireConfirmationCandle: activeStrategy.requireConfirmationCandle === true,
+            avoidRangingMarket: activeStrategy.avoidRangingMarket === true,
             runsWhenLoggedOut,
           };
 

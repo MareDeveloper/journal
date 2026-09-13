@@ -2415,6 +2415,7 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         enforceTargetRR: zone.enforceTargetRR === true,
         trendFollowingOnly: zone.trendFollowingOnly === true,
         requireConfirmationCandle: zone.requireConfirmationCandle === true,
+        avoidRangingMarket: zone.avoidRangingMarket === true,
         prevCandle: nodeCtx?.candles?.length ? nodeCtx.candles[nodeCtx.candles.length - 1] : undefined,
       });
 
@@ -2578,6 +2579,12 @@ The trader's strategy description AND their pre-trade checklist are HARD REJECTI
 - If the setup fails even ONE listed requirement (e.g. wrong candle pattern, missing confirmation candle, RR below the stated minimum, wrong trend context), you MUST set setupValid=false.
 - Do NOT approve a setup that fails a listed rule just because the zone or trend looks good. One failed item = REJECT.
 - In the "reasoning" and the "rule_check" step, explicitly name which requirements PASSED and which FAILED.
+${zone.avoidRangingMarket ? `
+## MARKET REGIME — AVOID RANGING/CHOPPY (this strategy's rule)
+This strategy is set to AVOID ranging/choppy markets. If the price action looks
+ranging (flat, oscillating between levels, no directional structure) or choppy
+(frequent reversals/whipsaws, no follow-through), you MUST set setupValid=false
+regardless of how good the zone looks.` : ''}
 
 ## TREND RULE — CRITICAL: MULTI-TIMEFRAME ANALYSIS
 You will receive:
@@ -2766,6 +2773,7 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
         enforceTargetRR: zone.enforceTargetRR === true,
         trendFollowingOnly: zone.trendFollowingOnly === true,
         requireConfirmationCandle: zone.requireConfirmationCandle === true,
+        avoidRangingMarket: zone.avoidRangingMarket === true,
         prevCandle: nodeCtx?.candles?.length ? nodeCtx.candles[nodeCtx.candles.length - 1] : undefined,
       });
       if (llmParsed.setupValid && nodeRecheck.classification === 'reject') {

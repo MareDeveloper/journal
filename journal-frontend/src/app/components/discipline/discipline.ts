@@ -83,6 +83,7 @@ export class Discipline implements OnInit {
   strategyFormEnforceRR: boolean = false;
   strategyFormTrendOnly: boolean = false;
   strategyFormConfirmation: boolean = false;
+  strategyFormAvoidRange: boolean = false;
 
   // Upload state
   isUploading: boolean = false;
@@ -374,6 +375,7 @@ export class Discipline implements OnInit {
     this.strategyFormEnforceRR = strategy.enforceTargetRR || false;
     this.strategyFormTrendOnly = strategy.trendFollowingOnly || false;
     this.strategyFormConfirmation = strategy.requireConfirmationCandle || false;
+    this.strategyFormAvoidRange = strategy.avoidRangingMarket || false;
     this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
@@ -395,6 +397,7 @@ export class Discipline implements OnInit {
     this.strategyFormEnforceRR = false;
     this.strategyFormTrendOnly = false;
     this.strategyFormConfirmation = false;
+    this.strategyFormAvoidRange = false;
     this.uploadError = null;
   }
 
@@ -468,6 +471,7 @@ export class Discipline implements OnInit {
               enforceTargetRR: this.strategyFormEnforceRR || undefined,
               trendFollowingOnly: this.strategyFormTrendOnly || undefined,
               requireConfirmationCandle: this.strategyFormConfirmation || undefined,
+              avoidRangingMarket: this.strategyFormAvoidRange || undefined,
             };
           }
         } else {
@@ -490,6 +494,7 @@ export class Discipline implements OnInit {
             enforceTargetRR: this.strategyFormEnforceRR || undefined,
             trendFollowingOnly: this.strategyFormTrendOnly || undefined,
             requireConfirmationCandle: this.strategyFormConfirmation || undefined,
+            avoidRangingMarket: this.strategyFormAvoidRange || undefined,
           });
         }
 
