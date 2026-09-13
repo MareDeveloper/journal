@@ -4,7 +4,7 @@
  */
 
 import { getMarketContext } from '../../agent/services/market-data';
-import { STYLE_CANDLE_COUNT } from '../../../services/sl-tp-calculator';
+import { STYLE_ZONE_LOOKBACK } from '../../../services/sl-tp-calculator';
 import { capSizeByNotional } from '../../../services/position-sizing';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
@@ -690,7 +690,7 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
     strapi.log.info(`[AI Monitor] 🟡 STEP 2/5: User settings for ${pair}: environment=${traderEnvironment}, email=${userEmail || 'none'}, hasTradingPlan=${hasTradingPlan}, accountBalance=${accountBalance}, riskPercent=${riskPercent}%`);
 
     const marketContext = await getMarketContext(
-      strapi, userId, pair, timeframe as any, traderEnvironment, undefined, STYLE_CANDLE_COUNT[tradingStyle] || 50
+      strapi, userId, pair, timeframe as any, traderEnvironment, undefined, STYLE_ZONE_LOOKBACK[tradingStyle] || 100
     );
     const marketContextStr = formatMarketContext(marketContext);
 

@@ -28,7 +28,7 @@ import {
 } from './zone-parser';
 import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
 import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
-import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
+import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK, STYLE_LLM_CANDLE_COUNT, DEFAULT_LLM_CANDLE_COUNT } from './sl-tp-calculator';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
 
@@ -1714,7 +1714,7 @@ export class PriceEngine {
           (timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
           firstZone.environment,
           higherTf || undefined,
-          STYLE_CANDLE_COUNT[(firstZone.style || '').toLowerCase()] || DEFAULT_STYLE_CANDLE_COUNT
+          STYLE_ZONE_LOOKBACK[(firstZone.style || '').toLowerCase()] || DEFAULT_ZONE_LOOKBACK
         );
       } catch (err: any) {
         strapi.log.warn(`[PriceEngine] Phase 0: Could not fetch market context: ${err.message}`);
@@ -2277,12 +2277,11 @@ Respond with this EXACT JSON structure. No other text:
       // Trading style određuje količinu konteksta i instrukcije za LLM
       // Trading style određuje količinu konteksta i instrukcije za LLM
       const style = zone.style || 'day_trading';
-      // Broj prethodnih sveća koje šaljemo LLM-u zavisi od stila:
-      // Broj sveća za LLM kontekst — centralna STYLE_CANDLE_COUNT tabela
-      // (scalping=20, day_trading=50, swing=100, position=150, long_term=200).
-      // Isti broj se koristi i za S/D zone (node), pa su LLM i node konzistentni.
+      // Broj sveća koje šaljemo LLM-u zavisi od stila (STYLE_LLM_CANDLE_COUNT).
+      // NAPOMENA: S/D zone koriste kraći, odvojen prozor (STYLE_ZONE_LOOKBACK) —
+      // zone su sveže, a LLM dobija duži kontekst.
       const styleKey = (style || '').toLowerCase();
-      const styleCandleCount = STYLE_CANDLE_COUNT[styleKey] || DEFAULT_STYLE_CANDLE_COUNT;
+      const styleCandleCount = STYLE_LLM_CANDLE_COUNT[styleKey] || DEFAULT_LLM_CANDLE_COUNT;
 
       // Zone boundary touch detection
       const touchedUpperBoundary = candle.high >= zone.entryZoneMax;
@@ -2322,7 +2321,8 @@ Respond with this EXACT JSON structure. No other text:
           (zone.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
           zone.environment,
           higherTf,  // ← Viši timeframe za multi-timeframe trend analizu
-          STYLE_CANDLE_COUNT[styleKey] || DEFAULT_STYLE_CANDLE_COUNT // ← S/D zone ograničene na stil-okvir
+          STYLE_ZONE_LOOKBACK[styleKey] || DEFAULT_ZONE_LOOKBACK,          // ← S/D zone (kratak, svež prozor)
+          STYLE_LLM_CANDLE_COUNT[styleKey] || DEFAULT_LLM_CANDLE_COUNT     // ← LLM kontekst (duži prozor)
         );
 
         if (marketCtx) {

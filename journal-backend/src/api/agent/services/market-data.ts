@@ -733,7 +733,8 @@ export async function getMarketContext(
   timeframe: '5m' | '15m' | '1H' | '4H' | '1D' = '4H',
   environment: 'demo' | 'real' = 'demo',
   higherTimeframe?: '15m' | '1H' | '4H' | '1D',
-  styleLookback?: number
+  styleLookback?: number,
+  contextCandleCount?: number
 ): Promise<MarketContext> {
   const epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
   if (!epic) {
@@ -832,9 +833,15 @@ export async function getMarketContext(
     // Kada je styleLookback prosleđen (iz trading style-a), vraćamo isti broj
     // najnovijih sveća kao što ga koriste S/D zone — da LLM vidi isti kontekst
     // na kojem su izgrađene zone. Inače (bez stila) ostajemo na 20 sveća.
-    candles: styleLookback
-      ? candles.slice(-Math.min(styleLookback, candles.length))
-      : candles.slice(-20),
+    // `styleLookback` limits the ZONE / S-R window (fresh zones).
+    // `contextCandleCount` limits the candles RETURNED as context, independently —
+    // the LLM gets more history than the zone window. Falls back to styleLookback
+    // (then 20) when not provided.
+    candles: contextCandleCount
+      ? candles.slice(-Math.min(contextCandleCount, candles.length))
+      : styleLookback
+        ? candles.slice(-Math.min(styleLookback, candles.length))
+        : candles.slice(-20),
     ema20,
     ema50,
     vwap,

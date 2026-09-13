@@ -16,7 +16,7 @@
 import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-breaker';
 import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
 import type { MarketContext } from '../api/agent/services/market-data';
-import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
+import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
 import { nodeDecisionFunnel } from './node-decision';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
@@ -94,12 +94,10 @@ interface AutoTradeState {
 // Ove vrednosti kontrolišu koliko sveća se prosleđuje LLM-u za analizu.
 // Veći broj = više konteksta, ali i više tokena.
 // Style dolazi iz strategije koju je korisnik selektovao (ne hardkodovano).
-// Broj sveća po stilu je CENTRALNO definisan u sl-tp-calculator.ts
-// (STYLE_CANDLE_COUNT) i koristi se JEDINSTVENO i za LLM i za node zone.
-// Uklonjena je stara lokalna tabela (scalping=8, day=20, swing=30) koja se
-// razlikovala od stvarnog broja sveća koje zone koriste — to je bio uzrok
-// što su S/D zone (iz 96 sveća) bile prevelike u odnosu na LLM kontekst (8).
-// Sada i LLM i zone koriste isti STYLE_CANDLE_COUNT (scalping=20 i sl.).
+// Broj sveća po stilu je CENTRALNO definisan u sl-tp-calculator.ts, sada
+// RAZDVOJENO: STYLE_ZONE_LOOKBACK (S/D zone + support/resistance) i
+// STYLE_LLM_CANDLE_COUNT (LLM kontekst). Zone koriste kraći (svež) prozor,
+// a LLM duži kontekst.
 
 // ================================================
 // AUTO TRADER KLASA
@@ -208,7 +206,7 @@ export class AutoTrader {
    */
   private getStyleCandleCount(style?: string): number {
     const key = (style || '').trim().toLowerCase();
-    return STYLE_CANDLE_COUNT[key] || DEFAULT_STYLE_CANDLE_COUNT;
+    return STYLE_ZONE_LOOKBACK[key] || DEFAULT_ZONE_LOOKBACK;
   }
 
   // ================================================
@@ -1281,7 +1279,7 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
     // Style iz strategije koju je korisnik selektovao (ne hardkodovano)
     // Određuje koliko sveća se koristi za fallback zone kalkulaciju
     const userStyle = (config.style || 'day_trading').toLowerCase();
-    const candleCount = STYLE_CANDLE_COUNT[userStyle] || DEFAULT_STYLE_CANDLE_COUNT;
+    const candleCount = STYLE_ZONE_LOOKBACK[userStyle] || DEFAULT_ZONE_LOOKBACK;
     const relevantCandles = candles.slice(-Math.min(candleCount, candles.length));
 
     // 1. Supply/Demand zone iz market context-a
@@ -2600,7 +2598,7 @@ async function getMarketContextSafe(strapi: any, config: AutoTradeConfig): Promi
       config.timeframe as any,
       config.environment,
       undefined,
-      (config as any).style ? STYLE_CANDLE_COUNT[((config as any).style || '').toLowerCase()] || DEFAULT_STYLE_CANDLE_COUNT : undefined
+      (config as any).style ? STYLE_ZONE_LOOKBACK[((config as any).style || '').toLowerCase()] || DEFAULT_ZONE_LOOKBACK : undefined
     );
   } catch {
     return null;
