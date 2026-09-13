@@ -195,11 +195,12 @@ function scheduleAutoExecute(
           : ((parsedSL > 0 ? parsedSL : entryPrice * 1.005) - entryPrice);
 
         if (riskPerUnit > 0) {
-          size = Math.round((riskAmount / riskPerUnit) * 100) / 100;
+          // Floor (never round up) so the size can never exceed the configured risk.
+          size = Math.floor((riskAmount / riskPerUnit) * 100) / 100;
           // Sanity guard only (see position-sizing.ts) — replaces the old hard cap
           // of 100 units, which under-sized forex/gold/index positions.
           size = capSizeByNotional(size, entryPrice, accountBalance).size;
-          if (size < 0.01) size = 0.01;
+          // Do NOT upsize to a minimum here — that would risk MORE than configured.
         }
       }
 
@@ -890,11 +891,12 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
       const riskAmount = accountBalance * (riskPercent / 100); // dollar amount at risk
       let suggestedSize = 1.0;
       if (riskPerUnit > 0) {
-        suggestedSize = Math.round((riskAmount / riskPerUnit) * 100) / 100;
+        // Floor (never round up) so the size can never exceed the configured risk.
+        suggestedSize = Math.floor((riskAmount / riskPerUnit) * 100) / 100;
         // Sanity guard only (see position-sizing.ts) — replaces the old hard cap
         // of 100 units, which under-sized forex/gold/index positions.
         suggestedSize = capSizeByNotional(suggestedSize, avgEntryPrice, accountBalance).size;
-        if (suggestedSize < 0.01) suggestedSize = 0.01;
+        // Do NOT upsize to a minimum here — that would risk MORE than configured.
       }
       const riskAmountDisplay = riskAmount.toFixed(2);
 

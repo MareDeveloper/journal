@@ -2058,8 +2058,12 @@ ${checklistStr}
     } catch (err: any) {
       // Fallback ako ne možemo dohvatiti dealing rules
       this.strapi.log.warn(`[AutoTrader] ⚠️ Could not fetch dealing rules, using safe fallback: ${err.message}`);
-      const safeSize = riskAmount > 0 && priceRisk > 0 ? riskAmount / (priceRisk * 10000) : 0.01;
-      finalSize = Math.max(0.01, Math.min(safeSize, 10));
+      // Risk-based fallback (floor — NEVER upsize): finalSize must not risk more
+      // than riskAmount. Without dealing rules we don't know the increment, so we
+      // just floor to 2dp and clamp by the notional ceiling. (The old fallback
+      // divided by 10000 AND forced a 0.01 minimum, both of which broke risk.)
+      const safeRaw = riskAmount > 0 && priceRisk > 0 ? riskAmount / priceRisk : 0;
+      finalSize = capSizeByNotional(Math.floor(safeRaw * 100) / 100, entryPrice, accountBalance).size;
     }
 
     // Kreiraj alert u bazi

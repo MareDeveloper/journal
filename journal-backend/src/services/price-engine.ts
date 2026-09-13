@@ -2959,18 +2959,29 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
 
     const riskPercent = zone.riskPercent || 1.0;
     const riskAmount = accountBalance * (riskPercent / 100);
-    const suggestedSize = priceRisk > 0
-      ? Math.round((riskAmount / priceRisk) * 100) / 100
-      : 0;
+    // Floor (NEVER round up) so the risk-based size can never exceed the
+    // configured risk. The broker-side increment floor only reduces it further.
+    // (Previously Math.round() could round UP, e.g. 0.045 → 0.05 = +11% risk.)
+    const rawSize = priceRisk > 0 ? riskAmount / priceRisk : 0;
+    const suggestedSize = Math.floor(rawSize * 100) / 100;
     // Sanity guard only — see position-sizing.ts. Sizing stays risk-based
     // (riskAmount / priceRisk); this merely prevents absurd sizes produced by a
-    // pathologically tight SL. The old `Math.min(size, 10)` treated `size` as
-    // lots, which under-sized forex/gold/index trades by orders of magnitude.
-    const { size: finalSize, capped } = capSizeByNotional(suggestedSize, entryPrice, accountBalance);
+    // pathologically tight SL.
+    const { size: cappedSize, capped } = capSizeByNotional(suggestedSize, entryPrice, accountBalance);
     if (capped) {
       this.strapi.log.warn(
         `[PriceEngine] ⚠️ Size capped by notional ceiling (${MAX_POSITION_LEVERAGE}× balance): ` +
-        `${suggestedSize} → ${finalSize} (${zone.pair} @ ${entryPrice})`
+        `${suggestedSize} → ${cappedSize} (${zone.pair} @ ${entryPrice})`
+      );
+    }
+    // HARD GUARANTEE: the size sent to the broker must never risk more than
+    // `riskAmount`. The broker floors to the instrument increment, so any size
+    // ≤ riskAmount/priceRisk is safe.
+    let finalSize = cappedSize;
+    if (priceRisk > 0 && finalSize * priceRisk > riskAmount + 1e-9) {
+      finalSize = Math.floor((riskAmount / priceRisk) * 100) / 100;
+      this.strapi.log.warn(
+        `[PriceEngine] 🛡️ Size trimmed to respect the ${riskPercent}% risk cap (≤ $${riskAmount.toFixed(2)}): ${cappedSize} → ${finalSize}`
       );
     }
     const actualRiskAmount = finalSize * priceRisk;

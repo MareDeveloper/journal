@@ -627,7 +627,7 @@ export class AiTrader implements OnInit, OnDestroy {
       const riskAmount = balance * riskDec;
       const priceRisk = Math.abs(entryPrice - sl);
       calculatedSize = priceRisk > 0 
-        ? Math.round((riskAmount / priceRisk) * 100) / 100 
+        ? Math.floor((riskAmount / priceRisk) * 100) / 100 
         : 0;
       actualRiskAmount = calculatedSize * priceRisk;
       actualRiskPercent = riskBasisBalance > 0 ? (actualRiskAmount / riskBasisBalance) * 100 : 0;
@@ -734,7 +734,7 @@ export class AiTrader implements OnInit, OnDestroy {
       const riskAmount = balance * riskPercent;
       const priceRisk = Math.abs(entryPrice - sl);
       finalSize = priceRisk > 0 
-        ? Math.round((riskAmount / priceRisk) * 100) / 100 
+        ? Math.floor((riskAmount / priceRisk) * 100) / 100 
         : 0;
 
       finalSize = capSizeByNotional(finalSize, entryPrice, balance);
@@ -777,7 +777,7 @@ export class AiTrader implements OnInit, OnDestroy {
     const riskPercent = this.settings.riskPercent / 100;
     const riskAmount = balance * riskPercent;
     const calculatedSize = priceRisk > 0 
-      ? Math.round((riskAmount / priceRisk) * 100) / 100 
+      ? Math.floor((riskAmount / priceRisk) * 100) / 100 
       : 0;
 
     const finalSize = capSizeByNotional(calculatedSize, entryPrice, balance);
@@ -1161,7 +1161,7 @@ export class AiTrader implements OnInit, OnDestroy {
     // Calculate position size based on risk %
     const priceRisk = Math.abs(entryMid - sl);
     const riskAmount = balance * (this.settings.riskPercent / 100);
-    let calculatedSize = priceRisk > 0 ? Math.round((riskAmount / priceRisk) * 100) / 100 : 0;
+    let calculatedSize = priceRisk > 0 ? Math.floor((riskAmount / priceRisk) * 100) / 100 : 0;
     calculatedSize = capSizeByNotional(calculatedSize, entryMid, balance);
     const actualRiskAmount = calculatedSize * priceRisk;
     const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
