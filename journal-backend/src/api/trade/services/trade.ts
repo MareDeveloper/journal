@@ -544,45 +544,30 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 });
                 strapi.log.info(`[Sync] ✅ Updated trade #${matchedLocalTrade.id} (${trans.instrumentName}): status=closed, exit_price=${tradeUpdateData.exit_price}, profit_loss=${tradeUpdateData.profit_loss}, close_reason=${tradeUpdateData.close_reason}, external_id=${transReference}`);
 
-                // Automatski pokreni AI review za zatvoreni trejd
-                // Ovo popunjava lessons_learned, mistakes i ai_review polja.
+                // AI review za zatvoreni trejd, pa losses-only učenje (silentno —
+                // pamti matematiku setup-a + mistakes, ali NIKAD ne blokira ulaze).
                 try {
                     const updatedTrade = {
                         ...matchedLocalTrade,
                         ...tradeUpdateData,
                         id: matchedLocalTrade.id,
                     };
-                    await reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id);
+                    const review = await reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id);
+                    try {
+                        const { ingestLostTrade } = await import('../../../services/learning-engine.js');
+                        const updatedTradeForLearning = {
+                            ...updatedTrade,
+                            setup_snapshot: (await (async () => {
+                                const { getSetupSnapshot } = await import('../../../services/trade-manager-monitor.js');
+                                return (matchedLocalTrade.setup_snapshot) || getSetupSnapshot(user.id, transDealId) || null;
+                            }))(),
+                        };
+                        await ingestLostTrade(strapi, user.id, updatedTradeForLearning, review?.mistakes);
+                    } catch (ingestErr: any) {
+                        strapi.log.warn(`[Sync] Loss learning skipped: ${ingestErr.message}`);
+                    }
                 } catch (reviewErr: any) {
                     strapi.log.warn(`[Sync] AI Review failed for updated trade #${matchedLocalTrade.id}: ${reviewErr.message}`);
-                }
-
-                // Nakon zatvorenog trejda, osveži Learning Engine (throttled, DB-only).
-                // C4: also ingest this live outcome as a PENDING winner/loser pattern
-                //     for the user to approve (never auto gates entry).
-                try {
-                    const { ingestLiveOutcome } = await import('../../../services/learning-engine.js');
-                    const updatedTradeForLearning = {
-                        ...matchedLocalTrade,
-                        ...tradeUpdateData,
-                        setup_snapshot: (await (async () => {
-                            const { getSetupSnapshot } = await import('../../../services/trade-manager-monitor.js');
-                            return (matchedLocalTrade.setup_snapshot) || getSetupSnapshot(user.id, transDealId) || null;
-                        }))(),
-                    };
-                    await ingestLiveOutcome(strapi, user.id, updatedTradeForLearning);
-                } catch (ingestErr: any) {
-                    strapi.log.warn(`[Sync] Live outcome ingest skipped: ${ingestErr.message}`);
-                }
-
-                try {
-                    const { refreshPlaybookMemoryThrottled } = await import('../../../services/learning-engine.js');
-                    const res = await refreshPlaybookMemoryThrottled(strapi, user.id);
-                    if (!res?.skipped) {
-                        strapi.log.info(`[Sync] Learning Engine refreshed for user ${user.id} (${res?.winningSetups ?? 0} winning, ${res?.antiPatterns ?? 0} anti-patterns)`);
-                    }
-                } catch (learnErr: any) {
-                    strapi.log.warn(`[Sync] Learning Engine refresh skipped for user ${user.id}: ${learnErr.message}`);
                 }
 
                 // Remove from openSystemTrades so we don't try to match it again
@@ -754,31 +739,18 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
             // Automatski pokreni AI review za zatvoreni trejd
             // Ovo popunjava lessons_learned, mistakes i ai_review polja.
+            // AI review za zatvoreni trejd, pa losses-only učenje (silentno —
+            // pamti matematiku setup-a + mistakes, ali NIKAD ne blokira ulaze).
             try {
-                await reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id);
+                const review = await reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id);
+                try {
+                    const { ingestLostTrade } = await import('../../../services/learning-engine.js');
+                    await ingestLostTrade(strapi, user.id, newTrade, review?.mistakes);
+                } catch (ingestErr: any) {
+                    strapi.log.warn(`[Sync] Loss learning skipped for user ${user.id}: ${ingestErr.message}`);
+                }
             } catch (reviewErr: any) {
                 strapi.log.warn(`[Sync] AI Review failed for trade #${newTrade.id}: ${reviewErr.message}`);
-            }
-
-            // Nakon zatvorenog trejda, osveži Learning Engine (throttled, DB-only).
-            // Ovo ažurira korisnikov learning_profile i mined patterns tako da
-            // sledeći getPreTradeMemoryCheck već poznaje najnoviji ishod.
-            // C4: ingest this live outcome as a PENDING winner/loser pattern too.
-            try {
-                const { ingestLiveOutcome } = await import('../../../services/learning-engine.js');
-                await ingestLiveOutcome(strapi, user.id, newTrade);
-            } catch (ingestErr: any) {
-                strapi.log.warn(`[Sync] Live outcome ingest skipped for user ${user.id}: ${ingestErr.message}`);
-            }
-
-            try {
-                const { refreshPlaybookMemoryThrottled } = await import('../../../services/learning-engine.js');
-                const res = await refreshPlaybookMemoryThrottled(strapi, user.id);
-                if (!res?.skipped) {
-                    strapi.log.info(`[Sync] Learning Engine refreshed for user ${user.id} (${res?.winningSetups ?? 0} winning, ${res?.antiPatterns ?? 0} anti-patterns)`);
-                }
-            } catch (learnErr: any) {
-                strapi.log.warn(`[Sync] Learning Engine refresh skipped for user ${user.id}: ${learnErr.message}`);
             }
         }
     }

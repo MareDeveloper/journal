@@ -627,7 +627,7 @@ export class AiTrader implements OnInit, OnDestroy {
       const riskAmount = balance * riskDec;
       const priceRisk = Math.abs(entryPrice - sl);
       calculatedSize = priceRisk > 0 
-        ? Math.round((riskAmount / priceRisk) * 100) / 100 
+        ? Math.floor((riskAmount / priceRisk) * 100) / 100 
         : 0;
       actualRiskAmount = calculatedSize * priceRisk;
       actualRiskPercent = riskBasisBalance > 0 ? (actualRiskAmount / riskBasisBalance) * 100 : 0;
@@ -734,7 +734,7 @@ export class AiTrader implements OnInit, OnDestroy {
       const riskAmount = balance * riskPercent;
       const priceRisk = Math.abs(entryPrice - sl);
       finalSize = priceRisk > 0 
-        ? Math.round((riskAmount / priceRisk) * 100) / 100 
+        ? Math.floor((riskAmount / priceRisk) * 100) / 100 
         : 0;
 
       finalSize = capSizeByNotional(finalSize, entryPrice, balance);
@@ -777,7 +777,7 @@ export class AiTrader implements OnInit, OnDestroy {
     const riskPercent = this.settings.riskPercent / 100;
     const riskAmount = balance * riskPercent;
     const calculatedSize = priceRisk > 0 
-      ? Math.round((riskAmount / priceRisk) * 100) / 100 
+      ? Math.floor((riskAmount / priceRisk) * 100) / 100 
       : 0;
 
     const finalSize = capSizeByNotional(calculatedSize, entryPrice, balance);
@@ -1102,12 +1102,13 @@ export class AiTrader implements OnInit, OnDestroy {
    */
   getEngineLogStatusIcon(log: PriceEngineLogEvent): string {
     const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed', 'node_accepted'];
-    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject'];
+    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject', 'loss_history_blocked', 'news_blocked'];
 
     if (successStatuses.includes(log.status)) return 'fa-circle-check';
     if (failStatuses.includes(log.status)) return 'fa-circle-xmark';
     if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
     if (log.status === 'node_gray_zone') return 'fa-arrows-turn-to-dots';
+    if (log.status === 'loss_history_similar') return 'fa-triangle-exclamation';
     if (log.status === 'activated') return 'fa-triangle-exclamation';
     if (log.status === 'spread_warning') return 'fa-triangle-exclamation';
     if (log.status === 'reset') return 'fa-circle-check';
@@ -1120,13 +1121,14 @@ export class AiTrader implements OnInit, OnDestroy {
    */
   getEngineLogStatusClass(log: PriceEngineLogEvent): string {
     const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed', 'node_accepted'];
-    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject'];
+    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject', 'loss_history_blocked', 'news_blocked'];
 
     if (successStatuses.includes(log.status)) return 'log-success';
     if (failStatuses.includes(log.status)) return 'log-fail';
     if (log.status === 'llm_calling') return 'log-pending';
     if (log.status === 'node_gray_zone') return 'log-pending';
     if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
+    if (log.status === 'loss_history_similar') return 'log-warning';
     if (log.status === 'activated' || log.status === 'spread_warning') return 'log-warning';
     if (log.status === 'reset') return 'log-success';
     if (log.status === 'skipped_spread') return 'log-fail';
@@ -1159,7 +1161,7 @@ export class AiTrader implements OnInit, OnDestroy {
     // Calculate position size based on risk %
     const priceRisk = Math.abs(entryMid - sl);
     const riskAmount = balance * (this.settings.riskPercent / 100);
-    let calculatedSize = priceRisk > 0 ? Math.round((riskAmount / priceRisk) * 100) / 100 : 0;
+    let calculatedSize = priceRisk > 0 ? Math.floor((riskAmount / priceRisk) * 100) / 100 : 0;
     calculatedSize = capSizeByNotional(calculatedSize, entryMid, balance);
     const actualRiskAmount = calculatedSize * priceRisk;
     const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;

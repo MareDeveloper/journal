@@ -13,7 +13,7 @@
 import axios from 'axios';
 import 'dotenv/config';
 import { getMarketContext, getMarketSnapshots } from './market-data';
-import { STYLE_CANDLE_COUNT } from '../../../services/sl-tp-calculator';
+import { STYLE_ZONE_LOOKBACK } from '../../../services/sl-tp-calculator';
 import { capSizeByNotional } from '../../../services/position-sizing';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext } from './prompts';
 
@@ -230,15 +230,19 @@ function calculateTradeLevels(
 
   const rMultiple = priceRisk > 0 ? effectiveRR : 0;
 
-  // ---- 4. Calculate Position Size (1% risk) ----
+  // ---- 4. Calculate Position Size (risk %) ----
   const riskAmount = accountBalance * (riskPercent / 100);
+  // Floor (never round up) so the size can never exceed the configured risk.
   const calculatedSize = priceRisk > 0
-    ? Math.round((riskAmount / priceRisk) * 100) / 100
+    ? Math.floor((riskAmount / priceRisk) * 100) / 100
     : 0;
 
-  // Sanity guard only (see position-sizing.ts). Sizing stays risk-based; the old
-  // `Math.min(size, 10)` treated `size` as lots and under-sized forex/gold/index.
-  const { size: finalSize } = capSizeByNotional(calculatedSize, currentPrice, accountBalance);
+  // Sanity guard only (see position-sizing.ts). Sizing stays risk-based.
+  const { size: cappedSize } = capSizeByNotional(calculatedSize, currentPrice, accountBalance);
+  // Hard guarantee: never risk more than riskAmount.
+  const finalSize = (priceRisk > 0 && cappedSize * priceRisk > riskAmount + 1e-9)
+    ? Math.floor((riskAmount / priceRisk) * 100) / 100
+    : cappedSize;
   const actualRiskAmount = finalSize * priceRisk;
   const actualRiskPercent = accountBalance > 0
     ? (actualRiskAmount / accountBalance) * 100
@@ -529,7 +533,7 @@ export async function analyzeWithAgent(
             (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H',
             context.traderEnvironment as 'demo' | 'real',
             undefined,
-            intent.trading_style ? STYLE_CANDLE_COUNT[intent.trading_style.toLowerCase()] || 50 : undefined
+            intent.trading_style ? STYLE_ZONE_LOOKBACK[intent.trading_style.toLowerCase()] || 100 : undefined
           );
           marketContextStr = formatMarketContext(marketContext);
         } catch (err: any) {

@@ -28,7 +28,7 @@ import {
 } from './zone-parser';
 import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
 import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
-import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
+import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK, STYLE_LLM_CANDLE_COUNT, DEFAULT_LLM_CANDLE_COUNT } from './sl-tp-calculator';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
 
@@ -112,6 +112,28 @@ export interface LLMConfirmation {
    */
   stopLoss?: number;
   takeProfit?: number;
+  /**
+   * ATR(14) the node computed from the live market-context candle window at
+   * decision time. Carried through to executeTrade so SL/TP placement and
+   * position sizing use a REAL, volatility-aware ATR (instead of a flat 0.1%
+   * estimate that made the SL too tight on higher timeframes).
+   */
+  atr?: number;
+  /**
+   * The live market-context candle window (oldest → newest) the node used at
+   * decision time. Carried through to executeTrade so the entry/candidate setup
+   * signatures are built from REAL candles — the old readRecentCachedCandles()
+   * path returns [] in live (the backtest-candle cache is no longer filled),
+   * which degraded every signature to a single candle.
+   */
+  candles?: { open: number; high: number; low: number; close: number; volume?: number }[];
+  /**
+   * The live market context (candles + support/resistance + S/D zones) the node
+   * used at decision time. Carried through so the execution stop-loss can be
+   * placed BEYOND real structure (not just an ATR distance), matching auto-trader
+   * and the node's own worst-case/RR decision.
+   */
+  marketCtx?: any;
 }
 
 // ================================================
@@ -143,7 +165,7 @@ export class PriceEngine {
    * Checklista se menja samo ručnim editovanjem, pa je keš od 5 min dovoljan.
    * key: `${userId}`, value: { pendingCount: number, timestamp: number }
    */
-  private checklistCache: Map<string, { pendingCount: number; pendingItems: string[]; timestamp: number }> = new Map();
+  private checklistCache: Map<string, { pendingCount: number; checklistStr: string; timestamp: number }> = new Map();
   private readonly CHECKLIST_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minuta
 
   /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
@@ -1189,11 +1211,10 @@ export class PriceEngine {
       this.stats.phase3Passed++;
 
       // ============================================
-      // LEARNING ENGINE MEMORY CHECK — pre izvršenja trejda
+      // NEWS GUARD — pre izvršenja trejda
       // ============================================
-      // Node + LLM su prihvatili setup. Ovde primenjujemo "memory"
-      // (Playbook-winning setups, anti-patterns, news-guard, streak).
-      // Hard-blocking anti-pattern ili high-impact news → ne ulazimo.
+      // Node + LLM su prihvatili setup. Ako je visoko-imaktan ekonomski događaj
+      // blizu ulaza, ne ulazimo u trejd.
       let newsBlocked = false;
       let newsReason = '';
       try {
@@ -1211,68 +1232,39 @@ export class PriceEngine {
         // news-filter nije dostupan — nastavi bez news-guard-a (soft-degrade).
       }
 
-      try {
-        const { getPreTradeMemoryCheck } = await import('./learning-engine.js');
-        const memory = await getPreTradeMemoryCheck(this.strapi, zone.userId, {
-          pair: zone.pair,
-          timeframe: zone.timeframe,
-          direction: (llmResult.direction as 'BUY' | 'SELL') || undefined,
-          strategyName: zone.strategyName,
-          style: zone.style,
-        });
-        if (memory.blocked || newsBlocked || memory.verdict === 'matches_block_anti' || memory.verdict === 'news_high_impact') {
-          const blockReason = newsBlocked ? newsReason : (memory.suggested || memory.reasons.join('; '));
-          this.strapi.log.warn(
-            `[PriceEngine] 🧠 Memory BLOCK ${zone.pair}: ${blockReason}`
-          );
-          if (zone.userId) {
-            this.emitSocketEvent('price-engine:log', {
-              userId: zone.userId,
-              phase: 'phase3',
-              status: newsBlocked ? 'news_blocked' : 'memory_blocked',
-              pair: zone.pair,
-              timeframe: zone.timeframe,
-              message: `🧠 Blocked: ${blockReason}`,
-              timestamp: Date.now(),
-            });
-          }
-          continue;
+      // High-impact news near entry → do not enter (News Guard).
+      if (newsBlocked) {
+        this.strapi.log.warn(`[PriceEngine] 🗞️ News Guard block ${zone.pair}: ${newsReason}`);
+        if (zone.userId) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase3',
+            status: 'news_blocked',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            message: `🗞️ Blocked: ${newsReason}`,
+            timestamp: Date.now(),
+          });
         }
-
-        // Winning setup → mali confidence boost (samo ako je već prošao sve).
-        if (memory.verdict === 'matches_winning' && memory.boost) {
-          llmResult.confidence = Math.min(99, Math.round((llmResult.confidence || 0) + memory.boost * 100));
-          this.strapi.log.info(
-            `[PriceEngine] 🧠 Memory boost: recognized winning setup "${memory.matchedPattern?.title}" → confidence ${llmResult.confidence}%`
-          );
-        }
-      } catch (memoryErr: any) {
-        // Memory check ne sme da blokira normalan rad — soft-degrade.
-        this.strapi.log.warn(`[PriceEngine] ⚠️ Memory check skipped: ${memoryErr.message}`);
+        continue;
       }
 
       // ============================================
-      // C5 — APPROVED SIGNATURE MATCHER
+      // LOST-SETUP MEMORY — avoid repeating a losing setup
       // --------------------------------------------
-      // After the coarse memory check, compare the candidate against the user's
-      // APPROVED winning / anti patterns by entry signature:
-      //   • approved anti match         → BLOCK (don't enter)
-      //   • approved winner match       → boost confidence + proceed
-      //   • validated-entry mode + no winner match → BLOCK (strict)
-      // Node does the deterministic pre-match; LLM can refine in the gray zone.
+      // Silent, losses-only learning. If this EXACT setup (same signature key)
+      // was already closed at a loss, skip the entry to prevent a repeat loss.
+      // A merely SIMILAR setup is NOT skipped — it only trims confidence. This
+      // never hard-blocks the system; it just avoids repeating a known mistake.
       // ============================================
-      let sigBlocked = false;
-      let sigBlockReason = '';
+      let lostBlocked = false;
       try {
-        const { matchApprovedSignatures, getValidatedEntryMode } = await import('./learning-engine.js');
-        const { readRecentCachedCandles } = await import('./backtest-data.js');
+        const { checkLostTradeMemory } = await import('./learning-engine.js');
         const { buildSetupSignature, signatureKey } = await import('./setup-signature.js');
-        // Build a live entry signature from recent cached candles (cheap, cached)
-        // plus the current closing candle + the decided direction.
-        const recent = await readRecentCachedCandles(
-          this.strapi, zone.userId, zone.pair, zone.timeframe, 30
-        );
-        // Ensure the just-closed candle is the last element of the window.
+        // Build the candidate signature from the SAME real candle window the node
+        // used at decision time (carried on llmResult.candles). The old
+        // readRecentCachedCandles() returned [] in live (the backtest-candle cache
+        // is no longer filled), degrading every signature to a single candle.
         const currentCandle = {
           open: candleEvent.candle.open,
           high: candleEvent.candle.high,
@@ -1280,6 +1272,9 @@ export class PriceEngine {
           close: candleEvent.candle.close,
           volume: candleEvent.candle.volume,
         };
+        const recent = (llmResult.candles && llmResult.candles.length > 0)
+          ? llmResult.candles
+          : [];
         const window = recent.length > 0
           ? [...recent, currentCandle].slice(-30)
           : [currentCandle];
@@ -1292,80 +1287,62 @@ export class PriceEngine {
           stopLoss: 0,
           fallbackRR: 0,
         });
-        const match = await matchApprovedSignatures(this.strapi, zone.userId, liveSig);
-        // Approved anti-pattern/blocking match → no entry.
-        if (match.anti) {
-          sigBlocked = true;
-          sigBlockReason = `Matches approved losing/anti-pattern "${match.anti.title}". Not entering.`;
-          this.strapi.log.warn(`[PriceEngine] 🚫 Signature block ${zone.pair}: ${sigBlockReason}`);
+        const lost = await checkLostTradeMemory(this.strapi, zone.userId, liveSig);
+
+        if (lost.matched && lost.exact) {
+          // Identical setup already lost before → skip this entry.
+          lostBlocked = true;
+          const reason = `Trade rejected: an identical setup was lost before — avoiding a repeat loss.`;
+          this.strapi.log.warn(`[PriceEngine] 🛑 ${zone.pair}: ${reason} (matched "${lost.title}")`);
           if (zone.userId) {
             this.emitSocketEvent('price-engine:log', {
               userId: zone.userId,
               phase: 'phase3',
-              status: 'signature_blocked',
+              status: 'loss_history_blocked',
               pair: zone.pair,
               timeframe: zone.timeframe,
-              message: `🚫 Signature block: ${sigBlockReason}`,
+              message: `🛑 ${reason}`,
               signatureKey: signatureKey(liveSig),
               timestamp: Date.now(),
             });
+            // AI REASONING polje mora prikazati ODBIJANJE, a ne "approved" — jer je
+            // Node tiho odbio trejd zbog istorije gubitka.
+            this.emitSocketEvent('price-engine:ai-reasoning', {
+              userId: zone.userId,
+              phase: 'phase3',
+              type: 'llm_rejected',
+              pair: zone.pair,
+              timeframe: zone.timeframe,
+              strategyName: zone.strategyName,
+              direction: llmResult.direction,
+              confidence: 0,
+              reasoning: reason,
+              timestamp: Date.now(),
+            });
           }
-        } else {
-          // Approved winner match → proceed + boost.
-          if (match.winner) {
-            llmResult.confidence = Math.min(99, Math.round((llmResult.confidence || 0) + 5));
-            this.strapi.log.info(
-              `[PriceEngine] 🧠 Approved-signature WINNER match "${match.winner.title}" → confidence ${llmResult.confidence}%`
-            );
-          } else {
-            // Validated-entry "strict" mode: if the user has approved winners and
-            // enabled strict matching, only enter on a winner match.
-            const mode = await getValidatedEntryMode(this.strapi, zone.userId);
-            if (mode.enabled && mode.hasApprovedWinner) {
-              sigBlocked = true;
-              sigBlockReason = `Validated-entry mode ON: candidate does not match any approved winning setup. Not entering.`;
-              this.strapi.log.warn(`[PriceEngine] 🚫 ${sigBlockReason}`);
-              if (zone.userId) {
-                this.emitSocketEvent('price-engine:log', {
-                  userId: zone.userId,
-                  phase: 'phase3',
-                  status: 'validated_no_match',
-                  pair: zone.pair,
-                  timeframe: zone.timeframe,
-                  message: `🚫 ${sigBlockReason}`,
-                  timestamp: Date.now(),
-                });
-              }
-            }
-          }
-        }
-        // Approved warning-anti (severity 'warning', e.g. an auto-ingested recurring
-        // loser). NOT a hard block — the design is "explore & learn". Apply a
-        // confidence nudge so sizing is conservative on a setup seen lose repeatedly,
-        // and log it for auditing. (A second gray-zone LLM round would add latency;
-        // the LLM confirmation already ran in Phase 3 — this nudge is the aligned equivalent.)
-        if (!sigBlocked && match.warningAnti) {
+        } else if (lost.matched) {
+          // Similar (not identical) past loss → keep the trade but size conservatively.
           const original = llmResult.confidence || 0;
           llmResult.confidence = Math.max(0, original - 10);
           this.strapi.log.warn(
-            `[PriceEngine] RECURRING-LOSER caution "${match.warningAnti.title}": confidence ${original}% -> ${llmResult.confidence}%. Not blocking — sizing conservatively.`
+            `[PriceEngine] ⚠️ Similar to a past loss "${lost.title}": confidence ${original}% -> ${llmResult.confidence}%. Not blocking — sizing conservatively.`
           );
           if (zone.userId) {
             this.emitSocketEvent('price-engine:log', {
               userId: zone.userId,
               phase: 'phase3',
-              status: 'signature_warning',
+              status: 'loss_history_similar',
               pair: zone.pair,
               timeframe: zone.timeframe,
-              message: `Recurring-loser caution: "${match.warningAnti.title}" (confidence -10). Not blocking.`,
+              message: `⚠️ Similar to a past losing setup — confidence reduced. Not blocking.`,
               timestamp: Date.now(),
             });
           }
         }
-        if (sigBlocked) continue;
+        if (lostBlocked) continue;
       } catch (sigErr: any) {
-        // Approve matcher ne sme da blokira normalan rad — soft-degrade.
-        this.strapi.log.warn(`[PriceEngine] ⚠️ Signature matcher skipped: ${sigErr.message}`);
+        // Loss-history check must never break normal operation — soft-degrade.
+        this.strapi.log.warn(`[PriceEngine] ⚠️ Loss-history check skipped: ${sigErr.message}`);
       }
       // ============================================
 
@@ -1737,7 +1714,7 @@ export class PriceEngine {
           (timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
           firstZone.environment,
           higherTf || undefined,
-          STYLE_CANDLE_COUNT[(firstZone.style || '').toLowerCase()] || DEFAULT_STYLE_CANDLE_COUNT
+          STYLE_ZONE_LOOKBACK[(firstZone.style || '').toLowerCase()] || DEFAULT_ZONE_LOOKBACK
         );
       } catch (err: any) {
         strapi.log.warn(`[PriceEngine] Phase 0: Could not fetch market context: ${err.message}`);
@@ -2187,30 +2164,58 @@ Respond with this EXACT JSON structure. No other text:
   }
 
   /**
-   * Broj pending checklist stavki za korisnika (uz Cache, 5 min).
-   * Pending (semantičke) stavke prisiljavaju GRAY ZONE — LLM ih mora uvek
-   * da proveri (node ih ne ume deterministički, i ako bi ih "propuštao" na
-   * clean ACCEPT-u, ostale bi neproverene → bezbednosna rupa).
+   * Checklist podaci za korisnika (uz Cache, 5 min): broj pending stavki + tekst
+   * (pending + već potvrđene) spreman za LLM prompt.
+   *
+   * Pending stavke prisiljavaju GRAY ZONE (node ih ne ume deterministički
+   * proveriti), a njihov TEKST se sada šalje LLM-u kao HARD rejection filter.
+   * Ranije se slao SAMO broj, pa LLM nije znao KOJE stavke treba da proveri.
    */
-  private async getPendingChecklistCount(userId: number): Promise<number> {
+  private async getChecklistData(
+    userId: number
+  ): Promise<{ pendingCount: number; checklistStr: string }> {
     const cacheKey = `${userId}`;
     const cached = this.checklistCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < this.CHECKLIST_CACHE_TTL_MS) {
-      return cached.pendingCount || 0;
+      return { pendingCount: cached.pendingCount || 0, checklistStr: cached.checklistStr || '' };
     }
     try {
       const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
         where: { id: userId },
       });
-      const pendingItems = (user?.trading_plan?.checklistItems || [])
+      const items = (user?.trading_plan?.checklistItems || []) as any[];
+      const pendingItems = items
         .filter((item: any) => !item.checked)
-        .map((item: any) => String(item.text || '').trim());
-      const pendingCount = pendingItems.length;
-      this.checklistCache.set(cacheKey, { pendingCount, pendingItems, timestamp: Date.now() });
-      return pendingCount;
+        .map((item: any) => String(item.text || '').trim())
+        .filter(Boolean);
+      const checkedItems = items
+        .filter((item: any) => item.checked)
+        .map((item: any) => String(item.text || '').trim())
+        .filter(Boolean);
+
+      let checklistStr = '';
+      if (pendingItems.length > 0) {
+        checklistStr =
+          "## TRADER'S PRE-TRADE CHECKLIST — HARD REJECTION FILTER\n" +
+          'The setup MUST satisfy EVERY item below. If ANY item is NOT satisfied, set setupValid=false.\n' +
+          pendingItems.map((t: string) => `- [ ] ${t}`).join('\n');
+      }
+      if (checkedItems.length > 0) {
+        checklistStr +=
+          (checklistStr ? '\n\n' : '') +
+          '## PRE-TRADE CHECKLIST (already confirmed by the trader)\n' +
+          checkedItems.map((t: string) => `- [x] ${t}`).join('\n');
+      }
+
+      this.checklistCache.set(cacheKey, {
+        pendingCount: pendingItems.length,
+        checklistStr,
+        timestamp: Date.now(),
+      });
+      return { pendingCount: pendingItems.length, checklistStr };
     } catch {
       // non-critical — nastavi bez checkliste
-      return 0;
+      return { pendingCount: 0, checklistStr: '' };
     }
   }
 
@@ -2272,12 +2277,11 @@ Respond with this EXACT JSON structure. No other text:
       // Trading style određuje količinu konteksta i instrukcije za LLM
       // Trading style određuje količinu konteksta i instrukcije za LLM
       const style = zone.style || 'day_trading';
-      // Broj prethodnih sveća koje šaljemo LLM-u zavisi od stila:
-      // Broj sveća za LLM kontekst — centralna STYLE_CANDLE_COUNT tabela
-      // (scalping=20, day_trading=50, swing=100, position=150, long_term=200).
-      // Isti broj se koristi i za S/D zone (node), pa su LLM i node konzistentni.
+      // Broj sveća koje šaljemo LLM-u zavisi od stila (STYLE_LLM_CANDLE_COUNT).
+      // NAPOMENA: S/D zone koriste kraći, odvojen prozor (STYLE_ZONE_LOOKBACK) —
+      // zone su sveže, a LLM dobija duži kontekst.
       const styleKey = (style || '').toLowerCase();
-      const styleCandleCount = STYLE_CANDLE_COUNT[styleKey] || DEFAULT_STYLE_CANDLE_COUNT;
+      const styleCandleCount = STYLE_LLM_CANDLE_COUNT[styleKey] || DEFAULT_LLM_CANDLE_COUNT;
 
       // Zone boundary touch detection
       const touchedUpperBoundary = candle.high >= zone.entryZoneMax;
@@ -2317,7 +2321,8 @@ Respond with this EXACT JSON structure. No other text:
           (zone.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '15m',
           zone.environment,
           higherTf,  // ← Viši timeframe za multi-timeframe trend analizu
-          STYLE_CANDLE_COUNT[styleKey] || DEFAULT_STYLE_CANDLE_COUNT // ← S/D zone ograničene na stil-okvir
+          STYLE_ZONE_LOOKBACK[styleKey] || DEFAULT_ZONE_LOOKBACK,          // ← S/D zone (kratak, svež prozor)
+          STYLE_LLM_CANDLE_COUNT[styleKey] || DEFAULT_LLM_CANDLE_COUNT     // ← LLM kontekst (duži prozor)
         );
 
         if (marketCtx) {
@@ -2388,8 +2393,9 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         : (zone.entryZoneMin + zone.entryZoneMax) / 2 * 0.001;
 
       // Pending checklist stavke prisiljavaju GRAY ZONE da ih LLM proveri —
-      // node ih ne ume deterministički oproveriti (semantičke su).
-      const pendingChecklist = await this.getPendingChecklistCount(zone.userId);
+      // node ih ne ume deterministički oproveriti (semantičke su). Ovde uzimamo
+      // i TEKST stavki (checklistStr) da ga prosledimo LLM-u u promptu.
+      const { pendingCount: pendingChecklist, checklistStr } = await this.getChecklistData(zone.userId);
 
       const nodeFunnel = nodeDecisionFunnel({
         direction: zone.zoneDirection,
@@ -2405,6 +2411,12 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         tradingStyle: zone.style,
         marketCtx: nodeCtx?.marketCtxAny,
         pendingChecklistCount: pendingChecklist,
+        // Per-strategy trade-quality gates (opt-in)
+        enforceTargetRR: zone.enforceTargetRR === true,
+        trendFollowingOnly: zone.trendFollowingOnly === true,
+        requireConfirmationCandle: zone.requireConfirmationCandle === true,
+        avoidRangingMarket: zone.avoidRangingMarket === true,
+        prevCandle: nodeCtx?.candles?.length ? nodeCtx.candles[nodeCtx.candles.length - 1] : undefined,
       });
 
       this.strapi.log.info(
@@ -2446,6 +2458,9 @@ ${zone.pair} ${zone.zoneDirection}: ${nodeFunnel.reason} (RR 1:${nodeFunnel.actu
           confidence: nodeFunnel.confidence,
           stopLoss: nodeFunnel.sltp.stopLoss ?? undefined,
           takeProfit: nodeFunnel.sltp.takeProfit ?? undefined,
+          atr: nodeAtr,
+          candles: nodeCtx?.candles,
+          marketCtx: nodeCtx?.marketCtxAny,
         };
       }
 
@@ -2558,6 +2573,19 @@ If it says "doji" - look for a very small body candle showing indecision.
 Whatever patterns the trader describes, use THOSE patterns as your filter.
 Do NOT invent your own patterns. The trader's description is the PRIMARY source of truth.
 
+## HARD REJECTION FILTER — STRATEGY DESCRIPTION & CHECKLIST
+The trader's strategy description AND their pre-trade checklist are HARD REJECTION CRITERIA, not suggestions.
+- Go through EVERY requirement in the strategy description and EVERY checklist item.
+- If the setup fails even ONE listed requirement (e.g. wrong candle pattern, missing confirmation candle, RR below the stated minimum, wrong trend context), you MUST set setupValid=false.
+- Do NOT approve a setup that fails a listed rule just because the zone or trend looks good. One failed item = REJECT.
+- In the "reasoning" and the "rule_check" step, explicitly name which requirements PASSED and which FAILED.
+${zone.avoidRangingMarket ? `
+## MARKET REGIME — AVOID RANGING/CHOPPY (this strategy's rule)
+This strategy is set to AVOID ranging/choppy markets. If the price action looks
+ranging (flat, oscillating between levels, no directional structure) or choppy
+(frequent reversals/whipsaws, no follow-through), you MUST set setupValid=false
+regardless of how good the zone looks.` : ''}
+
 ## TREND RULE — CRITICAL: MULTI-TIMEFRAME ANALYSIS
 You will receive:
 1. **Primary timeframe** market data (EMA levels, trend direction, RSI, S/R levels, Supply/Demand zones)
@@ -2667,9 +2695,9 @@ ${trendInfo || '  (Market structure data unavailable)'}${aiZoneContextStr}
 - Upper wick ratio: ${candleRange > 0 ? ((candleWick / candleRange) * 100).toFixed(1) : '0'}%
 - Lower tail ratio: ${candleRange > 0 ? ((candleTail / candleRange) * 100).toFixed(1) : '0'}%
 - Body ratio: ${candleRange > 0 ? ((candleBody / candleRange) * 100).toFixed(1) : '0'}%
-
+${checklistStr ? '\n' + checklistStr + '\n' : ''}
 ## QUESTION
-Does this candle satisfy the trader's strategy rules (described above)?
+Does this candle satisfy the trader's strategy rules (described above) AND every pre-trade checklist item?
 Consider the trend direction, market structure, and candle pattern together.
 
 ### MULTI-TIMEFRAME CHECKLIST (answer these in your reasoning):
@@ -2677,27 +2705,41 @@ Consider the trend direction, market structure, and candle pattern together.
 2. ✅ / ❌ Is the higher timeframe trend aligned with the trade direction?
 3. ✅ / ❌ If trends conflict, does the candle show a clear rejection at a key level (Supply/Demand/ S-R)?
 4. ✅ / ❌ Does the candle pattern match the trader's strategy description?
+5. ✅ / ❌ Does the setup satisfy EVERY pre-trade checklist item listed above?
 
 If ALL checks pass: confirm setupValid=true.
-If ANY check fails: setupValid=false, explain which check failed.`;
+If ANY check fails: setupValid=false, and NAME the exact requirement(s) that failed.`;
 
       // Fakticki LLM poziv (gray zone) — broji se u statistiku.
-      // Pre-LLM learning-memory hint so the user's historical patterns weigh in.
+      // Pre-LLM loss-memory hint: if this setup resembles a PAST LOSS, hand the
+      // recorded `mistakes` to the LLM so it can weigh avoiding the same error.
       let memoryHint = '';
       try {
-        const { getPreTradeMemoryCheck } = await import('./learning-engine.js');
-        const preMemory = await getPreTradeMemoryCheck(this.strapi, zone.userId, {
-          pair: zone.pair, timeframe: zone.timeframe,
-          direction: (zone.zoneDirection as 'BUY' | 'SELL') || undefined,
-          strategyName: zone.strategyName, style: zone.style,
+        const { checkLostTradeMemory } = await import('./learning-engine.js');
+        const { buildSetupSignature } = await import('./setup-signature.js');
+        const liveCtx = nodeCtx?.candles?.length
+          ? nodeCtx.candles
+          : [{ open: candle.open, high: candle.high, low: candle.low, close: candle.close, volume: (candle as any).volume }];
+        const liveSig = buildSetupSignature(liveCtx, {
+          strategy: zone.strategyName,
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          direction: (zone.zoneDirection as 'BUY' | 'SELL') || 'BUY',
+          entry: 0,
+          stopLoss: 0,
+          fallbackRR: 0,
         });
-        if (preMemory.verdict === 'matches_warning_anti') {
-          memoryHint = 'WARNING: flagged as a setup you have historically struggled with.\n' + (preMemory.suggested || '') + '\nReasons: ' + (preMemory.reasons || []).join(' ') + '\nIf not clearly strong, lean REJECT.';
-        } else if (preMemory.verdict === 'matches_winning' && preMemory.matchedPattern) {
-          memoryHint = 'HINT: matches a winning setup you profit from ("' + preMemory.matchedPattern.title + '"). Mild positive, still apply filters.';
+        const lost = await checkLostTradeMemory(this.strapi, zone.userId, liveSig);
+        if (lost.matched) {
+          memoryHint =
+            'PAST LOSS ON A VERY SIMILAR SETUP' +
+            (lost.title ? ` ("${lost.title}")` : '') +
+            '. You previously lost on this setup. Recorded mistakes were: ' +
+            (lost.mistakes || 'not recorded') +
+            '. If this setup is not clearly stronger than before, lean REJECT.';
         }
       } catch (memErr) { /* non-blocking soft-degrade */ }
-      if (memoryHint) userPrompt += '\n\n## LEARNING MEMORY\n' + memoryHint;
+      if (memoryHint) userPrompt += '\n\n## PAST LOSS MEMORY\n' + memoryHint;
 
       this.stats.llmCalls++;
       const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
@@ -2727,6 +2769,12 @@ If ANY check fails: setupValid=false, explain which check failed.`;
         tradingStyle: zone.style,
         marketCtx: nodeCtx?.marketCtxAny,
         pendingChecklistCount: pendingChecklist,
+        // Per-strategy trade-quality gates (opt-in)
+        enforceTargetRR: zone.enforceTargetRR === true,
+        trendFollowingOnly: zone.trendFollowingOnly === true,
+        requireConfirmationCandle: zone.requireConfirmationCandle === true,
+        avoidRangingMarket: zone.avoidRangingMarket === true,
+        prevCandle: nodeCtx?.candles?.length ? nodeCtx.candles[nodeCtx.candles.length - 1] : undefined,
       });
       if (llmParsed.setupValid && nodeRecheck.classification === 'reject') {
         this.strapi.log.warn(
@@ -2744,6 +2792,20 @@ If ANY check fails: setupValid=false, explain which check failed.`;
         });
         llmParsed.setupValid = false;
         llmParsed.reasoning = `[Node override] ${nodeRecheck.reason}`;
+      }
+
+      // Carry the node's real ATR(14) (from the live market-context window) into
+      // execution so SL/TP + sizing are volatility-aware.
+      if (!llmParsed.atr || llmParsed.atr <= 0) {
+        llmParsed.atr = nodeAtr;
+      }
+      // Carry the live candle window too, so execution builds the setup signature
+      // from REAL candles (not the now-unfilled backtest cache).
+      if (!llmParsed.candles || llmParsed.candles.length === 0) {
+        llmParsed.candles = nodeCtx?.candles || [];
+      }
+      if (!llmParsed.marketCtx) {
+        llmParsed.marketCtx = nodeCtx?.marketCtxAny || undefined;
       }
 
       return llmParsed;
@@ -2832,19 +2894,43 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     // 1. Izračunaj SL/TP/Size sa dinamičkim RR
     // ============================================
     const entryPrice = direction === 'BUY' ? tick.ask : tick.bid;
-    const atr = this.calculateSimpleATR(zone.epic);
+
+    // Real ATR(14): prefer the ATR the node computed from the live market-context
+    // candle window (the SAME context the decision was based on). The old
+    // calculateSimpleATR() returned a FLAT 0.1% of price regardless of
+    // timeframe/volatility → the SL was far too close on higher timeframes →
+    // oversized positions stopped by ordinary noise. Fall back to the simple
+    // estimate ONLY when the node ATR is unavailable.
+    const atr = llmResult.atr && llmResult.atr > 0
+      ? llmResult.atr
+      : this.calculateSimpleATR(zone.epic);
+    this.strapi.log.info(
+      `[PriceEngine] 📊 ATR for ${zone.pair} ${zone.timeframe}: ${atr.toFixed(5)} ` +
+      `(source: ${llmResult.atr && llmResult.atr > 0 ? 'node market-context ATR(14)' : 'simple 0.1% fallback'})`
+    );
 
     // Izračunaj Stop Loss — strukturalni (iza candle) ili ATR-based
-    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style);
+    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style, llmResult.marketCtx);
 
     // Odredi Risk:Reward ratio — dinamički, na osnovu prioriteta:
     //   1. zone.riskRewardRatio (manual, user-set)
     //   2. llmResult.suggestedRR (LLM suggested)
     //   3. calculateDynamicRR() (PE calculated from confidence + wick + ATR)
     //   4. Fallback 1:2
-    const { ratio: rrMultiplier, source: rrSource } = this.determineRiskRewardRatio(
+    const { ratio: engineRr, source: rrSource } = this.determineRiskRewardRatio(
       zone, llmResult, candleEvent, atr, entryPrice
     );
+    // Per-strategy opt-in: force the EXECUTED RR to meet the strategy's minimum.
+    // The node evaluates RR at `targetRR`, but the engine can pick a LOWER RR
+    // (LLM/dynamic); this guarantees the executed trade respects the minimum.
+    const rrMultiplier = zone.enforceTargetRR
+      ? Math.max(engineRr, zone.riskRewardRatio || 2.0)
+      : engineRr;
+    if (zone.enforceTargetRR && rrMultiplier > engineRr) {
+      this.strapi.log.info(
+        `[PriceEngine] 📐 RR floored to strategy minimum 1:${rrMultiplier.toFixed(2)} (enforce-target-RR ON; engine computed 1:${engineRr.toFixed(2)}).`
+      );
+    }
 
     // Izračunaj Take Profit sa dinamičkim RR umesto fiksnog 1:2
     const takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss, rrMultiplier);
@@ -2873,18 +2959,29 @@ If ANY check fails: setupValid=false, explain which check failed.`;
 
     const riskPercent = zone.riskPercent || 1.0;
     const riskAmount = accountBalance * (riskPercent / 100);
-    const suggestedSize = priceRisk > 0
-      ? Math.round((riskAmount / priceRisk) * 100) / 100
-      : 0;
+    // Floor (NEVER round up) so the risk-based size can never exceed the
+    // configured risk. The broker-side increment floor only reduces it further.
+    // (Previously Math.round() could round UP, e.g. 0.045 → 0.05 = +11% risk.)
+    const rawSize = priceRisk > 0 ? riskAmount / priceRisk : 0;
+    const suggestedSize = Math.floor(rawSize * 100) / 100;
     // Sanity guard only — see position-sizing.ts. Sizing stays risk-based
     // (riskAmount / priceRisk); this merely prevents absurd sizes produced by a
-    // pathologically tight SL. The old `Math.min(size, 10)` treated `size` as
-    // lots, which under-sized forex/gold/index trades by orders of magnitude.
-    const { size: finalSize, capped } = capSizeByNotional(suggestedSize, entryPrice, accountBalance);
+    // pathologically tight SL.
+    const { size: cappedSize, capped } = capSizeByNotional(suggestedSize, entryPrice, accountBalance);
     if (capped) {
       this.strapi.log.warn(
         `[PriceEngine] ⚠️ Size capped by notional ceiling (${MAX_POSITION_LEVERAGE}× balance): ` +
-        `${suggestedSize} → ${finalSize} (${zone.pair} @ ${entryPrice})`
+        `${suggestedSize} → ${cappedSize} (${zone.pair} @ ${entryPrice})`
+      );
+    }
+    // HARD GUARANTEE: the size sent to the broker must never risk more than
+    // `riskAmount`. The broker floors to the instrument increment, so any size
+    // ≤ riskAmount/priceRisk is safe.
+    let finalSize = cappedSize;
+    if (priceRisk > 0 && finalSize * priceRisk > riskAmount + 1e-9) {
+      finalSize = Math.floor((riskAmount / priceRisk) * 100) / 100;
+      this.strapi.log.warn(
+        `[PriceEngine] 🛡️ Size trimmed to respect the ${riskPercent}% risk cap (≤ $${riskAmount.toFixed(2)}): ${cappedSize} → ${finalSize}`
       );
     }
     const actualRiskAmount = finalSize * priceRisk;
@@ -2957,25 +3054,6 @@ If ANY check fails: setupValid=false, explain which check failed.`;
         `[PriceEngine] ⚡ Auto-executing ${direction} ${finalSize} ${zone.pair} @ ${entryPrice} (no delay)...`
       );
 
-      // ============================================
-      // BACKTEST GATE — ne izvršavaj trejd dok se skida istorijski data
-      // ============================================
-      try {
-        const { checkBacktestGate } = await import('./backtest-data.js');
-        const gate = checkBacktestGate();
-        if (gate.busy) {
-          this.strapi.log.warn(
-            `[PriceEngine] ⏭️ Skipping execution for ${zone.pair}: backtest data download in progress (${gate.details}). Live trade deferred.`
-          );
-          return;
-        }
-      } catch {
-        // backtest-data nije dostupan — nastavi bez gate-a (soft-degrade).
-      }
-      // ============================================
-      // KRAJ BACKTEST GATE
-      // ============================================
-
       try {
         // Izvrši trade preko Capital.com API-ja — koristimo korisnikove kredencijale
         const orderResult = await this.executeMarketOrder(
@@ -3025,11 +3103,13 @@ If ANY check fails: setupValid=false, explain which check failed.`;
             // ingest a rich, comparable signature for this outcome at close.
             let entrySignature: any = null;
             try {
-              const { readRecentCachedCandles } = await import('./backtest-data.js');
               const { buildSetupSignature } = await import('./setup-signature.js');
-              const recent = await readRecentCachedCandles(
-                this.strapi, zone.userId, zone.pair, zone.timeframe, 30
-              );
+              // Use the SAME real candle window the node decided on (carried on
+              // llmResult.candles) so the stored signature is rich and comparable.
+              // The old readRecentCachedCandles() returned [] in live.
+              const recent = (llmResult.candles && llmResult.candles.length > 0)
+                ? llmResult.candles
+                : [];
               const currentCandle = {
                 open: candleEvent.candle.open,
                 high: candleEvent.candle.high,
@@ -3214,11 +3294,16 @@ If ANY check fails: setupValid=false, explain which check failed.`;
     entryPrice: number,
     atr: number,
     candle?: CandleCloseEvent,
-    tradingStyle?: string
+    tradingStyle?: string,
+    structuralCtx?: any
   ): number {
-    // Ako imamo candle event, koristimo ga za strukturalni context
+    // Prefer the FULL live market context (candles + support/resistance + S/D
+    // zones) so the SL is placed BEYOND real structure. Fall back to the single
+    // just-closed candle only when the context is unavailable.
     let marketCtxForSL: any = undefined;
-    if (candle) {
+    if (structuralCtx && Array.isArray(structuralCtx.candles) && structuralCtx.candles.length > 0) {
+      marketCtxForSL = structuralCtx;
+    } else if (candle) {
       marketCtxForSL = {
         candles: [candle.candle],
       };

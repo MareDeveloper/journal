@@ -79,6 +79,12 @@ export class Discipline implements OnInit {
   // Auto-update zone toggle
   strategyFormAutoUpdate: boolean = false;
 
+  // Trade-quality gates (per-strategy, opt-in)
+  strategyFormEnforceRR: boolean = false;
+  strategyFormTrendOnly: boolean = false;
+  strategyFormConfirmation: boolean = false;
+  strategyFormAvoidRange: boolean = false;
+
   // Upload state
   isUploading: boolean = false;
   uploadError: string | null = null;
@@ -366,6 +372,10 @@ export class Discipline implements OnInit {
     this.strategyFormPairs = strategy.pairs ? [...strategy.pairs] : [];
     this.strategyFormTimeframe = strategy.timeframe || '15m';
     this.strategyFormAutoUpdate = strategy.autoUpdateZones || false;
+    this.strategyFormEnforceRR = strategy.enforceTargetRR || false;
+    this.strategyFormTrendOnly = strategy.trendFollowingOnly || false;
+    this.strategyFormConfirmation = strategy.requireConfirmationCandle || false;
+    this.strategyFormAvoidRange = strategy.avoidRangingMarket || false;
     this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
@@ -384,6 +394,10 @@ export class Discipline implements OnInit {
     this.strategyFormPairs = [];
     this.strategyFormPairInput = '';
     this.strategyFormAutoUpdate = false;
+    this.strategyFormEnforceRR = false;
+    this.strategyFormTrendOnly = false;
+    this.strategyFormConfirmation = false;
+    this.strategyFormAvoidRange = false;
     this.uploadError = null;
   }
 
@@ -454,6 +468,10 @@ export class Discipline implements OnInit {
               riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
               autoUpdateZones: this.strategyFormAutoUpdate || undefined,
               autoTradeEnabled: this.editingStrategy!.autoTradeEnabled || undefined,
+              enforceTargetRR: this.strategyFormEnforceRR || undefined,
+              trendFollowingOnly: this.strategyFormTrendOnly || undefined,
+              requireConfirmationCandle: this.strategyFormConfirmation || undefined,
+              avoidRangingMarket: this.strategyFormAvoidRange || undefined,
             };
           }
         } else {
@@ -473,6 +491,10 @@ export class Discipline implements OnInit {
             riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
             autoUpdateZones: this.strategyFormAutoUpdate || undefined,
             autoTradeEnabled: false, // New strategies start without auto-trade
+            enforceTargetRR: this.strategyFormEnforceRR || undefined,
+            trendFollowingOnly: this.strategyFormTrendOnly || undefined,
+            requireConfirmationCandle: this.strategyFormConfirmation || undefined,
+            avoidRangingMarket: this.strategyFormAvoidRange || undefined,
           });
         }
 

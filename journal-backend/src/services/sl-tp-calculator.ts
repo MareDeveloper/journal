@@ -114,38 +114,43 @@ const STYLE_SL_CAP_MULTIPLIER: Record<string, number> = {
 const DEFAULT_SL_CAP_MULTIPLIER = 3.0;
 
 /**
- * Broj sveća (kontekst) koji se koristi za trading style strategije.
+ * Dva RAZDVOJENA lookback-a po trading stilu (broj sveća), jer dve svrhe imaju
+ * suprotne potrebe:
  *
- * Ovo je JEDINSTVENI izvor istine za "koliko sveća" koristi:
- *   - LLM analiza (broj sveća koje LLM dobija u promptu)
- *   - S/D zona + support/resistance izračun (node/backend) — da i node
- *     i LLM rade nad istim, ograničenim kontekstom.
+ *   1. STYLE_ZONE_LOOKBACK — koliko najnovijih sveća se koristi za S/D zone i
+ *      support/resistance. Treba da bude KRATAK (sveže zone → tesan SL/TP).
+ *   2. STYLE_LLM_CANDLE_COUNT — koliko sveća se šalje LLM-u u promptu kao
+ *      kontekst. Treba da bude DUŽI (više istorije → bolja procena strukture).
  *
- * Ranije je backend formirao S/D zone iz SVH dohvaćenih sveća (npr. 96 na 5m),
- * što je davalo prevelike zone i široki SL/TP opseg (.e.g $0.97 SL na 5m).
- * Sada se zone takođe grade samo iz ovog broja najnovijih sveća, pa je
- * kontekst (i posledično zona/SL/TP) "svež" i prilagođen stilu.
- *
- * Vrednosti su dogovorene sa korisnikom:
- *   scalping   → 20   (na 5m ≈ 100 min / 1h40m — dovoljno za brzu zonu)
- *   day_trading→ 50
- *   swing      → 100
- *   position   → 150
- *   long_term  → 200ß
+ * Vrednosti su namerno ISPOD broja dohvaćenih sveća (5m/15m = 96, 1H/4H = 168,
+ * 1D = 200), da bi stvarno ograničavale. (Ranije su vrednosti > dohvaćenog broja
+ * tiho vraćale SVE sveće → široke zone, jer `slice(-N)` sa N > length vraća sve.)
  */
-export const STYLE_CANDLE_COUNT: Record<string, number> = {
+export const STYLE_ZONE_LOOKBACK: Record<string, number> = {
+  scalping:    30,   // najsvežije zone — brz ulaz/izlaz
+  day_trading: 50,
+  s_and_r:     60,
+  s_and_d:     60,
+  combined:    100,
+  swing:       150,
+  position:    180,
+  long_term:   200,
+};
+/** Default zone lookback ako stil nije poznat */
+export const DEFAULT_ZONE_LOOKBACK = 100;
+
+export const STYLE_LLM_CANDLE_COUNT: Record<string, number> = {
   scalping:    60,
   day_trading: 100,
-  s_and_r:     100,
-  s_and_d:     100,
-  combined:    200,
-  swing:       250,
+  s_and_r:     120,
+  s_and_d:     120,
+  combined:    150,
+  swing:       200,
   position:    250,
-  long_term:   400,
+  long_term:   300,
 };
-
-/** Default broj sveća ako stil nije poznat */
-export const DEFAULT_STYLE_CANDLE_COUNT = 150;
+/** Default LLM candle kontekst ako stil nije poznat */
+export const DEFAULT_LLM_CANDLE_COUNT = 150;
 
 // ================================================
 // GLAVNA FUNKCIJA

@@ -20,7 +20,6 @@
  */
 
 import { getCapitalStream } from './capital-stream';
-import { checkBacktestGate } from './backtest-data';
 
 interface TrackedRule {
   userId: number;
@@ -141,11 +140,6 @@ export async function initializeTradeManager(strapi: any): Promise<void> {
  */
 async function processTick(strapi: any, tick: { epic: string; bid: number; ask: number; timestamp: number }): Promise<void> {
   if (!enabled) return;
-
-  // Honor the backtest gate: pause partial management while a backtest data
-  // download is draining the API bucket (prevents starving live orders).
-  const gate = checkBacktestGate();
-  if (gate.busy) return;
 
   for (const [key, rule] of tracked.entries()) {
     if (rule.partialDone) continue;

@@ -146,6 +146,22 @@
                                 <i class="fa-solid fa-robot"></i> Auto Trade
                             </span>
                         </div>
+                        <!-- Trade-quality gates (opt-in) -->
+                        <div class="card-gates"
+                             *ngIf="strategy.enforceTargetRR || strategy.trendFollowingOnly || strategy.requireConfirmationCandle || strategy.avoidRangingMarket">
+                            <span class="gate-badge" *ngIf="strategy.enforceTargetRR" title="Rejects trades below the minimum Risk:Reward">
+                                <i class="fa-solid fa-scale-balanced"></i> RR guard
+                            </span>
+                            <span class="gate-badge" *ngIf="strategy.trendFollowingOnly" title="No counter-trend entries">
+                                <i class="fa-solid fa-arrow-trend-up"></i> Trend-only
+                            </span>
+                            <span class="gate-badge" *ngIf="strategy.requireConfirmationCandle" title="Waits for a confirmation candle">
+                                <i class="fa-solid fa-check-double"></i> Confirm
+                            </span>
+                            <span class="gate-badge" *ngIf="strategy.avoidRangingMarket" title="Skips ranging / choppy markets">
+                                <i class="fa-solid fa-water"></i> No range
+                            </span>
+                        </div>
                         <div class="card-actions">
                             <button class="btn-icon-sm" (click)="openEditStrategyForm(strategy)" title="Edit">
                                 <i class="fa-solid fa-pen"></i>
@@ -370,6 +386,51 @@
                     <p class="text-hint">
                         When enabled, AI can automatically improve your zone boundaries based on market structure analysis.
                         Your zones will be updated when better levels are found.
+                    </p>
+                </div>
+
+                <!-- Trade-quality gates (opt-in) -->
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormEnforceRR" id="enforce-rr-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Enforce minimum Risk:Reward</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, a trade is rejected unless it offers at least the Risk:Reward set above (the target is extended if the engine would otherwise pick a lower RR).
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormTrendOnly" id="trend-only-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Trend-following only (no counter-trend)</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, entries are rejected if the primary or higher-timeframe trend is against the trade direction.
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormConfirmation" id="confirmation-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Require a confirmation candle</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, entry is allowed only after a candle closes in the trade direction beyond the previous candle (signal candle → confirmation candle).
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormAvoidRange" id="avoid-range-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Avoid ranging / choppy markets</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, no entry is taken while the market is ranging (flat EMAs) or choppy (frequent reversals / whipsaws). The system waits for a trending market.
                     </p>
                 </div>
             </div>
