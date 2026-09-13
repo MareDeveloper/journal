@@ -674,38 +674,44 @@ function detectLevels(candles: Candle[]): { support: number[]; resistance: numbe
  * Determine overall trend from moving averages and price action
  */
 function determineTrend(closes: number[], ema20?: number, ema50?: number): 'bullish' | 'bearish' | 'neutral' {
-  if (closes.length < 2) return 'neutral';
-  
+  // Needs enough history for a STRUCTURAL trend read (EMA20/50 + a ~20-candle
+  // momentum). Below that we refuse to guess and return 'neutral' — a single
+  // candle is noise, not a trend.
+  if (closes.length < 20) return 'neutral';
+
   const currentPrice = closes[closes.length - 1];
-  const previousPrice = closes[closes.length - 2];
-  
+
   let bullishSignals = 0;
   let bearishSignals = 0;
-  
-  // Price above EMA20 = bullish
+
+  // 1. Price above EMA20 = short-term structure.
   if (ema20 !== undefined) {
     if (currentPrice > ema20) bullishSignals++;
     else bearishSignals++;
   }
-  
-  // EMA20 above EMA50 = bullish
+
+  // 2. Price above EMA50 = medium-term structure.
+  if (ema50 !== undefined) {
+    if (currentPrice > ema50) bullishSignals++;
+    else bearishSignals++;
+  }
+
+  // 3. EMA20 above EMA50 = trend structure (golden/death cross).
   if (ema20 !== undefined && ema50 !== undefined) {
     if (ema20 > ema50) bullishSignals++;
     else bearishSignals++;
   }
-  
-  // Recent price action
-  if (currentPrice > previousPrice) bullishSignals++;
-  else bearishSignals++;
-  
-  // Short-term momentum (last 5 candles)
-  const shortTermCloses = closes.slice(-5);
-  if (shortTermCloses.length >= 2) {
-    const momentum = shortTermCloses[shortTermCloses.length - 1] - shortTermCloses[0];
-    if (momentum > 0) bullishSignals++;
-    else if (momentum < 0) bearishSignals++;
-  }
-  
+
+  // 4. Momentum over ~20 candles — STRUCTURAL, not single-candle noise.
+  //    (The old code compared the last close vs the previous close AND used a
+  //    5-candle momentum, which made the trend flip on one candle. ~20 candles
+  //    reflects the actual short-term swing.)
+  const momentumWindow = Math.min(20, closes.length - 1);
+  const past = closes[closes.length - 1 - momentumWindow];
+  const momentum = currentPrice - past;
+  if (momentum > 0) bullishSignals++;
+  else if (momentum < 0) bearishSignals++;
+
   if (bullishSignals > bearishSignals) return 'bullish';
   if (bearishSignals > bullishSignals) return 'bearish';
   return 'neutral';
