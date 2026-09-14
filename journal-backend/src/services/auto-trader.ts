@@ -18,6 +18,7 @@ import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
 import { nodeDecisionFunnel } from './node-decision';
+import { isStrategyInactiveBySession } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
@@ -48,6 +49,8 @@ export interface AutoTradeConfig {
   requireConfirmationCandle?: boolean;
   /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
   avoidRangingMarket?: boolean;
+  /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
+  inactiveSessions?: string[];
   /** Da li auto-trader sme da trguje za ovog korisnika i kada je izlogovan (nema aktivnu sesiju) */
   runsWhenLoggedOut: boolean;
 }
@@ -380,6 +383,12 @@ export class AutoTrader {
 
       const state = this.states.get(key);
       if (!state || !state.active) continue;
+
+      // Trading session soft gate: preskoči config ako je strategija trenutno u
+      // neaktivnoj sesiji (runtime provera — čim sesija prođe, ponovo radi).
+      if (isStrategyInactiveBySession(config.inactiveSessions)) {
+        continue;
+      }
 
       // ================================================
       // SESSION GATING — auto-trader i sesija korisnika
@@ -1442,7 +1451,7 @@ EMA50: ${ctx.ema50?.toFixed(4) || 'N/A'}
 RSI: ${ctx.rsi14?.toFixed(1) || 'N/A'}
 Support: ${ctx.supportLevels?.map((s: number) => s.toFixed(4)).join(', ') || 'N/A'}
 Resistance: ${ctx.resistanceLevels?.map((r: number) => r.toFixed(4)).join(', ') || 'N/A'}
-${ctx.higherTimeframeTrend ? `Higher TF (${ctx.higherTimeframeTrend.timeframe}): ${ctx.higherTimeframeTrend.trend} | EMA20: ${ctx.higherTimeframeTrend.ema20?.toFixed(4) || 'N/A'} EMA50: ${ctx.higherTimeframeTrend.ema50?.toFixed(4) || 'N/A'}` : ''}`;
+${ctx.higherTimeframeTrend ? `Higher TF (${ctx.higherTimeframeTrend.timeframe}): ${ctx.higherTimeframeTrend.trend} | EMA20: ${ctx.higherTimeframeTrend.ema20?.toFixed(4) || 'N/A'} EMA50: ${ctx.higherTimeframeTrend.ema50?.toFixed(4) || 'N/A'} | Supply: ${ctx.higherTimeframeTrend.supplyZones?.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ') || 'N/A'} | Demand: ${ctx.higherTimeframeTrend.demandZones?.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ') || 'N/A'}` : ''}`;
 
         // Izračunaj grubi SL/TP preview da LLM vidi risk:reward
         // Ovo je ISTI kalkulator koji će se koristiti u executeTrade
@@ -2192,6 +2201,7 @@ ${checklistStr}
               direction: llmResult.direction as 'BUY' | 'SELL',
               entryLevel: entryPrice,
               stopLoss,
+              takeProfit,
               partialTpEnabled: config.partialTpEnabled !== false,
               size: result.actualSize || finalSize,
               partialDone: false,
@@ -2313,6 +2323,7 @@ ${checklistStr}
             trendFollowingOnly: activeStrategy.trendFollowingOnly === true,
             requireConfirmationCandle: activeStrategy.requireConfirmationCandle === true,
             avoidRangingMarket: activeStrategy.avoidRangingMarket === true,
+            inactiveSessions: activeStrategy.inactiveSessions,
             runsWhenLoggedOut,
           };
 

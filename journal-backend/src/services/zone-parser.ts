@@ -87,6 +87,8 @@ export interface ActiveZone {
   requireConfirmationCandle?: boolean;
   /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
   avoidRangingMarket?: boolean;
+  /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
+  inactiveSessions?: string[];
 }
 
 /**
@@ -158,6 +160,8 @@ export interface StrategyRaw {
    * (EMA20/50 blizu = flat, ili česte promene smera = whipsaw).
    */
   avoidRangingMarket?: boolean;
+  /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
+  inactiveSessions?: string[];
   /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.
@@ -497,6 +501,7 @@ function parseStrategy(
         trendFollowingOnly: strategy.trendFollowingOnly === true,
         requireConfirmationCandle: strategy.requireConfirmationCandle === true,
         avoidRangingMarket: strategy.avoidRangingMarket === true,
+        inactiveSessions: strategy.inactiveSessions,
         // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
         ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
       });

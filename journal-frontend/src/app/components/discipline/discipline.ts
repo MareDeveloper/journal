@@ -85,6 +85,15 @@ export class Discipline implements OnInit {
   strategyFormConfirmation: boolean = false;
   strategyFormAvoidRange: boolean = false;
 
+  // Inactive trading sessions (UTC windows) — user picks when the strategy is OFF
+  strategyFormInactiveSessions: string[] = [];
+  readonly sessionOptions: { value: string; label: string }[] = [
+    { value: 'asia', label: 'Asia (00:00–09:00 UTC)' },
+    { value: 'australia', label: 'Australia (21:00–06:00 UTC)' },
+    { value: 'london', label: 'London (07:00–16:00 UTC)' },
+    { value: 'newyork', label: 'New York (12:00–21:00 UTC)' },
+  ];
+
   // Upload state
   isUploading: boolean = false;
   uploadError: string | null = null;
@@ -376,6 +385,7 @@ export class Discipline implements OnInit {
     this.strategyFormTrendOnly = strategy.trendFollowingOnly || false;
     this.strategyFormConfirmation = strategy.requireConfirmationCandle || false;
     this.strategyFormAvoidRange = strategy.avoidRangingMarket || false;
+    this.strategyFormInactiveSessions = strategy.inactiveSessions ? [...strategy.inactiveSessions] : [];
     this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
@@ -398,6 +408,7 @@ export class Discipline implements OnInit {
     this.strategyFormTrendOnly = false;
     this.strategyFormConfirmation = false;
     this.strategyFormAvoidRange = false;
+    this.strategyFormInactiveSessions = [];
     this.uploadError = null;
   }
 
@@ -437,6 +448,48 @@ export class Discipline implements OnInit {
     this.cdr.detectChanges();
   }
 
+  // ============================================================
+  // Inactive trading sessions (soft gate) — UTC windows
+  // ============================================================
+
+  private readonly sessionWindows: Record<string, { label: string; from: number; to: number; crosses: boolean }> = {
+    asia: { label: 'Asia', from: 0, to: 540, crosses: false },
+    australia: { label: 'Australia', from: 1260, to: 360, crosses: true },
+    london: { label: 'London', from: 420, to: 960, crosses: false },
+    newyork: { label: 'New York', from: 720, to: 1260, crosses: false },
+  };
+
+  /** Label of the currently-active inactive session, or '' if none. */
+  getActiveInactiveSession(strategy: Strategy): string {
+    if (!strategy.inactiveSessions || strategy.inactiveSessions.length === 0) return '';
+    const now = new Date();
+    const nowUtcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+    for (const id of strategy.inactiveSessions) {
+      const s = this.sessionWindows[id];
+      if (!s) continue;
+      const inSession = s.crosses
+        ? nowUtcMinutes >= s.from || nowUtcMinutes < s.to
+        : nowUtcMinutes >= s.from && nowUtcMinutes < s.to;
+      if (inSession) return s.label;
+    }
+    return '';
+  }
+
+  isStrategyInactiveBySession(strategy: Strategy): boolean {
+    return this.getActiveInactiveSession(strategy) !== '';
+  }
+
+  toggleInactiveSession(sessionId: string, event: any) {
+    const checked = event.target.checked;
+    if (checked) {
+      if (!this.strategyFormInactiveSessions.includes(sessionId)) {
+        this.strategyFormInactiveSessions.push(sessionId);
+      }
+    } else {
+      this.strategyFormInactiveSessions = this.strategyFormInactiveSessions.filter(s => s !== sessionId);
+    }
+  }
+
   saveStrategy() {
     const title = this.strategyFormTitle.trim();
     const description = this.strategyFormDesc.trim();
@@ -472,6 +525,7 @@ export class Discipline implements OnInit {
               trendFollowingOnly: this.strategyFormTrendOnly || undefined,
               requireConfirmationCandle: this.strategyFormConfirmation || undefined,
               avoidRangingMarket: this.strategyFormAvoidRange || undefined,
+              inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
             };
           }
         } else {
@@ -495,6 +549,7 @@ export class Discipline implements OnInit {
             trendFollowingOnly: this.strategyFormTrendOnly || undefined,
             requireConfirmationCandle: this.strategyFormConfirmation || undefined,
             avoidRangingMarket: this.strategyFormAvoidRange || undefined,
+            inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
           });
         }
 

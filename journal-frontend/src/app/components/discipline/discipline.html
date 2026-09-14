@@ -162,6 +162,12 @@
                                 <i class="fa-solid fa-water"></i> No range
                             </span>
                         </div>
+                        <!-- Inactive trading session (soft gate) -->
+                        <div class="card-session" *ngIf="isStrategyInactiveBySession(strategy)">
+                            <span class="session-badge">
+                                <i class="fa-solid fa-clock"></i> Paused ({{ getActiveInactiveSession(strategy) }} session)
+                            </span>
+                        </div>
                         <div class="card-actions">
                             <button class="btn-icon-sm" (click)="openEditStrategyForm(strategy)" title="Edit">
                                 <i class="fa-solid fa-pen"></i>
@@ -177,7 +183,10 @@
                                 <span class="toggle-title">Strategy</span>
                                 <div class="toggle-control">
                                     <label class="strategy-toggle">
-                                        <input type="checkbox" [checked]="strategy.active !== false" (change)="toggleStrategyActive(i, $event)">
+                                        <input type="checkbox"
+                                               [checked]="strategy.active !== false && !isStrategyInactiveBySession(strategy)"
+                                               (change)="toggleStrategyActive(i, $event)"
+                                               [disabled]="isStrategyInactiveBySession(strategy)">
                                         <span class="toggle-slider"></span>
                                     </label>
                                     <span class="toggle-label" [class.active]="strategy.active !== false">
@@ -189,9 +198,9 @@
                                 <div class="toggle-control">
                                     <label class="auto-trade-toggle">
                                         <input type="checkbox" 
-                                               [checked]="strategy.autoTradeEnabled === true"
+                                               [checked]="strategy.autoTradeEnabled === true && !isStrategyInactiveBySession(strategy)"
                                                (change)="toggleAutoTrade(i, $event)"
-                                               [disabled]="strategy.active === false || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
+                                               [disabled]="strategy.active === false || isStrategyInactiveBySession(strategy) || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
                                         <span class="toggle-slider"></span>
                                     </label>
                                 </div>
@@ -432,6 +441,22 @@
                     <p class="text-hint">
                         When enabled, no entry is taken while the market is ranging (flat EMAs) or choppy (frequent reversals / whipsaws). The system waits for a trending market.
                     </p>
+                </div>
+
+                <div class="form-group">
+                    <label>Inactive trading sessions</label>
+                    <p class="text-hint">
+                        Pick the sessions (UTC) during which this strategy will be paused. It turns back on automatically when the session ends.
+                    </p>
+                    <div class="session-checkboxes">
+                        <label class="checkbox-label" *ngFor="let opt of sessionOptions">
+                            <input type="checkbox"
+                                   [checked]="strategyFormInactiveSessions.includes(opt.value)"
+                                   (change)="toggleInactiveSession(opt.value, $event)">
+                            <span class="checkbox-custom"></span>
+                            <span>{{ opt.label }}</span>
+                        </label>
+                    </div>
                 </div>
             </div>
 

@@ -99,6 +99,8 @@ export interface Strategy {
   requireConfirmationCandle?: boolean;
   /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
   avoidRangingMarket?: boolean;
+  /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
+  inactiveSessions?: string[];
   /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.

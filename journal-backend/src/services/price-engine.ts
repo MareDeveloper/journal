@@ -31,6 +31,22 @@ import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-c
 import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK, STYLE_LLM_CANDLE_COUNT, DEFAULT_LLM_CANDLE_COUNT } from './sl-tp-calculator';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
+import { isStrategyInactiveBySession } from './trading-sessions';
+
+/**
+ * Normalize a Capital.com epic for lookup. Zones are stored under a short/resolved
+ * epic (e.g. "GOLD", "OIL_CRUDE", "EURUSD") while the WebSocket tick feed emits the
+ * full epic (e.g. "CS.D.GOLD.TODAY.IP", "CS.D.OIL_CRUDE.TODAY.IP"). Stripping the
+ * "CS.D." prefix and ".TODAY/.SPOT/.WEEKLY/.MONTHLY" suffix makes both sides match.
+ * Without this, commodity/index zones never match incoming ticks (only FX, which has
+ * no prefix, happened to work) — the root cause of "PE follows a pair I didn't set".
+ */
+function normalizeEpic(epic: string | undefined | null): string {
+  return (epic || '')
+    .toUpperCase()
+    .replace(/^CS\.D\./, '')
+    .replace(/\.(?:TODAY|SPOT|WEEKLY|MONTHLY)\..+$/, '');
+}
 
 // ================================================
 // TIPOVI
@@ -588,7 +604,9 @@ export class PriceEngine {
    * Dodaj jednu zonu u mapu.
    */
   private addZone(zone: ActiveZone): void {
-    const epic = zone.epic;
+    // Normalizuj epic pri čuvanju — tako da i short "GOLD" i full "CS.D.GOLD.TODAY.IP"
+    // padnu pod isti ključ. Ovo sprečava duple/mismatchovane unose u globalnoj mapi.
+    const epic = normalizeEpic(zone.epic);
     if (!this.activeZones.has(epic)) {
       this.activeZones.set(epic, []);
 
@@ -617,7 +635,8 @@ export class PriceEngine {
    * Ukloni sve zone jednog korisnika.
    */
   private   removeUserZones(userId: number): void {
-    Array.from(this.activeZones.entries()).forEach(([epic, zones]) => {
+    Array.from(this.activeZones.entries()).forEach(([epicRaw, zones]) => {
+      const epic = normalizeEpic(epicRaw);
       const filtered = zones.filter(z => z.userId !== userId);
       if (filtered.length === 0) {
         this.activeZones.delete(epic);
@@ -642,7 +661,7 @@ export class PriceEngine {
    * Dobavi zone za dati epic.
    */
   getZonesForEpic(epic: string): ActiveZone[] {
-    return this.activeZones.get(epic) || [];
+    return this.activeZones.get(normalizeEpic(epic)) || [];
   }
 
   /**
@@ -857,9 +876,18 @@ export class PriceEngine {
     // KRAJ CIRCUIT BREAKER
     // ================================================
 
-    // Pronađi zone koje odgovaraju ovom epic-u
-    const zones = this.activeZones.get(tick.epic);
-    if (!zones || zones.length === 0) return;
+    // Pronađi zone koje odgovaraju ovom epic-u. Normalizuj oba epica — zone se čuvaju
+    // pod short epic-om (npr. "GOLD"), a tick dolazi sa full epic-om
+    // (npr. "CS.D.GOLD.TODAY.IP"). Bez normalizacije commodity/index zone ne bi nikad
+    // matchovale (samo FX radi), što je uzrokovalo pogrešan pair u Engine Status.
+    const allZones = this.activeZones.get(normalizeEpic(tick.epic));
+    if (!allZones || allZones.length === 0) return;
+
+    // Soft gate: preskoči zone čija je strategija trenutno u neaktivnoj trading
+    // sesiji (korisnik je označio session kada strategija ne radi). Ovo je runtime
+    // provera — čim sesija prođe, zona ponovo postaje aktivna bez re-parse.
+    const zones = allZones.filter(z => !isStrategyInactiveBySession(z.inactiveSessions));
+    if (zones.length === 0) return;
 
     // ============================================
     // DAILY TRADE LIMIT CHECK — pre svih faza
@@ -1772,10 +1800,18 @@ export class PriceEngine {
           const htEma20VsEma50 = typeof ht.ema20 === 'number' && typeof ht.ema50 === 'number'
             ? (ht.ema20 > ht.ema50 ? 'ABOVE' : 'BELOW')
             : 'N/A';
+          const htSupply2 = ht.supplyZones?.length
+            ? ht.supplyZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ')
+            : 'N/A';
+          const htDemand2 = ht.demandZones?.length
+            ? ht.demandZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ')
+            : 'N/A';
           higherTfStr = `
 Higher Timeframe (${ht.timeframe}) Trend: ${ht.trend.toUpperCase()}
   Price is ${htPriceVsEma20} EMA20 | EMA20 is ${htEma20VsEma50} EMA50
-  ${ht.timeframe} EMA20: ${typeof ht.ema20 === 'number' ? ht.ema20.toFixed(4) : 'N/A'} | EMA50: ${typeof ht.ema50 === 'number' ? ht.ema50.toFixed(4) : 'N/A'}`;
+  ${ht.timeframe} EMA20: ${typeof ht.ema20 === 'number' ? ht.ema20.toFixed(4) : 'N/A'} | EMA50: ${typeof ht.ema50 === 'number' ? ht.ema50.toFixed(4) : 'N/A'}
+  ${ht.timeframe} Supply Zones: ${htSupply2}
+  ${ht.timeframe} Demand Zones: ${htDemand2}`;
         }
 
         marketDataStr = `Trading Pair: ${pair}
@@ -2350,10 +2386,25 @@ Respond with this EXACT JSON structure. No other text:
             const htEma20VsEma50 = typeof ht.ema20 === 'number' && typeof ht.ema50 === 'number'
               ? (ht.ema20 > ht.ema50 ? 'ABOVE' : 'BELOW')
               : 'N/A';
+            const htSupply = ht.supplyZones?.length
+              ? ht.supplyZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ')
+              : 'N/A';
+            const htDemand = ht.demandZones?.length
+              ? ht.demandZones.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ')
+              : 'N/A';
+            const htSupport = ht.supportLevels?.length
+              ? ht.supportLevels.map((s: number) => s.toFixed(4)).join(', ')
+              : 'N/A';
+            const htResistance = ht.resistanceLevels?.length
+              ? ht.resistanceLevels.map((r: number) => r.toFixed(4)).join(', ')
+              : 'N/A';
             higherTfStr = `
 Higher Timeframe (${ht.timeframe}) Trend: ${ht.trend.toUpperCase()}
   Price is ${htPriceVsEma20} HT-EMA20 | HT-EMA20 is ${htEma20VsEma50} HT-EMA50
-  HT-EMA20: ${typeof ht.ema20 === 'number' ? ht.ema20.toFixed(4) : 'N/A'} | HT-EMA50: ${typeof ht.ema50 === 'number' ? ht.ema50.toFixed(4) : 'N/A'}`;
+  HT-EMA20: ${typeof ht.ema20 === 'number' ? ht.ema20.toFixed(4) : 'N/A'} | HT-EMA50: ${typeof ht.ema50 === 'number' ? ht.ema50.toFixed(4) : 'N/A'}
+  HT Support: ${htSupport} | HT Resistance: ${htResistance}
+  HT Supply Zones: ${htSupply}
+  HT Demand Zones: ${htDemand}`;
           }
 
           trendInfo = `--- PRIMARY TIMEFRAME (${zone.timeframe}) ---
@@ -3141,6 +3192,7 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
               direction: direction as 'BUY' | 'SELL',
               entryLevel: entryPrice,
               stopLoss,
+              takeProfit,
               partialTpEnabled: zone.partialTpEnabled !== false,
               size: finalSize,
               partialDone: false,

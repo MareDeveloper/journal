@@ -153,6 +153,17 @@ function isTrendAgainst(trend: string | undefined | null, direction: 'BUY' | 'SE
 }
 
 /**
+ * Da li je trend EKSPLICITNO potvrđeno usklađen sa smerom?
+ * Razlika od isTrendAligned: 'neutral'/'unknown'/prazno ovde NIJE usklađen
+ * (trend-follower treba potvrdu da je trend SA njim, a ne samo "nije protiv").
+ */
+function isTrendConfirmedAligned(trend: string | undefined | null, direction: 'BUY' | 'SELL'): boolean {
+  const t = (trend || '').toLowerCase();
+  if (direction === 'BUY') return t === 'bullish';
+  return t === 'bearish';
+}
+
+/**
  * Proceni wick rejection jačinu (0-100) na poslednjoj sveći.
  * Za BUY traži donji tail (long lower wick), za SELL gornji wick.
  */
@@ -174,6 +185,28 @@ function assessWick(
   if (rejectionRatio >= 0.4) return 75;   // dobra reakcija
   if (rejectionRatio >= 0.25) return 60;  // prosečna
   return 40;                              // slaba / bez jasne reakcije
+}
+
+/**
+ * Generička mera "odbijanja" (rejection) — gde se CLOSE nalazi unutar opsega sveće,
+ * u smeru trejda:
+ *   - SELL: 1.0 = close na low (potpuno odbijeno odozgo), 0.0 = close na high.
+ *   - BUY:  1.0 = close na high (potpuno odbijeno odozdo), 0.0 = close na low.
+ *
+ * Ovo je UNIVERZALNA definicija "rejection sveće" — NE hardkoduje konkretan pattern
+ * (pinbar / engulfing / doji su samo nazivi za isti koncept: sveća se zatvorila na
+ * strani odbijanja). Koristi se SAMO kada je requireConfirmationCandle uključeno,
+ * pa ne utiče na strategije koje ne traže potvrdu.
+ */
+function assessClosePosition(
+  candle: { high: number; low: number; open: number; close: number } | undefined,
+  direction: 'BUY' | 'SELL'
+): number {
+  if (!candle || candle.high - candle.low <= 0) return 0.5;
+  const range = candle.high - candle.low;
+  return direction === 'BUY'
+    ? (candle.close - candle.low) / range
+    : (candle.high - candle.close) / range;
 }
 
 /**
@@ -320,23 +353,32 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
     };
   }
 
-  // 5. Trend-following only — per-strategy opt-in. Reject if ANY trend is against.
-  if (
-    input.trendFollowingOnly &&
-    (isTrendAgainst(input.primaryTrend, direction) || isTrendAgainst(input.higherTrend, direction))
-  ) {
-    const which = isTrendAgainst(input.primaryTrend, direction) ? 'primary' : 'higher TF';
-    return {
-      classification: 'reject',
-      reason: `Trend-following-only ON: ${direction} is against the ${which} trend (primary ${input.primaryTrend}, higher ${input.higherTrend || 'n/a'}).`,
-      confidence: 0,
-      actualRR,
-      sltp,
-    };
+  // 5. Trend-following only — per-strategy opt-in.
+  //    (a) Reject if the PRIMARY trend is not CONFIRMED aligned (i.e. 'neutral'/'unknown'
+  //        counts as NOT aligned — a trend-follower needs the primary trend to be WITH it).
+  //    (b) Reject if the higher TF trend is explicitly against.
+  if (input.trendFollowingOnly) {
+    const primaryConfirmed = isTrendConfirmedAligned(input.primaryTrend, direction);
+    const higherAgainst = isTrendAgainst(input.higherTrend, direction);
+    if (!primaryConfirmed || higherAgainst) {
+      return {
+        classification: 'reject',
+        reason: !primaryConfirmed
+          ? `Trend-following-only ON: primary trend "${input.primaryTrend || 'unknown'}" is not confirmed aligned with ${direction} (neutral/unknown does not pass).`
+          : `Trend-following-only ON: ${direction} is against the higher TF trend "${input.higherTrend}".`,
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
   }
 
-  // 6. Confirmation candle — per-strategy opt-in. Require the just-closed candle
-  // to close in the trade direction AND beyond the previous candle's close.
+  // 6. Confirmation candle — per-strategy opt-in. Require the just-closed candle to
+  // (a) close in the trade direction AND beyond the previous candle's close, and
+  // (b) close on the rejection side of its own range (near the low for SELL / near
+  //     the high for BUY) — i.e. show an actual rejection, not just a directional
+  //     close. (b) is generic (close position in range), not a hardcoded candle
+  //     pattern, so it stays strategy-agnostic.
   if (input.requireConfirmationCandle) {
     const curr = input.lastCandle;
     const prev = input.prevCandle;
@@ -353,10 +395,13 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
       direction === 'BUY'
         ? curr.close > curr.open && curr.close > prev.close
         : curr.close < curr.open && curr.close < prev.close;
-    if (!confirmed) {
+    const closePosition = assessClosePosition(curr, direction);
+    if (!confirmed || closePosition < 0.5) {
       return {
         classification: 'reject',
-        reason: `Confirmation candle required: the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation).`,
+        reason: !confirmed
+          ? `Confirmation candle required: the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation).`
+          : `Confirmation candle required: the last candle closed with direction but did not reject — close is only ${(closePosition * 100).toFixed(0)}% of the way toward ${direction === 'BUY' ? 'the high' : 'the low'} (no clear rejection candle).`,
         confidence: 0,
         actualRR,
         sltp,

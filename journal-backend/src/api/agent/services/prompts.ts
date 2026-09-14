@@ -4,6 +4,8 @@
  * It is injected into every call to the AI model.
  */
 
+import { isStrategyInactiveBySession } from '../../../services/trading-sessions';
+
 /**
  * Build the system prompt.
  * Optionally includes the user's custom trading plan (checklist + strategies) as PRIMARY instructions.
@@ -69,8 +71,11 @@ export function formatTradingPlanForPrompt(plan: any): string | undefined {
     output += '\n';
   }
 
-  // Strategies — only include active ones (active !== false means active)
-  const activeStrategies = strategies.filter((s: any) => s.active !== false);
+  // Strategies — only include active ones (active !== false means active),
+  // and skip any strategy that is currently inside an inactive trading session.
+  const activeStrategies = strategies.filter(
+    (s: any) => s.active !== false && !isStrategyInactiveBySession(s.inactiveSessions)
+  );
   if (activeStrategies.length > 0) {
     output += `### Strategies & Rules (Active)\n`;
     activeStrategies.forEach((s: any, i: number) => {

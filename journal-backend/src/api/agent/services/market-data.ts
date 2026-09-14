@@ -67,6 +67,11 @@ export interface MarketContext {
     ema20?: number;
     ema50?: number;
     currentPrice?: number;
+    /** Structural zones/S-R on the HIGHER timeframe (multi-day context the primary 96-candle fetch misses). */
+    supplyZones?: { min: number; max: number; strength: 'strong' | 'moderate' }[];
+    demandZones?: { min: number; max: number; strength: 'strong' | 'moderate' }[];
+    supportLevels?: number[];
+    resistanceLevels?: number[];
   };
   supportLevels: number[];
   resistanceLevels: number[];
@@ -809,12 +814,22 @@ export async function getMarketContext(
         const higherTrend = determineTrend(higherCloses, higherEma20, higherEma50);
         const higherCurrentPrice = higherCloses[higherCloses.length - 1];
 
+        // Structural zones on the higher timeframe — this is the multi-day context
+        // the primary 96-candle (15m) / 60-candle (zone) window can never see. A
+        // supply/demand zone formed "a few days ago" lives here, not on the primary.
+        const { support: higherSupport, resistance: higherResistance } = detectLevels(higherCandles);
+        const { supplyZones: higherSupply, demandZones: higherDemand } = detectSupplyDemandZones(higherCandles);
+
         higherTimeframeTrend = {
           timeframe: higherTimeframe,
           trend: higherTrend,
           ema20: higherEma20,
           ema50: higherEma50,
           currentPrice: higherCurrentPrice,
+          supplyZones: higherSupply,
+          demandZones: higherDemand,
+          supportLevels: higherSupport,
+          resistanceLevels: higherResistance,
         };
 
         strapi.log.info(`[MarketData] Higher timeframe trend for ${pair}: ${higherTimeframe}=${higherTrend.toUpperCase()}`);

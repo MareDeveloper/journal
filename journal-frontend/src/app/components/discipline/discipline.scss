@@ -228,6 +228,7 @@ textarea.add-input {
     min-height: 140px;
     height: 140px;
     min-width: 350px;
+    max-width: 100%;
 
     @media (max-width: 640px) {
         min-width: 0;
@@ -744,6 +745,7 @@ textarea.add-input {
 .modal-body {
     padding: 1.5rem;
     overflow-y: auto;
+    overflow-x: hidden;
     flex: 1;
     /* Key for correct flexbox scrolling: without this, a long form body refuses
        to shrink below its content height, pushing the .modal-footer (Cancel /
@@ -751,6 +753,13 @@ textarea.add-input {
        `overflow: hidden`. Setting min-height:0 lets .modal-body scroll internally
        so the footer stays always visible (fixes missing buttons on mobile). */
     min-height: 0;
+    /* Contain any child that is wider than the modal (e.g. the description textarea
+       with `min-width: 350px`) so it cannot push later fields — the trade-quality
+       gate checkboxes — off the right edge. On narrow phones this width overflow
+       made those form groups invisible until the desktop viewport was requested. */
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
     -webkit-overflow-scrolling: touch;
 }
 
@@ -1285,6 +1294,36 @@ textarea.add-input {
     }
 }
 
+/* Inactive trading session badge on strategy card */
+.card-session {
+    display: flex;
+    margin-top: 0.25rem;
+}
+
+.session-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    background: rgba(245, 158, 11, 0.12); /* amber — "paused" */
+    color: #f59e0b;
+    padding: 0.2rem 0.5rem;
+    border-radius: 4px;
+    font-size: 0.7rem;
+    font-weight: 700;
+
+    i {
+        font-size: 0.65rem;
+    }
+}
+
+/* Inactive session multi-select in the strategy form */
+.session-checkboxes {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    margin-top: 0.25rem;
+}
+
 /* Auto-Trade toggle switch in card-actions */
 .auto-trade-toggle {
     position: relative;
@@ -1571,13 +1610,17 @@ textarea.add-input {
 /* ===== CHECKBOX LABEL (for auto-update toggle in form) ===== */
 .checkbox-label {
     display: flex !important;
-    align-items: center;
+    align-items: flex-start;
     gap: 0.5rem;
     cursor: pointer;
     font-size: 0.85rem;
     font-weight: 600;
     color: var(--text-primary) !important;
     margin-bottom: 0.4rem;
+    /* Let the label text wrap onto multiple lines and never push the row wider
+       than the modal on narrow phones (was a cause of clipped/invisible fields). */
+    flex-wrap: nowrap;
+    min-width: 0;
 
     input[type="checkbox"] {
         width: 1.1rem;
@@ -1586,6 +1629,13 @@ textarea.add-input {
         cursor: pointer;
         flex-shrink: 0;
         margin: 0;
+        margin-top: 0.05rem;
+    }
+
+    /* The visible text (and the decorative empty span) must shrink/wrap. */
+    > span {
+        min-width: 0;
+        overflow-wrap: anywhere;
     }
 }
 
