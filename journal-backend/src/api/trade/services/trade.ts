@@ -717,12 +717,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 const snapshot = getSetupSnapshot(user.id, trans.dealId);
                 if (snapshot) {
                     tradeData.setup_snapshot = snapshot;
-                    // Also lift SL/TP into the dedicated columns when we don't have
-                    // them yet (the snapshot carries them for bot-generated trades).
-                    if (snapshot.stopLoss != null && tradeData.stop_loss == null) {
+                    // The snapshot carries the FINAL, live stop/target (updated by the
+                    // Trade Manager as the position was managed: BE / trailing). Prefer
+                    // it over the open-time value captured from the activity, otherwise
+                    // the journal would show a stop that is no longer the real one.
+                    if (snapshot.stopLoss != null) {
                         tradeData.stop_loss = snapshot.stopLoss;
                     }
-                    if (snapshot.takeProfit != null && tradeData.take_profit == null) {
+                    if (snapshot.takeProfit != null) {
                         tradeData.take_profit = snapshot.takeProfit;
                     }
                 }

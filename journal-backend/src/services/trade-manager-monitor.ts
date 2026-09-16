@@ -324,7 +324,30 @@ async function moveStopLoss(strapi: any, rule: TrackedRule, level: number): Prom
     return false;
   }
   rule.currentStopLoss = level;
+  // Reflect the live stop on the in-memory snapshot AND on the OPEN journal trade,
+  // so the trade detail page shows the stop that is ACTUALLY live (BE / trailed)
+  // instead of the value captured when the position was opened.
+  if (rule.setupSnapshot) rule.setupSnapshot.stopLoss = level;
+  await persistStopToJournal(strapi, rule, level);
   return true;
+}
+
+/**
+ * Best-effort: write the live stop onto the OPEN journal trade for this position
+ * (matched by `external_id` = Capital positionId). Never throws and never blocks
+ * trading — a failed journal write must not affect the position.
+ */
+async function persistStopToJournal(strapi: any, rule: TrackedRule, level: number): Promise<void> {
+  try {
+    const q = strapi?.db?.query?.('api::trade.trade');
+    if (!q?.updateMany) return;
+    await q.updateMany({
+      where: { external_id: rule.positionId, status_type: 'open' },
+      data: { stop_loss: level },
+    });
+  } catch {
+    // best-effort only
+  }
 }
 
 /**
