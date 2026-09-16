@@ -3125,9 +3125,10 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
         // the broker can fill elsewhere — which drifts (or inverts) the realized R:R.
         // Recompute from the real fill, keeping the planned risk distance so the
         // % risked stays as configured.
+        let anchor: any = null;
         try {
           const { reanchorSltpToFill } = await import('../api/ai-trader/services/ai-trader.js');
-          const anchor = await reanchorSltpToFill(this.strapi, zone.userId, zone.environment, {
+          anchor = await reanchorSltpToFill(this.strapi, zone.userId, zone.environment, {
             epic: zone.epic,
             direction,
             expectedEntryPrice: entryPrice,
@@ -3143,6 +3144,15 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
         } catch (anchorErr: any) {
           this.strapi.log.warn(`[PriceEngine] SL/TP re-anchor skipped: ${anchorErr.message}`);
         }
+
+        // The Trade Manager MUST track the REAL fill (and the SL/TP actually live on
+        // the broker) — never the pre-fill estimate. Using the expected entry made
+        // the 1R / breakeven / trailing levels derive from the wrong baseline, so a
+        // "breakeven" move could land on the LOSING side of the real entry and lock
+        // in a loss far larger than the planned stop.
+        const trackedEntry = anchor?.fillPrice ?? entryPrice;
+        const trackedSl = anchor?.stopLoss ?? stopLoss;
+        const trackedTp = anchor?.takeProfit ?? takeProfit;
 
         // ============================================
         // TRADE MANAGER — prati poziciju za partial TP + SL→BE
@@ -3190,9 +3200,9 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
               epic: zone.epic,
               positionId: orderResult.positionId,
               direction: direction as 'BUY' | 'SELL',
-              entryLevel: entryPrice,
-              stopLoss,
-              takeProfit,
+              entryLevel: trackedEntry,
+              stopLoss: trackedSl,
+              takeProfit: trackedTp,
               partialTpEnabled: zone.partialTpEnabled !== false,
               size: finalSize,
               partialDone: false,
@@ -3202,9 +3212,9 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
                 pair: zone.pair,
                 timeframe: zone.timeframe,
                 direction,
-                entryPrice,
-                stopLoss,
-                takeProfit,
+                entryPrice: trackedEntry,
+                stopLoss: trackedSl,
+                takeProfit: trackedTp,
                 confidence: llmResult.confidence,
                 rationale: llmResult.reasoning,
                 signature: entrySignature,
