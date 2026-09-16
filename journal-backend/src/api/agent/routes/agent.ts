@@ -90,5 +90,23 @@ export default {
         middlewares: [],
       },
     },
+    {
+      method: 'GET',
+      path: '/agent/engine-logs',
+      handler: 'agent.engineLogs',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
+      method: 'DELETE',
+      path: '/agent/engine-logs',
+      handler: 'agent.clearEngineLogs',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
   ],
 };

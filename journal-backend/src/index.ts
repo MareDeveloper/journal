@@ -397,5 +397,18 @@ export default {
         strapi.log.warn(`⚠️ Trade Manager initialization deferred: ${err.message}`);
       }
     }, 12000); // 12 sekundi — posle Price Engine + Auto-Trader (zavisi od CapitalStream-a)
+
+    // ===============================================================
+    // STEP 8: Engine Log Store (server-side persistence of engine logs)
+    // ===============================================================
+    // Records what the engines emit while nobody is connected, so the engine
+    // status + AI reasoning history is available on the next visit.
+    try {
+      const { startEngineLogFlusher } = require('./services/engine-log-store');
+      startEngineLogFlusher(strapi);
+      strapi.log.info('📝 Engine Log Store initialized — log history persists while logged out');
+    } catch (err: any) {
+      strapi.log.warn(`⚠️ Engine Log Store initialization failed: ${err.message}`);
+    }
   },
 };
