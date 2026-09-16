@@ -138,6 +138,8 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     this.isOwner = this.authService.isOwner();
     // Restore persisted engine logs (survive page change / refresh / logout).
     this.loadEngineLogs();
+    // Merge the server-persisted history (recorded while logged out / away).
+    this.loadServerEngineLogs();
 
     if (!this.authService.hasAutoTradeAccess()) {
       this.errorMessage = 'You do not have Auto-Trade access. Contact the app owner to request access.';
@@ -443,6 +445,40 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     }
   }
 
+  /**
+   * Merge the SERVER-persisted engine logs + AI reasoning into the local lists.
+   * Recorded by the backend engines themselves, so anything that happened while
+   * the user was logged out / away is visible on return. Live entries that
+   * arrived after the server snapshot are kept on top.
+   */
+  private loadServerEngineLogs(): void {
+    this.aiTraderService.getEngineLogs().subscribe({
+      next: (res) => {
+        const bundle: any = res?.data;
+        if (!bundle) return;
+
+        const newestServerEngine = bundle.engine?.[0]?.timestamp ?? 0;
+        const liveEngine = this.engineLogs.filter(l => (l?.timestamp ?? 0) > newestServerEngine);
+        const mergedEngine = [...liveEngine, ...(bundle.engine || [])].slice(0, this.MAX_ENGINE_LOGS);
+        if (mergedEngine.length > 0) this.engineLogs = mergedEngine;
+
+        const newestServerReasoning = bundle.reasoning?.[0]?.timestamp ?? 0;
+        const liveReasoning = this.aiReasoningLogs.filter(l => (l?.timestamp ?? 0) > newestServerReasoning);
+        const mergedReasoning = [
+          ...liveReasoning,
+          ...(bundle.reasoning || []).map((l: any) => ({ ...l, expanded: false })),
+        ].slice(0, this.MAX_AI_REASONING_LOGS);
+        if (mergedReasoning.length > 0) this.aiReasoningLogs = mergedReasoning;
+
+        this.persistEngineLogs();
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        // best-effort — the live socket stream still works
+      },
+    });
+  }
+
   clearEngineLogs() {
     this.engineLogs = [];
     this.priceLevelLogsSeen.clear();
@@ -451,6 +487,8 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     } catch {
       // best-effort
     }
+    // Also clear the server-persisted history so it doesn't come back on reload.
+    this.aiTraderService.clearEngineLogs().subscribe({ next: () => {}, error: () => {} });
     this.cdr.detectChanges();
   }
 

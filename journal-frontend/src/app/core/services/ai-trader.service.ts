@@ -66,6 +66,12 @@ export interface ApiResponse<T> {
   data: T;
 }
 
+/** Server-persisted engine logs + AI reasoning for one user. */
+export interface EngineLogBundle {
+  engine: any[];
+  reasoning: any[];
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -134,6 +140,20 @@ export class AiTraderService {
     if (search) params.search = search;
     if (category) params.category = category;
     return this.http.get<ApiResponse<AvailablePair[]>>(`${this.apiUrl}/ai-trader/available-pairs`, { params });
+  }
+
+  /**
+   * Server-persisted engine logs + AI reasoning for the current user.
+   * Recorded by the engines themselves, so the history is available even when the
+   * user was logged out / not on the page.
+   */
+  getEngineLogs(): Observable<ApiResponse<EngineLogBundle>> {
+    return this.http.get<ApiResponse<EngineLogBundle>>(`${this.apiUrl}/agent/engine-logs`);
+  }
+
+  /** Clear the server-persisted engine logs + AI reasoning for the current user. */
+  clearEngineLogs(): Observable<{ message: string }> {
+    return this.http.delete<{ message: string }>(`${this.apiUrl}/agent/engine-logs`);
   }
 }
 

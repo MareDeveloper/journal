@@ -2445,6 +2445,19 @@ ${checklistStr}
    */
   private emitSocketEvent(eventName: string, data: any): void {
     try {
+      // Persist server-side FIRST (best-effort) so the log history survives even
+      // when nobody is connected to receive the socket event.
+      try {
+        const { recordEngineLog, recordReasoning } = require('./engine-log-store');
+        if (eventName === 'price-engine:ai-reasoning') {
+          recordReasoning(data?.userId, data);
+        } else if (eventName === 'price-engine:log') {
+          recordEngineLog(data?.userId, data);
+        }
+      } catch {
+        // store not available — never block emitting
+      }
+
       const io = (this.strapi as any).io;
       if (!io) return;
 
