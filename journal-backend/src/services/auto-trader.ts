@@ -2174,6 +2174,12 @@ ${checklistStr}
         if (result.status === 'ACCEPTED' && result.positionId) {
           try {
             const { trackPosition } = await import('./trade-manager-monitor.js');
+            // Track the REAL fill (and the SL/TP actually live on the broker), not
+            // the pre-fill estimate — a wrong baseline makes the 1R / breakeven /
+            // trailing levels land on the losing side of the real entry.
+            const trackedEntry = result.fillPrice ?? entryPrice;
+            const trackedSl = result.stopLoss ?? stopLoss;
+            const trackedTp = result.takeProfit ?? takeProfit;
             // Capture the entry signature from the live candle window so C4 can
             // ingest a rich, comparable signature for this outcome at close.
             let entrySignature: any = null;
@@ -2199,9 +2205,9 @@ ${checklistStr}
               epic: config.epic,
               positionId: result.positionId,
               direction: llmResult.direction as 'BUY' | 'SELL',
-              entryLevel: entryPrice,
-              stopLoss,
-              takeProfit,
+              entryLevel: trackedEntry,
+              stopLoss: trackedSl,
+              takeProfit: trackedTp,
               partialTpEnabled: config.partialTpEnabled !== false,
               size: result.actualSize || finalSize,
               partialDone: false,
@@ -2211,9 +2217,9 @@ ${checklistStr}
                 pair: config.pair,
                 timeframe: config.timeframe,
                 direction: llmResult.direction,
-                entryPrice,
-                stopLoss,
-                takeProfit,
+                entryPrice: trackedEntry,
+                stopLoss: trackedSl,
+                takeProfit: trackedTp,
                 confidence: llmResult.confidence,
                 rationale: llmResult.reasoning,
                 signature: entrySignature,
