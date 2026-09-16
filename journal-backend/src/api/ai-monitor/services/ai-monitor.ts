@@ -6,6 +6,7 @@
 import { getMarketContext } from '../../agent/services/market-data';
 import { STYLE_ZONE_LOOKBACK } from '../../../services/sl-tp-calculator';
 import { capSizeByNotional } from '../../../services/position-sizing';
+import { isStrategyInactiveBySession } from '../../../services/trading-sessions';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { getMonitorSettings } from '../controllers/ai-monitor';
@@ -108,6 +109,41 @@ function scheduleAutoExecute(
       } catch (newsErr: any) {
         // News filter unavailable → soft-degrade, proceed (consistent with PE/AutoTrader).
         strapi.log.warn(`[AI Monitor] News Guard check skipped: ${newsErr?.message}`);
+      }
+
+      // Trading-session gate — never auto-execute while the governing strategy is
+      // inside one of its "inactive" session windows. Mirrors the PE/Auto-Trader
+      // gate. The alert is left pending (publishedAt refreshed so the recovery
+      // loop doesn't retry immediately) so the user can still execute manually.
+      try {
+        const gateUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: userId },
+        });
+        const gateStrategies: any[] = Array.isArray((gateUser as any)?.trading_plan?.strategies)
+          ? (gateUser as any).trading_plan.strategies
+          : [];
+        const pairUpperGate = String(pair).toUpperCase();
+        const applicableGate = gateStrategies.filter((s: any) => {
+          if (!s || s.active === false) return false;
+          const sPairs = Array.isArray(s.pairs) ? s.pairs : [];
+          if (sPairs.length === 0) return true;
+          return sPairs.some((p: string) => String(p).toUpperCase() === pairUpperGate);
+        });
+        if (
+          applicableGate.length > 0 &&
+          applicableGate.every((s: any) => isStrategyInactiveBySession(s.inactiveSessions))
+        ) {
+          strapi.log.info(
+            `[AI Monitor] ⏸️ Auto-execute SKIPPED for alert #${alertId} (${pair}): strategy is inside an inactive trading session window.`
+          );
+          await strapi.db.query('api::ai-monitor.ai-monitor').update({
+            where: { id: alertId },
+            data: { status: 'pending_review', publishedAt: new Date() },
+          });
+          return;
+        }
+      } catch (gateErr: any) {
+        strapi.log.warn(`[AI Monitor] Trading-session gate skipped: ${gateErr?.message}`);
       }
 
       strapi.log.info(`[AI Monitor] 🚀 Auto-executing trade for alert #${alertId}: ${direction} ${pair}`);
@@ -669,6 +705,35 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
         traderEnvironment = dbUser.ai_trader_environment || 'demo';
         riskPercent = dbUser.ai_trader_risk_percent || 1.0; // load user's risk % setting
         userEmail = dbUser.email; // Get user email
+
+        // ========== HARD TRADING-SESSION GATE ==========
+        // Mirror the Price Engine / Auto-Trader gate: if every active strategy that
+        // governs this pair is currently inside one of its "inactive" session
+        // windows, skip the pair entirely (no alert, no auto-execute).
+        // Previously only the PROMPT context excluded such strategies, so the LLM
+        // could still emit a setup and the AI Monitor would execute it — which is
+        // why the session pause worked for the Price Engine but not for users
+        // whose trades run through the AI Monitor.
+        const strategies: any[] = Array.isArray((dbUser as any).trading_plan?.strategies)
+          ? (dbUser as any).trading_plan.strategies
+          : [];
+        const pairUpper = String(pair).toUpperCase();
+        const applicableStrategies = strategies.filter((s: any) => {
+          if (!s || s.active === false) return false;
+          const pairs = Array.isArray(s.pairs) ? s.pairs : [];
+          if (pairs.length === 0) return true; // no pairs ⇒ applies to every pair
+          return pairs.some((p: string) => String(p).toUpperCase() === pairUpper);
+        });
+        if (
+          applicableStrategies.length > 0 &&
+          applicableStrategies.every((s: any) => isStrategyInactiveBySession(s.inactiveSessions))
+        ) {
+          strapi.log.info(
+            `[AI Monitor] ⏸️ SKIPPING ${pair} for user ${userId}: strategy is inside an inactive trading session window.`
+          );
+          return null;
+        }
+        // ========== END HARD TRADING-SESSION GATE ==========
         if (dbUser.trading_plan) {
           tradingPlanText = formatTradingPlanForPrompt(dbUser.trading_plan);
           hasTradingPlan = !!(dbUser.trading_plan.checklistItems?.length || dbUser.trading_plan.strategies?.length);
