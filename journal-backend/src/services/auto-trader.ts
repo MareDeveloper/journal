@@ -1014,6 +1014,9 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
 
       // Node PONOVO proverava hard filtere posle LLM-a — LLM-ov approve je samo dozvola.
       // Ako je LLM rekao setupValid=false → odbaci (LLM je filter).
+      // ⚠️ MORA nositi ISTE gate-ove kao prvi funnel poziv — bez njih bi trade-quality
+      // gate-ovi (RR minimum, trend-only, confirmation candle, no-ranging) bili
+      // zaobiđeni u ovoj drugoj liniji odbrane.
       const nodeRecheck = nodeDecisionFunnel({
         direction: matchedZone.direction as 'BUY' | 'SELL',
         entryPrice: nodeEntryPrice,
@@ -1026,6 +1029,12 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         tradingStyle: config.style,
         marketCtx: marketCtx || undefined,
         pendingChecklistCount: pendingChecklist,
+        // Per-strategy trade-quality gates (opt-in) — parity with the first call.
+        enforceTargetRR: config.enforceTargetRR === true,
+        trendFollowingOnly: config.trendFollowingOnly === true,
+        requireConfirmationCandle: config.requireConfirmationCandle === true,
+        avoidRangingMarket: config.avoidRangingMarket === true,
+        prevCandle,
       });
       // Ako je setup posle LLM-a pao na hard filterima (npr. SL van stil-capa),
       // ignorišemo LLM-ov approve — node je poslednja reč.
