@@ -316,6 +316,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         });
         strapi.log.info(`[Sync] User ${user.username}: ${openSystemTrades.length} open local trades that may need closing`);
 
+        // Tracks positions already journaled in THIS run (dealId/reference -> trade id).
+        // The existing-ids lookup above is done BEFORE the loop, so it cannot see rows this
+        // run creates; without this map the second record of the same position created a
+        // duplicate row (73 identical pairs in the local DB, same-millisecond timestamps).
+        const processedInThisRun = new Map<string, string | number>();
+
         for (const trans of transactions) {
             if (!trans.dealId) continue;
 
@@ -323,6 +329,24 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             const transDealId = trans.dealId;
             const isClosedOnCapital = !openPositionIds.has(transDealId);
             const isTradeClosed = trans.status === 'CLOSED' || (trans as any).status === 'closed';
+
+            // Capital.com can return more than one TRADE record for the same position in one
+            // batch (an open and a close record can even share the deal reference). Skip a
+            // repeat of a position we already handled in this run — unless the row we
+            // journaled for it still lacks the close data, so nothing is lost.
+            const dedupeKeys = [transDealId, transReference].filter(Boolean) as string[];
+            const handledTradeId = dedupeKeys
+                .map(key => processedInThisRun.get(key))
+                .find(id => id !== undefined);
+            if (handledTradeId) {
+                const handledRow = await strapi.db.query('api::trade.trade').findOne({ where: { id: handledTradeId } });
+                if (handledRow && handledRow.exit_time) {
+                    strapi.log.info(
+                        `[Sync] Skipping repeated record for ${transReference} (position already journaled in this run as trade #${handledTradeId})`
+                    );
+                    continue;
+                }
+            }
 
             // --- STEP 1: Try to UPDATE an existing trade that matches this transaction ---
             // This handles the case where AI Monitor auto-executed a trade and now Capital.com
@@ -543,6 +567,7 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     data: tradeUpdateData,
                 });
                 strapi.log.info(`[Sync] ✅ Updated trade #${matchedLocalTrade.id} (${trans.instrumentName}): status=closed, exit_price=${tradeUpdateData.exit_price}, profit_loss=${tradeUpdateData.profit_loss}, close_reason=${tradeUpdateData.close_reason}, external_id=${transReference}`);
+                for (const key of dedupeKeys) processedInThisRun.set(key, matchedLocalTrade.id);
 
                 // AI review za zatvoreni trejd, pa losses-only učenje (silentno —
                 // pamti matematiku setup-a + mistakes, ali NIKAD ne blokira ulaze).
@@ -738,6 +763,7 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
             const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
             strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);
+            for (const key of dedupeKeys) processedInThisRun.set(key, newTrade.id);
 
             // Automatski pokreni AI review za zatvoreni trejd
             // Ovo popunjava lessons_learned, mistakes i ai_review polja.
