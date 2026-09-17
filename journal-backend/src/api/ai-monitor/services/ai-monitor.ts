@@ -5,6 +5,7 @@
 
 import { getMarketContext } from '../../agent/services/market-data';
 import { STYLE_ZONE_LOOKBACK } from '../../../services/sl-tp-calculator';
+import { parsePriceRange } from '../../../services/level-parsing';
 import { capSizeByNotional } from '../../../services/position-sizing';
 import { isStrategyInactiveBySession } from '../../../services/trading-sessions';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
@@ -27,11 +28,22 @@ function parseTimeframeToMinutes(timeframe: string): number {
 const AUTO_EXECUTE_DELAY_MS = 60_000;
 
 /**
- * Check if a given user ID is allowed to have auto-execution enabled
- * by consulting the owner's ai_monitor_auto_execute_users list.
+ * Check if a given user ID is allowed to have auto-execution enabled:
+ *   (1) the user's OWN master switch must not be OFF (Trading Settings → Auto Execute;
+ *       PE reads the same flag as `zone.autoExecute`), and
+ *   (2) the owner's `ai_monitor_auto_execute_users` list must contain the user.
+ *
+ * (1) is deliberately checked first: being listed on the owner's allow-list is a
+ * permission, it must never override the user turning auto-execute OFF.
  */
 async function isUserAllowedAutoExecute(strapi: any, userId: number): Promise<boolean> {
   try {
+    const targetUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userId },
+    });
+    if (!targetUser) return false;
+    if (targetUser.ai_monitor_auto_execute === false) return false;
+
     const ownerEmail = process.env.JOURNAL_USER_EMAIL;
     if (!ownerEmail) return false;
 
@@ -243,6 +255,67 @@ function scheduleAutoExecute(
       strapi.log.info(
         `[AI Monitor] Auto-execute calculated: entryPrice=${entryPrice}, SL=${parsedSL}, TP=${parsedTP}, size=${size}, risk=${riskPercent}% of $${accountBalance}`
       );
+
+      // ============================================================
+      // 5b. PRICE-VALIDITY GATE (fail-closed)
+      // ============================================================
+      // This path fires a MARKET order with the alert's STORED levels, after a delay —
+      // and the recovery loop can pick an alerted setup up again later. By then the
+      // market may have moved through the stop or out of the entry zone, and the order
+      // would be opened with a stop on the WRONG SIDE of the entry (which is exactly how
+      // journal rows ended up showing "entry above stop" on a BUY). So: re-check the LIVE
+      // price against the alert's levels and refuse to fire when they no longer describe
+      // the market. If the price cannot be fetched, we do NOT trade blind.
+      try {
+        const { getMarketContext } = await import('../../agent/services/market-data.js');
+        const liveCtx = await getMarketContext(
+          strapi,
+          userId,
+          pair,
+          (alert.timeframe as any) || '15m',
+          traderEnvironment,
+        );
+        const bid = liveCtx?.price?.bid;
+        const ask = liveCtx?.price?.ask;
+        const mid = liveCtx?.price?.mid;
+        const livePrice = Number.isFinite(mid as number) && (mid as number) > 0
+          ? (mid as number)
+          : (Number.isFinite(bid as number) && (bid as number) > 0 ? (bid as number) : Number(ask));
+
+        if (!Number.isFinite(livePrice) || livePrice <= 0) {
+          throw new Error('live price unavailable');
+        }
+
+        const slInvalid = parsedSL > 0 && (direction === 'BUY' ? parsedSL >= livePrice : parsedSL <= livePrice);
+        const tpInvalid = parsedTP > 0 && (direction === 'BUY' ? parsedTP <= livePrice : parsedTP >= livePrice);
+        const zone = parsePriceRange(entryZone);
+        const zoneTolerance = zone ? Math.max(zone.max - zone.min, livePrice * 0.003) : livePrice * 0.003;
+        const zoneInvalid = zone ? Math.abs(livePrice - zone.mid) > (zone.max - zone.min) / 2 + zoneTolerance : false;
+
+        if (slInvalid || tpInvalid || zoneInvalid) {
+          strapi.log.warn(
+            `[AI Monitor] ⛔ Auto-execute SKIPPED for alert #${alertId} (${pair} ${direction}): ` +
+            `live price ${livePrice} makes the stored levels invalid ` +
+            `(SL=${parsedSL}${slInvalid ? ' [wrong side]' : ''}, TP=${parsedTP}${tpInvalid ? ' [wrong side]' : ''}, ` +
+            `entry zone="${entryZone}"${zoneInvalid ? ' [price left the zone]' : ''}). Alert left pending.`
+          );
+          await strapi.db.query('api::ai-monitor.ai-monitor').update({
+            where: { id: alertId },
+            data: { status: 'pending_review', publishedAt: new Date() },
+          });
+          return;
+        }
+      } catch (priceGateErr: any) {
+        strapi.log.warn(
+          `[AI Monitor] ⛔ Auto-execute ABORTED for alert #${alertId} (${pair}): could not verify the live price ` +
+          `(${priceGateErr?.message}). Alert left pending — never trading blind.`
+        );
+        await strapi.db.query('api::ai-monitor.ai-monitor').update({
+          where: { id: alertId },
+          data: { status: 'pending_review', publishedAt: new Date() },
+        });
+        return;
+      }
 
       // 6. Execute the trade via AI Trader
       const { executeTrade } = await import('../../ai-trader/services/ai-trader.js');
@@ -1063,11 +1136,18 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
   try {
     const now = Date.now();
     const autoExecDelayMs = 60_000; // Same as AUTO_EXECUTE_DELAY_MS
+    // Only recover setups that are still actionable. An alert older than this describes
+    // a market that no longer exists (its SL/TP/zone are stale), and firing a market
+    // order against stale levels is how stops end up on the wrong side of the entry.
+    const autoExecRecoveryMaxAgeMs = 30 * 60 * 1000; // 30 minutes
     const pendingOwnerAlerts = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
       where: {
         user: userId,
         status: 'pending_review',
-        publishedAt: { $lt: new Date(now - autoExecDelayMs).toISOString() },
+        publishedAt: {
+          $lt: new Date(now - autoExecDelayMs).toISOString(),
+          $gt: new Date(now - autoExecRecoveryMaxAgeMs).toISOString(),
+        },
       },
     });
 

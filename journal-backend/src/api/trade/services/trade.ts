@@ -8,6 +8,7 @@ import 'dotenv/config';
 import { decrypt } from '../../../utils/encryption';
 import { capitalRateLimiter } from '../../agent/services/capital-auth';
 import { reviewClosedTrade } from '../../../services/ai-review';
+import { parsePriceRange } from '../../../services/level-parsing';
 
 const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
@@ -48,17 +49,6 @@ const ALERT_MATCH_WINDOW_MS = 6 * 60 * 60 * 1000; // 6h
 const ALERT_TIME_SKEW_MS = 15 * 60 * 1000; // 15 min
 /** Price tolerance (fraction of price) when an alert has no parseable entry zone. */
 const ALERT_PRICE_TOLERANCE = 0.003; // 0.3%
-
-/** Parse an alert entry zone string ("4358.05000 - 4364.82500") into a numeric range. */
-function parseAlertEntryZone(entryZone: unknown): { min: number; max: number; mid: number } | null {
-    const numbers = String(entryZone ?? '').match(/\d+(?:\.\d+)?/g);
-    if (!numbers || numbers.length === 0) return null;
-    const parsed = numbers.map(Number).filter(n => Number.isFinite(n) && n > 0);
-    if (parsed.length === 0) return null;
-    const min = Math.min(...parsed);
-    const max = Math.max(...parsed);
-    return { min, max, mid: (min + max) / 2 };
-}
 
 /** Normalise an instrument name/epic so alert.pair and trade.instrument_name compare equal. */
 function canonicalInstrument(name: string): string {
@@ -139,7 +129,7 @@ async function enrichTradeFromAlert(
             // instrument (e.g. created 3h earlier, $16 away) silently donates its SL/TP
             // to this trade — which is how journal rows ended up with stops that sat on
             // the WRONG SIDE of their entry.
-            const zone = parseAlertEntryZone(a.entryZone);
+            const zone = parsePriceRange(a.entryZone);
             if (zone && hasEntryPrice) {
                 const zoneWidth = zone.max - zone.min;
                 const tolerance = Math.max(zoneWidth, entryPrice * ALERT_PRICE_TOLERANCE);
