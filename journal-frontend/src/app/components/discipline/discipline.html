@@ -162,6 +162,12 @@
                                 <i class="fa-solid fa-water"></i> No range
                             </span>
                         </div>
+                        <div class="card-no-zones" *ngIf="!strategy.zones || strategy.zones.length === 0"
+                             title="The Price Engine only monitors strategies with explicit entry zones. Without zones it skips this strategy — Auto-Trade (if enabled) still builds its own zones from the live market.">
+                            <span class="no-zones-badge">
+                                <i class="fa-solid fa-triangle-exclamation"></i> No zones — Price Engine skips it
+                            </span>
+                        </div>
                         <!-- Inactive trading session (soft gate) -->
                         <div class="card-session" *ngIf="isStrategyInactiveBySession(strategy)">
                             <span class="session-badge">

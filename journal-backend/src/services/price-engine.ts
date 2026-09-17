@@ -507,6 +507,11 @@ export class PriceEngine {
         if (result.errors.length > 0) {
           this.strapi.log.warn(`[PriceEngine] User ${(user as any).id} zone errors: ${result.errors.join('; ')}`);
         }
+        if (result.warnings.length > 0) {
+          for (const warning of result.warnings) {
+            this.strapi.log.warn(`[PriceEngine] 🟡 ${warning}`);
+          }
+        }
       } catch (err: any) {
         this.strapi.log.warn(`[PriceEngine] Failed to load zones for user ${(user as any).id}: ${err.message}`);
       }
@@ -543,6 +548,11 @@ export class PriceEngine {
     }
 
     this.strapi.log.info(`[PriceEngine] Refreshed zones for user ${userId}: ${result.zones.length} zones loaded`);
+    if (result.warnings.length > 0) {
+      for (const warning of result.warnings) {
+        this.strapi.log.warn(`[PriceEngine] 🟡 ${warning}`);
+      }
+    }
 
     // ============================================
     // FAZA 0: AI validacija zona (fire-and-forget)

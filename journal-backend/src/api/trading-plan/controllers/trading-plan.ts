@@ -428,6 +428,12 @@ The score should be a number from 0-100 indicating the plan's completeness and q
       const accountType = dbUser.account_type || 'demo';
       const parsed = parseTradingPlan(dbUser, dbUser.trading_plan, accountType as 'demo' | 'real');
 
+      // Zonska upozorenja (strategija bez zona / zona izvučena iz opisa) — vidljiva u logu
+      // da korisnik zna zašto neka strategija nije pod monitoringom Price Engine-a.
+      for (const warning of parsed.warnings || []) {
+        strapi.log.warn(`[TradingPlan] 🟡 ${warning}`);
+      }
+
       if (parsed.zones.length === 0) {
         // Check if strategies exist but are all inactive or have no zones
         const activeStrategies = dbUser.trading_plan.strategies.filter((s: any) => s.active !== false);
