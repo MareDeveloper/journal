@@ -34,8 +34,31 @@ function mapCloseSource(source: string): string {
 // containing "Strategy: X" and "RR 1:2.00"). We best-effort copy those onto the
 // journal trade so the AI review can reason about them.
 
-/** How far around the trade's entry an alert may have been created. */
+/**
+ * How far BEFORE the trade's entry an alert may have been created.
+ *
+ * NOTE: this is a BACKSTOP only. The timestamp is not a reliable key: alert
+ * `createdAt` (local wall-clock stored as timestamp-without-timezone) and the
+ * trade's `entry_time` (a real UTC instant) are read on different clocks, so a
+ * perfect match can appear ~2h apart. The authoritative check is the alert's
+ * ENTRY ZONE vs the trade's entry PRICE (see `enrichTradeFromAlert`).
+ */
 const ALERT_MATCH_WINDOW_MS = 6 * 60 * 60 * 1000; // 6h
+/** Clock/timezone skew allowance for "the alert must precede the entry" rule. */
+const ALERT_TIME_SKEW_MS = 15 * 60 * 1000; // 15 min
+/** Price tolerance (fraction of price) when an alert has no parseable entry zone. */
+const ALERT_PRICE_TOLERANCE = 0.003; // 0.3%
+
+/** Parse an alert entry zone string ("4358.05000 - 4364.82500") into a numeric range. */
+function parseAlertEntryZone(entryZone: unknown): { min: number; max: number; mid: number } | null {
+    const numbers = String(entryZone ?? '').match(/\d+(?:\.\d+)?/g);
+    if (!numbers || numbers.length === 0) return null;
+    const parsed = numbers.map(Number).filter(n => Number.isFinite(n) && n > 0);
+    if (parsed.length === 0) return null;
+    const min = Math.min(...parsed);
+    const max = Math.max(...parsed);
+    return { min, max, mid: (min + max) / 2 };
+}
 
 /** Normalise an instrument name/epic so alert.pair and trade.instrument_name compare equal. */
 function canonicalInstrument(name: string): string {
@@ -74,7 +97,7 @@ function parseRRFromReasoning(reasoning: string): number | null {
 async function enrichTradeFromAlert(
     strapi: any,
     userId: number,
-    tradeLike: { instrument_name?: string; direction?: string; entry_time?: any }
+    tradeLike: { instrument_name?: string; direction?: string; entry_time?: any; entry_price?: number | null }
 ): Promise<{ strategy_name?: string; stop_loss?: number; take_profit?: number; r_multiple?: number }> {
     try {
         const pair = canonicalInstrument(tradeLike.instrument_name);
@@ -82,6 +105,8 @@ async function enrichTradeFromAlert(
         if (!pair || !direction) return {};
 
         const entryMs = tradeLike.entry_time ? new Date(tradeLike.entry_time).getTime() : Date.now();
+        const entryPrice = Number(tradeLike.entry_price);
+        const hasEntryPrice = Number.isFinite(entryPrice) && entryPrice > 0;
 
         const alerts = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
             where: { user: userId, direction },
@@ -90,16 +115,39 @@ async function enrichTradeFromAlert(
         });
         if (!alerts || alerts.length === 0) return {};
 
+        // Pick the LATEST alert that is compatible (price first, then time). Alerts are
+        // read newest-first, so the first compatible candidate wins. Rationale: among
+        // several alerts pointing at this exact price level, the most recent one is the
+        // least stale. (Timestamps alone CANNOT rank them here: `createdAt` and the
+        // trade's `entry_time` are read with different timezone conventions, so a
+        // perfect match can look ~2h apart.)
         let best: any = null;
-        let bestDelta = Number.POSITIVE_INFINITY;
         for (const a of alerts) {
             if (canonicalInstrument(a.pair) !== pair) continue;
+
             const createdMs = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-            const delta = Math.abs(entryMs - createdMs);
-            if (delta <= ALERT_MATCH_WINDOW_MS && delta < bestDelta) {
-                best = a;
-                bestDelta = delta;
+            if (!createdMs) continue;
+
+            // An alert can only be the source of a trade that was entered AFTER it was
+            // created. A small negative delta is tolerated (clock/timezone skew), but an
+            // alert created well after the entry belongs to a DIFFERENT trade.
+            const delta = entryMs - createdMs;
+            if (delta < -ALERT_TIME_SKEW_MS || delta > ALERT_MATCH_WINDOW_MS) continue;
+
+            // STRONGEST SIGNAL: the trade must have been entered at (or very near) the
+            // alert's own entry zone. Without this check a stale alert for the same
+            // instrument (e.g. created 3h earlier, $16 away) silently donates its SL/TP
+            // to this trade — which is how journal rows ended up with stops that sat on
+            // the WRONG SIDE of their entry.
+            const zone = parseAlertEntryZone(a.entryZone);
+            if (zone && hasEntryPrice) {
+                const zoneWidth = zone.max - zone.min;
+                const tolerance = Math.max(zoneWidth, entryPrice * ALERT_PRICE_TOLERANCE);
+                if (Math.abs(entryPrice - zone.mid) > zoneWidth / 2 + tolerance) continue;
             }
+
+            best = a;
+            break;
         }
         if (!best) return {};
 
@@ -396,7 +444,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
                 const parseDate = (dStr) => {
                     if (!dStr) return null;
-                    return new Date(dStr.endsWith('Z') ? dStr : dStr + 'Z');
+                    const s = String(dStr);
+                    // Capital.com sends UTC instants WITHOUT a timezone designator
+                    // (e.g. "2026-09-11T06:15:18.124"). `new Date()` would parse that as
+                    // LOCAL time, shifting every entry/exit by the server's UTC offset
+                    // (2h in Croatia) — which is what made the alert-enrichment below
+                    // match the WRONG alert. Append 'Z' only when no zone is present.
+                    const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
+                    return new Date(hasZone ? s : s + 'Z');
                 };
 
                 const transDate = parseDate(trans.dateUtc || trans.date);
@@ -454,12 +509,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                             tradeUpdateData.lot_size = openActivity.details.size;
                         }
                         if (!matchedLocalTrade.entry_time) {
-                            tradeUpdateData.entry_time = new Date(openActivity.dateUTC || openActivity.date);
+                            tradeUpdateData.entry_time = parseDate(openActivity.dateUTC || openActivity.date);
                         }
 
                         tradeUpdateData.exit_price = closeActivity.details.level;
                         if (!tradeUpdateData.exit_time) {
-                            tradeUpdateData.exit_time = new Date(closeActivity.dateUTC || closeActivity.date);
+                            tradeUpdateData.exit_time = parseDate(closeActivity.dateUTC || closeActivity.date);
                         }
 
                         if (closeActivity.source) {
@@ -612,7 +667,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
             const parseDate = (dStr) => {
                 if (!dStr) return null;
-                return new Date(dStr.endsWith('Z') ? dStr : dStr + 'Z');
+                const s = String(dStr);
+                // Capital.com sends UTC instants WITHOUT a timezone designator
+                // (e.g. "2026-09-11T06:15:18.124"). `new Date()` would parse that as
+                // LOCAL time, shifting every entry/exit by the server's UTC offset
+                // (2h in Croatia) — which made the alert-enrichment below match the
+                // WRONG alert's SL/TP. Append 'Z' only when no zone is present.
+                const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
+                return new Date(hasZone ? s : s + 'Z');
             };
 
             const transDate = parseDate(trans.dateUtc || trans.date);
@@ -658,9 +720,9 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     const openActivity = positionActivities[0];
                     const closeActivity = positionActivities[positionActivities.length - 1];
                     tradeData.entry_price = openActivity.details.level;
-                    tradeData.entry_time = new Date(openActivity.dateUTC || openActivity.date);
+                    tradeData.entry_time = parseDate(openActivity.dateUTC || openActivity.date);
                     tradeData.exit_price = closeActivity.details.level;
-                    tradeData.exit_time = new Date(closeActivity.dateUTC || closeActivity.date);
+                    tradeData.exit_time = parseDate(closeActivity.dateUTC || closeActivity.date);
                     tradeData.lot_size = openActivity.details.size;
                     tradeData.direction = openActivity.details.direction;
 
@@ -734,7 +796,13 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
             // Best-effort: copy strategy / planned R:R / SL / TP from the alert that
             // generated this trade so the AI review can reason about them.
-            Object.assign(tradeData, await enrichTradeFromAlert(strapi, user.id, tradeData));
+            // Only FILL missing values — the broker/activity values always win, and a
+            // wrong SL/TP here poisons the AI review + the learning engine.
+            const alertMeta = await enrichTradeFromAlert(strapi, user.id, tradeData);
+            if (alertMeta.strategy_name && !tradeData.strategy_name) tradeData.strategy_name = alertMeta.strategy_name;
+            if (alertMeta.stop_loss != null && tradeData.stop_loss == null) tradeData.stop_loss = alertMeta.stop_loss;
+            if (alertMeta.take_profit != null && tradeData.take_profit == null) tradeData.take_profit = alertMeta.take_profit;
+            if (alertMeta.r_multiple != null && tradeData.r_multiple == null) tradeData.r_multiple = alertMeta.r_multiple;
 
             const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
             strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);
