@@ -318,13 +318,18 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         }
 
         // Check for existing trades with same external_id AND same account_type
-        // to skip creating duplicates. We check both by trans.reference (the default
-        // external_id used by sync) AND by any trades whose external_id we've updated
-        // in a previous sync run (auto-executed trades that were matched and updated).
-        const transactionRefs = transactions.map(t => t.reference);
+        // to skip creating duplicates.
+        //
+        // A journal row is keyed by Capital's DEAL id: the app stores the position's
+        // dealId in `external_id` when it opens a trade, while a transaction carries BOTH
+        // its own `reference` and the position's `dealId`. Matching on BOTH id spaces is
+        // what makes the sync idempotent — otherwise the "open" transaction creates a row
+        // and the "close" transaction creates a SECOND row for the same position.
+        const transactionRefs = transactions.map(t => t.reference).filter(Boolean);
+        const transactionDealIds = transactions.map(t => t.dealId).filter(Boolean);
         const existingTradesByExternalId = await strapi.entityService.findMany('api::trade.trade', {
             filters: { 
-                external_id: { $in: transactionRefs },
+                external_id: { $in: [...transactionRefs, ...transactionDealIds] },
                 owner: { id: user.id },
                 account_type: accountType as 'demo' | 'real'
             }
@@ -380,16 +385,25 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             
             let matchedLocalTrade = null;
 
-            // Strategy A: Match by external_id directly (if it matches the transaction reference)
-            if (existingIdsByRef.has(transReference)) {
-                matchedLocalTrade = existingTradeByRef.get(transReference) || null;
+            // Strategy A: match by Capital id — the transaction reference OR the position
+            // dealId (the id the app/previous sync runs store as `external_id`).
+            for (const candidateId of [transReference, transDealId]) {
+                if (!candidateId) continue;
+                if (existingIdsByRef.has(candidateId)) {
+                    matchedLocalTrade = existingTradeByRef.get(candidateId) || null;
+                    if (matchedLocalTrade) break;
+                }
             }
 
-            // Strategy B: Match by instrument_name with any existing trade (open OR closed)
-            // The AI Monitor creates trades with external_id = positionId (not transaction reference).
-            // So we need to find the trade by instrument name and check proximity.
-            // We check ALL user trades (not just open ones) because in rare cases a trade
-            // might have been matched in a previous sync without updating external_id.
+            if (matchedLocalTrade) {
+                strapi.log.info(
+                    `[Sync] Matched transaction ${transReference} (dealId=${transDealId}) to trade #${matchedLocalTrade.id} by Capital id`
+                );
+            }
+            // Strategy B (LAST RESORT): match by instrument_name with an existing OPEN
+            // journal trade. Needed only for legacy rows whose `external_id` is neither the
+            // transaction reference nor the position dealId (they were rewritten by older
+            // sync runs). Kept deliberately conservative: only for closed transactions.
             if (!matchedLocalTrade && (isTradeClosed || isClosedOnCapital)) {
                 const instrumentName = trans.instrumentName || '';
                 // Map instrument name if needed
@@ -557,7 +571,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 // so that future syncs can find this trade by external_id and won't
                 // create duplicates. The auto-executed trade was created with
                 // external_id = positionId, but the transaction reference is different.
-                tradeUpdateData.external_id = transReference;
+                // Never rewrite an existing journal id: the row is keyed by the position's
+                // dealId (stable across the open/close transactions). Only fill it in when
+                // the row has none yet.
+                if (!matchedLocalTrade.external_id) {
+                    tradeUpdateData.external_id = transDealId || transReference;
+                }
 
                 // Attach setup snapshot from the Trade Manager (matched by positionId)
                 // without overwriting one that may already exist on this trade.
@@ -633,11 +652,16 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             }
 
             // --- STEP 2: Create new trade if no duplicate exists ---
-            // Check both existingIdsByRef (from the initial query) AND allExternalIds
-            // (which includes trades whose external_id was updated in a previous sync run
-            // to match this transaction's reference via Strategy B).
-            if (existingIdsByRef.has(transReference) || allExternalIds.has(transReference)) {
-                strapi.log.info(`[Sync] Skipping duplicate creation for ${transReference}: trade already exists (external_id match)`);
+            // Check by BOTH id spaces: the transaction reference AND the position dealId
+            // (the latter is what the app stores when it opens a trade, and what previous
+            // sync runs stored), against this batch and against all existing rows.
+            const isAlreadyJournaled =
+                existingIdsByRef.has(transReference) || allExternalIds.has(transReference) ||
+                (!!transDealId && (existingIdsByRef.has(transDealId) || allExternalIds.has(transDealId)));
+            if (isAlreadyJournaled) {
+                strapi.log.info(
+                    `[Sync] Skipping duplicate creation for ${transReference} (dealId=${transDealId}): trade already exists (external_id match)`
+                );
                 continue;
             }
 
@@ -654,7 +678,11 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             const pairName = epicToPair[trans.instrumentName] || trans.instrumentName;
 
             let tradeData: any = {
-                external_id: transReference,
+                // Key the row by the POSITION dealId (stable across its open/close
+                // transactions); fall back to the transaction reference when absent.
+                // This is what makes the close transaction UPDATE this row instead of
+                // creating a duplicate one.
+                external_id: transDealId || transReference,
                 instrument_name: pairName,
                 profit_loss: parseFloat(trans.size),
                 currency: trans.currency,
