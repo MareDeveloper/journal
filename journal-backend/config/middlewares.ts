@@ -1,3 +1,9 @@
+import { getAllowedOrigins } from './allowed-origins';
+
+// Origins allowed to call this API — shared with the Socket.io server (see
+// config/allowed-origins.ts). Add hosts there via ALLOWED_ORIGINS / ALLOWED_ORIGIN_*.
+const allowedOrigins = getAllowedOrigins();
+
 export default [
   'strapi::logger',
   'strapi::errors',
@@ -10,9 +16,8 @@ export default [
           'connect-src': [
             "'self'",
             'https:',
-            process.env.ALLOWED_ORIGIN_localhost,
-            process.env.ALLOWED_ORIGIN_PROD,
-          ].filter(Boolean),
+            ...allowedOrigins,
+          ],
           'img-src': ["'self'", 'data:', 'blob:', 'https://market-assets.strapi.io'],
           'media-src': ["'self'", 'data:', 'blob:', 'https://market-assets.strapi.io'],
           upgradeInsecureRequests: null,
@@ -27,13 +32,13 @@ export default [
   {
     name: 'strapi::cors',
     config: {
-      origin: [
-        process.env.ALLOWED_ORIGIN_localhost,
-        process.env.ALLOWED_ORIGIN_PROD,
-      ],
+      origin: allowedOrigins,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
       headers: ['Content-Type', 'Authorization', 'Origin', 'Accept'],
       keepHeaderOnError: true,
+      // Cache the preflight result so the browser stops sending an OPTIONS request for
+      // every single API call (each one is a full round-trip to the VPS).
+      maxAge: 86400,
     },
   },
   'strapi::poweredBy',
