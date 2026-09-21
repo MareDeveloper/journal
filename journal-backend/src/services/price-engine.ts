@@ -507,6 +507,11 @@ export class PriceEngine {
         if (result.errors.length > 0) {
           this.strapi.log.warn(`[PriceEngine] User ${(user as any).id} zone errors: ${result.errors.join('; ')}`);
         }
+        if (result.warnings.length > 0) {
+          for (const warning of result.warnings) {
+            this.strapi.log.warn(`[PriceEngine] 🟡 ${warning}`);
+          }
+        }
       } catch (err: any) {
         this.strapi.log.warn(`[PriceEngine] Failed to load zones for user ${(user as any).id}: ${err.message}`);
       }
@@ -543,6 +548,11 @@ export class PriceEngine {
     }
 
     this.strapi.log.info(`[PriceEngine] Refreshed zones for user ${userId}: ${result.zones.length} zones loaded`);
+    if (result.warnings.length > 0) {
+      for (const warning of result.warnings) {
+        this.strapi.log.warn(`[PriceEngine] 🟡 ${warning}`);
+      }
+    }
 
     // ============================================
     // FAZA 0: AI validacija zona (fire-and-forget)
@@ -2443,6 +2453,16 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         ? calculateATRFromCandles(nodeCtx.candles, 14)
         : (zone.entryZoneMin + zone.entryZoneMax) / 2 * 0.001;
 
+      // Previous CLOSED candle for the confirmation-candle gate. The live market
+      // context normally already contains the just-closed candle (`candleEvent.candle`),
+      // so taking the last context candle would compare a candle with ITSELF and the
+      // gate could never pass. Same rule as auto-trader.
+      const nodeCtxCandles = nodeCtx?.candles || [];
+      const lastCtxCandle = nodeCtxCandles[nodeCtxCandles.length - 1];
+      const prevCandleForGate = (lastCtxCandle && candleEvent?.candle && lastCtxCandle.close === candleEvent.candle.close && nodeCtxCandles.length >= 2)
+        ? nodeCtxCandles[nodeCtxCandles.length - 2]
+        : lastCtxCandle;
+
       // Pending checklist stavke prisiljavaju GRAY ZONE da ih LLM proveri —
       // node ih ne ume deterministički oproveriti (semantičke su). Ovde uzimamo
       // i TEKST stavki (checklistStr) da ga prosledimo LLM-u u promptu.
@@ -2467,7 +2487,7 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         trendFollowingOnly: zone.trendFollowingOnly === true,
         requireConfirmationCandle: zone.requireConfirmationCandle === true,
         avoidRangingMarket: zone.avoidRangingMarket === true,
-        prevCandle: nodeCtx?.candles?.length ? nodeCtx.candles[nodeCtx.candles.length - 1] : undefined,
+        prevCandle: prevCandleForGate,
       });
 
       this.strapi.log.info(
@@ -2825,7 +2845,7 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
         trendFollowingOnly: zone.trendFollowingOnly === true,
         requireConfirmationCandle: zone.requireConfirmationCandle === true,
         avoidRangingMarket: zone.avoidRangingMarket === true,
-        prevCandle: nodeCtx?.candles?.length ? nodeCtx.candles[nodeCtx.candles.length - 1] : undefined,
+        prevCandle: prevCandleForGate,
       });
       if (llmParsed.setupValid && nodeRecheck.classification === 'reject') {
         this.strapi.log.warn(

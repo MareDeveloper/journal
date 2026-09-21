@@ -108,7 +108,11 @@ export interface NodeFunnelInput {
   requireConfirmationCandle?: boolean;
   /** Prethodna zatvorena sveća (za confirmation-candle proveru). */
   prevCandle?: { high: number; low: number; open: number; close: number };
-  /** Ako true → odbij ulaz kada tržište rangira / je choppy. */
+  /**
+   * Ako true → odbij ulaz kada tržište rangira / je choppy.
+   * FAIL-CLOSED: prolazi samo eksplicitno 'trending' režim; 'ranging' i 'unknown'
+   * (nedostatak EMA/candle konteksta ili neubedljiva separacija) se odbijaju.
+   */
   avoidRangingMarket?: boolean;
 }
 
@@ -410,12 +414,16 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   }
 
   // 7. Avoid ranging/choppy market — per-strategy opt-in.
+  //    FAIL-CLOSED: only an explicitly TRENDING regime passes. 'ranging' is rejected as
+  //    expected, and 'unknown' is rejected as well (missing EMA/candle context or an
+  //    inconclusive separation) — a range-averse strategy must not trade blind, and
+  //    silence must never be read as "trending".
   if (input.avoidRangingMarket) {
     const regime = assessMarketRegime(input.marketCtx, entryPrice);
-    if (regime.regime === 'ranging') {
+    if (regime.regime !== 'trending') {
       return {
         classification: 'reject',
-        reason: `Avoid-ranging ON: market looks ranging/choppy (${regime.reason}). Waiting for a trending market.`,
+        reason: `Avoid-ranging ON: market regime is not confirmed trending (${regime.regime}: ${regime.reason}). Waiting for a trending market.`,
         confidence: 0,
         actualRR,
         sltp,

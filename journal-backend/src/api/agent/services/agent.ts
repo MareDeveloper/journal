@@ -13,6 +13,7 @@
 import axios from 'axios';
 import 'dotenv/config';
 import { getMarketContext, getMarketSnapshots } from './market-data';
+import { GEMINI_MODEL, deepSeekModelParams } from '../../../services/llm-model';
 import { STYLE_ZONE_LOOKBACK } from '../../../services/sl-tp-calculator';
 import { capSizeByNotional } from '../../../services/position-sizing';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext } from './prompts';
@@ -366,7 +367,7 @@ async function callLLM(
 }
 
 async function callGemini(apiKey: string, systemPrompt: string, userPrompt: string): Promise<string> {
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
 
   const response = await axios.post(
     url,
@@ -404,13 +405,17 @@ async function callGemini(apiKey: string, systemPrompt: string, userPrompt: stri
 async function callDeepSeek(apiKey: string, systemPrompt: string, userPrompt: string): Promise<string> {
   const url = 'https://api.deepseek.com/chat/completions';
 
-  // deepseek-reasoner does NOT support response_format: { type: 'json_object' }
-  // Instead, we rely on parseLLMResponse() to extract JSON from the text output.
-  // We instruct the model to output JSON in the system prompt.
+  // Model + thinking mode come from one place (src/services/llm-model.ts → DEEPSEEK_MODEL /
+  // DEEPSEEK_THINKING). Thinking is DISABLED by default: DeepSeek enables it with effort=high
+  // otherwise, which makes every engine decision slower and costlier.
+  //
+  // No `response_format: { type: 'json_object' }` here on purpose — DeepSeek's JSON mode can
+  // occasionally return empty content, while the prompts already output JSON and
+  // parseLLMResponse()/parseLLMConfirmation() extract it from the text.
   const response = await axios.post(
     url,
     {
-      model: 'deepseek-flash',
+      ...deepSeekModelParams(),
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
