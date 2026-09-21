@@ -1,5 +1,11 @@
 import type { Core } from '@strapi/strapi';
 import { encrypt } from './utils/encryption';
+import {
+  DEEPSEEK_MODEL,
+  DEEPSEEK_THINKING,
+  DEEPSEEK_REASONING_EFFORT,
+  GEMINI_MODEL,
+} from './services/llm-model';
 
 /**
  * Lazy import za Socket.io — instalira se kao dependency, ali import-ujemo ga
@@ -123,8 +129,15 @@ export default {
    * This gives you an opportunity to set up your data model,
    * run jobs, or perform some special logic.
    */
-  async bootstrap({ strapi }: { strapi: Core.Strapi }) {
-    
+  async bootstrap({ strapi }: { strapi: Core.Strapi }) {    
+
+    // Make the ACTIVE LLM configuration visible in the boot log — the model (and thinking mode)
+    // is environment-driven (see src/services/llm-model.ts).
+    strapi.log.info(
+      `🤖 LLM config: deepseek=${DEEPSEEK_MODEL} (thinking=${DEEPSEEK_THINKING}` +
+      `${DEEPSEEK_THINKING === 'enabled' ? `, effort=${DEEPSEEK_REASONING_EFFORT}` : ''}) | gemini=${GEMINI_MODEL}`
+    );
+
     // Subscribe to User Lifecycle Hooks for Encryption
     strapi.db.lifecycles.subscribe({
       models: ['plugin::users-permissions.user'],
@@ -181,39 +194,47 @@ export default {
     // ===============================================================
     // STEP 2: Grant permissions to authenticated (User) role
     // ===============================================================
+    // ⚠️ FORMAT: Strapi builds an action id as
+    //     `api::<apiFolder>.<controllerFile>.<controllerMethodName>`
+    // (see @strapi/plugin-users-permissions .../services/users-permissions.js → appActions:
+    //  `_.keys(controller)`), i.e. the CONTROLLER METHOD name exactly as written in the
+    // controller (camelCase). Kebab-case variants (e.g. `...agent.market-overview`) are NOT
+    // valid actions: the plugin's syncPermissions() deletes them on every boot as "dead",
+    // so they only produced junk rows in the database.
+    //
+    // Adding an endpoint here is what actually authorises it for logged-in users: without a
+    // row the route answers 403 Forbidden (Strapi never auto-grants new endpoints).
     if (authenticatedRole) {
       const permissionsToGrant = [
         // Users-permissions
         'plugin::users-permissions.user.find',
         'plugin::users-permissions.user.findOne',
         'plugin::users-permissions.user.me',
-        // Custom API (trying multiple possible formats for Strapi v5)
+        // Custom API
         'api::user-settings.user-settings.updateMe',
-        'api::user-settings.user-settings.update-me',
         'api::user-settings.user-settings.getMe',
-        'api::user-settings.user-settings.get-me',
         // AI Config (regular users can read their own config)
         'api::ai-config.ai-config.getConfig',
-        'api::ai-config.ai-config.get-config',
         // Agent AI Mentor
         'api::agent.agent.analyze',
-        'api::agent.agent.market-overview',
         'api::agent.agent.marketOverview',
-        'api::agent.agent.chat-history',
         'api::agent.agent.chatHistory',
-        'api::agent.agent.save-chat',
         'api::agent.agent.saveChat',
-        'api::agent.agent.clear-cache',
         'api::agent.agent.clearCache',
-        'api::agent.agent.clear-setups',
         'api::agent.agent.clearSetups',
+        'api::agent.agent.callLlm',
         // AI Reasoning
-        'api::agent.agent.ai-reasoning',
         'api::agent.agent.aiReasoning',
-        'api::agent.agent.save-ai-reasoning',
         'api::agent.agent.saveAiReasoning',
-        'api::agent.agent.clear-ai-reasoning',
         'api::agent.agent.clearAiReasoning',
+        // Engine logs (persisted server-side: price engine + AI reasoning history)
+        'api::agent.agent.engineLogs',
+        'api::agent.agent.clearEngineLogs',
+        // Journal trades — the UI reads and updates trades via the REST API
+        // (creating/deleting journal entries stays server-side only).
+        'api::trade.trade.find',
+        'api::trade.trade.findOne',
+        'api::trade.trade.update',
         // Tag API
         'api::tag.tag.create',
         'api::tag.tag.find',
@@ -221,17 +242,12 @@ export default {
         'api::tag.tag.update',
         'api::tag.tag.delete',
         'api::trading-plan.trading-plan.getMine',
-        'api::trading-plan.trading-plan.get-mine',
         'api::trading-plan.trading-plan.saveMine',
-        'api::trading-plan.trading-plan.save-mine',
         'api::trading-plan.trading-plan.analyze',
         'api::trading-plan.trading-plan.validateZones',
-        'api::trading-plan.trading-plan.validate-zones',
         // Learned Pattern (Playbook / Anti-Pattern memory)
         'api::learned-pattern.learned-pattern.getMine',
-        'api::learned-pattern.learned-pattern.get-mine',
         'api::learned-pattern.learned-pattern.getPending',
-        'api::learned-pattern.learned-pattern.get-pending',
         'api::learned-pattern.learned-pattern.create',
         'api::learned-pattern.learned-pattern.update',
         'api::learned-pattern.learned-pattern.delete',
@@ -239,35 +255,23 @@ export default {
         'api::learned-pattern.learned-pattern.refresh',
         // AI Trader
         'api::ai-trader.ai-trader.accountInfo',
-        'api::ai-trader.ai-trader.account-info',
         'api::ai-trader.ai-trader.execute',
         'api::ai-trader.ai-trader.positions',
         'api::ai-trader.ai-trader.close',
         'api::ai-trader.ai-trader.modify',
         'api::ai-trader.ai-trader.availablePairs',
-        'api::ai-trader.ai-trader.available-pairs',
         // AI Monitor
         'api::ai-monitor.ai-monitor.getSettings',
-        'api::ai-monitor.ai-monitor.get-settings',
         'api::ai-monitor.ai-monitor.updateSettings',
-        'api::ai-monitor.ai-monitor.update-settings',
         'api::ai-monitor.ai-monitor.getAlerts',
-        'api::ai-monitor.ai-monitor.get-alerts',
         'api::ai-monitor.ai-monitor.updateAlert',
-        'api::ai-monitor.ai-monitor.update-alert',
         'api::ai-monitor.ai-monitor.triggerCheck',
-        'api::ai-monitor.ai-monitor.trigger-check',
         'api::ai-monitor.ai-monitor.clearAllAlerts',
-        'api::ai-monitor.ai-monitor.clear-all-alerts',
         // User Settings (owner-only, but route needs permission to reach controller)
         'api::user-settings.user-settings.getAllUsers',
-        'api::user-settings.user-settings.get-all-users',
         'api::user-settings.user-settings.toggleAutoExecute',
-        'api::user-settings.user-settings.toggle-auto-execute',
         'api::user-settings.user-settings.toggleAiTraderAccess',
-        'api::user-settings.user-settings.toggle-ai-trader-access',
         'api::user-settings.user-settings.toggleAutoTradeAccess',
-        'api::user-settings.user-settings.toggle-auto-trade-access',
       ];
 
       for (const action of permissionsToGrant) {
