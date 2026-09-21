@@ -203,9 +203,18 @@ export interface TradingPlanRaw {
 /**
  * Rezultat parsiranja — sve zone za jednog korisnika.
  */
+/**
+ * Rezultat parsiranja trading plana.
+ *
+ * `warnings` su NETERMINALNE informacije za dijagnostiku konfiguracije — najvažnije:
+ *   - strategija bez eksplicitnih zona (Price Engine je NE prati; samo Auto-Trader radi
+ *     na dinamičkim zonama), i
+ *   - strategija bez zona kod koje je zona ipak izvučena iz TEKSTA opisa (fantomska zona).
+ */
 export interface ZoneParseResult {
   zones: ActiveZone[];
   errors: string[];
+  warnings: string[];
 }
 
 /**
@@ -284,6 +293,7 @@ export function parseTradingPlan(
   const result: ZoneParseResult = {
     zones: [],
     errors: [],
+    warnings: [],
   };
 
   // Odredi userId — može biti broj ili user objekat
@@ -324,7 +334,7 @@ export function parseTradingPlan(
         globalTimeframe,
         globalRiskPercent,
         globalAutoExecute,
-      });
+      }, result.warnings);
       result.zones.push(...strategyZones);
     } catch (err: any) {
       result.errors.push(`Strategija "${strategy.title || strategy.id}": ${err.message}`);
@@ -362,7 +372,8 @@ function parseStrategy(
   strategy: StrategyRaw,
   userId: number,
   defaultEnvironment: 'demo' | 'real',
-  globalSettings?: GlobalSettings
+  globalSettings?: GlobalSettings,
+  warnings?: string[]
 ): ActiveZone[] {
   const zones: ActiveZone[] = [];
   const strategyId = strategy.id || '';
@@ -393,11 +404,19 @@ function parseStrategy(
     const parsedFromDesc = parseZoneFromDescription(strategyDescriptionRaw);
     if (parsedFromDesc) {
       rawZones = [{ min: parsedFromDesc.rawMin, max: parsedFromDesc.rawMax }];
+      warnings?.push(
+        `Strategy "${strategyName}": no explicit entry zones — the Price Engine will use the zone parsed from the DESCRIPTION ` +
+        `(${parsedFromDesc.rawMin}-${parsedFromDesc.rawMax}). Add entry zones in Plan & Rules to control this explicitly.`
+      );
     }
   }
 
   // Ako ni posle svega nemamo zone, preskoči strategiju
   if (rawZones.length === 0) {
+    warnings?.push(
+      `Strategy "${strategyName}": no entry zones → the Price Engine does NOT monitor it. ` +
+      `(Auto-Trade builds its own zones from the live market, so it can still trade this strategy.)`
+    );
     return zones;
   }
 
@@ -422,6 +441,7 @@ function parseStrategy(
 
   // Ako nema ni jednog para, preskoči
   if (pairs.length === 0) {
+    warnings?.push(`Strategy "${strategyName}": no pairs could be resolved → skipped (no zones created).`);
     return zones;
   }
 
