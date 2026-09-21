@@ -249,29 +249,37 @@ export default {
         return ctx.notFound('User not found');
       }
 
-      // Ako je ai_monitor_auto_execute promenjen, osveži zone u Price Engine-u
-      // da novi autoExecute setting odmah stupi na snagu
-      if (ai_monitor_auto_execute !== undefined) {
+      // Ako je ai_monitor_auto_execute ili ai_trader_risk_percent promenjen, osveži zone
+      // u Price Engine-u. Zone keširaju riskPercent u trenutku parsiranja (zone-parser),
+      // pa bi bez ovoga novi risk % stupio na snagu tek posle restarta ili save-a plana.
+      if (ai_monitor_auto_execute !== undefined || ai_trader_risk_percent !== undefined) {
         const priceEngine = (strapi as any).priceEngine;
         if (priceEngine && typeof priceEngine.refreshUserZones === 'function') {
           try {
             await priceEngine.refreshUserZones(strapi, numericId);
-            strapi.log.info(`[UserSettings] Refreshed Price Engine zones for user ${numericId} after autoExecute toggle`);
+            strapi.log.info(
+              `[UserSettings] Refreshed Price Engine zones for user ${numericId} after ` +
+              `${ai_monitor_auto_execute !== undefined ? 'autoExecute toggle' : 'risk % change'}`
+            );
           } catch (e: any) {
             strapi.log.warn(`[UserSettings] Could not refresh Price Engine zones: ${e.message}`);
           }
         }
       }
 
-      // Ako je auto_trade_runs_logged_out promenjen, osveži auto-trader konfiguracije
-      // da nova podešavanja "radi dok sam izlogovan" odmah stupe na snagu
-      if (auto_trade_runs_logged_out !== undefined) {
+      // Ako je auto_trade_runs_logged_out ili ai_trader_risk_percent promenjen, osveži
+      // auto-trader konfiguracije — config.riskPercent se čita u loadConfigs(), pa bi bez
+      // ovoga novi risk % važio tek posle restarta ili save-a plana.
+      if (auto_trade_runs_logged_out !== undefined || ai_trader_risk_percent !== undefined) {
         try {
           const { getAutoTrader } = require('../../../services/auto-trader');
           const autoTrader = getAutoTrader();
           if (autoTrader && typeof autoTrader.refresh === 'function') {
             await autoTrader.refresh();
-            strapi.log.info(`[UserSettings] Refreshed Auto-Trader configs after "run while logged out" toggle for user ${numericId}`);
+            strapi.log.info(
+              `[UserSettings] Refreshed Auto-Trader configs for user ${numericId} after ` +
+              `${auto_trade_runs_logged_out !== undefined ? '"run while logged out" toggle' : 'risk % change'}`
+            );
           }
         } catch (e: any) {
           strapi.log.warn(`[UserSettings] Could not refresh Auto-Trader configs: ${e.message}`);

@@ -20,6 +20,7 @@ import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_
 import { nodeDecisionFunnel } from './node-decision';
 import { isStrategyInactiveBySession } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
+import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
 // ================================================
@@ -1989,7 +1990,20 @@ ${checklistStr}
       `ATR: ${atr.toFixed(5)} SL:${slMethod} TP:${tpMethod} RR:1:${rrMultiplier}(${rrSource}) | Risk: ${priceRisk.toFixed(5)}`
     );
 
-    const riskAmount = accountBalance * (config.riskPercent / 100);
+    // Risk % — resolved LIVE from Trading Settings, not from the value baked into
+    // `config` by loadConfigs(). Configs are only rebuilt on start()/refresh() (plan
+    // save, "run while logged out" toggle), so a user who changed the risk % kept
+    // being traded at the OLD (usually higher) percentage until a restart.
+    // See services/risk-settings.ts.
+    const configRiskPercent = normalizeRiskPercent(config.riskPercent) ?? DEFAULT_RISK_PERCENT;
+    const riskPercent = await resolveUserRiskPercent(this.strapi, config.userId, configRiskPercent);
+    if (riskPercent !== configRiskPercent) {
+      this.strapi.log.info(
+        `[AutoTrader] ⚖️ Risk % refreshed from Trading Settings: using ${riskPercent}% ` +
+        `instead of ${configRiskPercent}% cached in config for ${config.pair} (strategy "${config.strategyName}")`
+      );
+    }
+    const riskAmount = accountBalance * (riskPercent / 100);
     // ================================================
     // Izračunaj tačan lot size koristeći pip value sa Capital.com
     // ================================================
@@ -2045,7 +2059,7 @@ ${checklistStr}
       if (belowMinimum) {
         this.strapi.log.warn(
           `[AutoTrader] 🔴 Skipping ${config.pair}: risk-based size ${calculatedSize.toFixed(4)} ` +
-          `is below minDealSize ${rules.minDealSize} (risk=${config.riskPercent}%). ` +
+          `is below minDealSize ${rules.minDealSize} (risk=${riskPercent}%). ` +
           `Trading the broker minimum would exceed the configured risk %.`
         );
         this.emitSocketEvent('price-engine:log', {
@@ -2056,7 +2070,7 @@ ${checklistStr}
           timeframe: config.timeframe,
           direction: llmResult.direction,
           confidence: llmResult.confidence,
-          message: `🔴 Auto-Trader skipped ${config.pair}: position too small (below min ${rules.minDealSize}) — would exceed ${config.riskPercent}% risk.`,
+          message: `🔴 Auto-Trader skipped ${config.pair}: position too small (below min ${rules.minDealSize}) — would exceed ${riskPercent}% risk.`,
           timestamp: Date.now(),
         });
         return;
@@ -2066,7 +2080,7 @@ ${checklistStr}
       
       this.strapi.log.info(
         `[AutoTrader] 📐 Position size: balance=$${accountBalance.toFixed(2)}, ` +
-        `risk=${config.riskPercent}% ($${riskAmount.toFixed(2)}), ` +
+        `risk=${riskPercent}% ($${riskAmount.toFixed(2)}), ` +
         `SL=$${priceRisk.toFixed(5)} (direct risk/priceRisk), ` +
         `dealSize=${calculatedSize.toFixed(4)} → size=${finalSize.toFixed(4)} lots ` +
         `(min=${rules.minDealSize}, inc=${rules.increment}, pipValue=$${rules.pipValue.toFixed(2)})`
@@ -2100,7 +2114,7 @@ ${checklistStr}
         suggestedSize: finalSize,
         riskAmount: Math.round(riskAmount * 100) / 100,
         accountBalance,
-        riskPercent: config.riskPercent,
+        riskPercent: riskPercent,
         isAutoExecuted: true,
         publishedAt: new Date(),
       };

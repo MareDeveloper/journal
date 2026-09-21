@@ -32,6 +32,7 @@ import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDyna
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
 import { isStrategyInactiveBySession } from './trading-sessions';
+import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 
 /**
  * Normalize a Capital.com epic for lookup. Zones are stored under a short/resolved
@@ -3028,7 +3029,18 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
       return; // Prekini izvršenje — ne trejdaj bez balansa
     }
 
-    const riskPercent = zone.riskPercent || 1.0;
+    // Risk % — resolved LIVE from Trading Settings, not from the value baked into the
+    // zone. Zones cache `riskPercent` at parse time and are only rebuilt on boot / plan
+    // save / autoExecute toggle, so a user who changed the risk % kept trading the OLD
+    // (usually higher) percentage until a restart. See services/risk-settings.ts.
+    const zoneRiskPercent = normalizeRiskPercent(zone.riskPercent) ?? DEFAULT_RISK_PERCENT;
+    const riskPercent = await resolveUserRiskPercent(this.strapi, zone.userId, zoneRiskPercent);
+    if (riskPercent !== zoneRiskPercent) {
+      this.strapi.log.info(
+        `[PriceEngine] ⚖️ Risk % refreshed from Trading Settings: using ${riskPercent}% ` +
+        `instead of ${zoneRiskPercent}% cached in zone for ${zone.pair} (strategy "${zone.strategyName}")`
+      );
+    }
     const riskAmount = accountBalance * (riskPercent / 100);
     // Floor (NEVER round up) so the risk-based size can never exceed the
     // configured risk. The broker-side increment floor only reduces it further.
