@@ -1,5 +1,11 @@
 import type { Core } from '@strapi/strapi';
 import { encrypt } from './utils/encryption';
+import {
+  DEEPSEEK_MODEL,
+  DEEPSEEK_THINKING,
+  DEEPSEEK_REASONING_EFFORT,
+  GEMINI_MODEL,
+} from './services/llm-model';
 
 /**
  * Lazy import za Socket.io — instalira se kao dependency, ali import-ujemo ga
@@ -124,6 +130,14 @@ export default {
    * run jobs, or perform some special logic.
    */
   async bootstrap({ strapi }: { strapi: Core.Strapi }) {    
+
+    // Make the ACTIVE LLM configuration visible in the boot log — the model (and thinking mode)
+    // is environment-driven (see src/services/llm-model.ts).
+    strapi.log.info(
+      `🤖 LLM config: deepseek=${DEEPSEEK_MODEL} (thinking=${DEEPSEEK_THINKING}` +
+      `${DEEPSEEK_THINKING === 'enabled' ? `, effort=${DEEPSEEK_REASONING_EFFORT}` : ''}) | gemini=${GEMINI_MODEL}`
+    );
+
     // Subscribe to User Lifecycle Hooks for Encryption
     strapi.db.lifecycles.subscribe({
       models: ['plugin::users-permissions.user'],
