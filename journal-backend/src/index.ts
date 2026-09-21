@@ -6,6 +6,7 @@ import {
   DEEPSEEK_REASONING_EFFORT,
   GEMINI_MODEL,
 } from './services/llm-model';
+import { getAllowedOrigins } from '../config/allowed-origins';
 
 /**
  * Lazy import za Socket.io — instalira se kao dependency, ali import-ujemo ga
@@ -28,14 +29,9 @@ async function initSocketIO(strapi: any): Promise<void> {
       return;
     }
 
-    const allowedOrigins = [
-      process.env.ALLOWED_ORIGIN_localhost,
-      process.env.ALLOWED_ORIGIN_ANGULAR,
-      process.env.ALLOWED_ORIGIN_STABLE,
-      process.env.ALLOWED_ORIGIN_PROD,
-      'http://127.0.0.1:4200',
-      'http://localhost:1337',
-    ].filter(Boolean) as string[];
+    // Ista lista dozvoljenih origin-a kao za HTTP API (CORS middleware) — do sada su se
+    // dve liste razlikovale, pa je frontend mogao da radi preko HTTP-a a da mu socket pukne.
+    const allowedOrigins = getAllowedOrigins();
 
     const io = new SocketIOServer(httpServer, {
       cors: {
