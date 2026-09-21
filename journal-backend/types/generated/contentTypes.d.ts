@@ -1341,6 +1341,7 @@ export interface PluginUsersPermissionsUser
       Schema.Attribute.SetMinMaxLength<{
         minLength: 6;
       }>;
+    engine_logs: Schema.Attribute.JSON;
     last_backtest_result: Schema.Attribute.JSON &
       Schema.Attribute.DefaultTo<{}>;
     learning_profile: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<{}>;
