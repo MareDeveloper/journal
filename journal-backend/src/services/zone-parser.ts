@@ -17,6 +17,13 @@
 // ================================================
 
 /**
+ * Koliko strogo se primenjuje trend-following (per-strategy).
+ * Namerno lokalno definisan (identičan `TrendMode`-u iz node-decision.ts) da
+ * zone-parser ostane bez zavisnosti na engine module.
+ */
+export type TrendMode = 'strict' | 'soft' | 'off';
+
+/**
  * Jedna aktivna zona za pracenje.
  * Ovo je "rasparsirana" strategija — jedna strategija može generisati više zona
  * (ako ima više pair-ova ili više entry zona u opisu).
@@ -81,7 +88,16 @@ export interface ActiveZone {
   partialTpEnabled?: boolean;
   /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
   enforceTargetRR?: boolean;
-  /** Per-strategy: trend-following only — odbij counter-trend ulaze. */
+  /**
+   * Per-strategy: koliko strogo se primenjuje trend-following.
+   * 'strict' | 'soft' | 'off' — vidi `TrendMode` u node-decision.ts.
+   * Viši timeframe NIKADA ne odbija (kontekst je za zone) — samo snizava confidence.
+   */
+  trendMode?: TrendMode;
+  /**
+   * @deprecated Koristi `trendMode`. Zadržano radi kompatibilnosti sa postojećim
+   * strategijama: `true` (bez `trendMode`) se tumači kao 'soft'.
+   */
   trendFollowingOnly?: boolean;
   /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
   requireConfirmationCandle?: boolean;
@@ -146,8 +162,12 @@ export interface StrategyRaw {
    */
   enforceTargetRR?: boolean;
   /**
-   * Per-strategy opt-in: trend-following only. Ako je true, counter-trend ulazi
-   * se odbijaju (bilo koji trend — primarni ili viši — protiv smera).
+   * Per-strategy: koliko strogo se primenjuje trend-following (trading timeframe).
+   * 'strict' | 'soft' | 'off'. Viši timeframe ne odbija ulaz — samo snizava confidence.
+   */
+  trendMode?: TrendMode;
+  /**
+   * @deprecated Koristi `trendMode`. `true` bez `trendMode` = 'soft'.
    */
   trendFollowingOnly?: boolean;
   /**
@@ -518,6 +538,7 @@ function parseStrategy(
         partialTpEnabled: strategy.partialTpEnabled !== false, // default true
         // Per-strategy trade-quality gates (opt-in)
         enforceTargetRR: strategy.enforceTargetRR === true,
+        trendMode: strategy.trendMode,
         trendFollowingOnly: strategy.trendFollowingOnly === true,
         requireConfirmationCandle: strategy.requireConfirmationCandle === true,
         avoidRangingMarket: strategy.avoidRangingMarket === true,
