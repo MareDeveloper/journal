@@ -113,6 +113,13 @@ export interface LLMConfirmation {
   reasoning: string;
   confidence: number; // 0-100
   /**
+   * Dijagnostika: koji je sloj poslednji odbio setup ('node' | 'llm').
+   * Postavlja engine pri emitovanju loga (ne parsira se iz LLM odgovora).
+   */
+  rejectSource?: 'node' | 'llm';
+  /** Dijagnostika: mašinski čitljiva kategorija odbijanja. */
+  rejectCategory?: string;
+  /**
    * Opcioni: LLM može predložiti R:R multiplikator na osnovu candle strukture.
    * Npr.: 2.5 = 1:2.5, 3.0 = 1:3
    * Ako je null ili 0 → PE će sam izračunati dinamički RR.
@@ -2346,7 +2353,7 @@ Respond with this EXACT JSON structure. No other text:
       let nodeCtx: {
         candles?: any[];
         trend?: string;
-        higherTimeframeTrend?: { trend?: string };
+        higherTimeframeTrend?: { trend?: string; timeframe?: string };
         marketCtxAny?: any;
       } | null = null;
       try {
@@ -2485,6 +2492,7 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         pendingChecklistCount: pendingChecklist,
         // Per-strategy trade-quality gates (opt-in)
         enforceTargetRR: zone.enforceTargetRR === true,
+        trendMode: zone.trendMode,
         trendFollowingOnly: zone.trendFollowingOnly === true,
         requireConfirmationCandle: zone.requireConfirmationCandle === true,
         avoidRangingMarket: zone.avoidRangingMarket === true,
@@ -2504,6 +2512,9 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         status:
           nodeFunnel.classification === 'reject' ? 'node_rejected' :
           nodeFunnel.classification === 'accept' ? 'node_accepted' : 'node_gray_zone',
+        // Dijagnostika: mašinski čitljiva kategorija (dnevni rezime u UI)
+        rejectCategory: nodeFunnel.rejectCategory,
+        rejectSource: nodeFunnel.classification === 'reject' ? 'node' : null,
         pair: zone.pair,
         timeframe: zone.timeframe,
         message: `Node ${nodeFunnel.classification === 'reject' ? 'rejected' : nodeFunnel.classification === 'accept' ? 'accepted' : 'gray zone'} \
@@ -2517,6 +2528,8 @@ ${zone.pair} ${zone.zoneDirection}: ${nodeFunnel.reason} (RR 1:${nodeFunnel.actu
           setupValid: false,
           direction: null,
           reasoning: `[Node decision] ${nodeFunnel.reason}`,
+          rejectCategory: nodeFunnel.rejectCategory,
+          rejectSource: 'node',
           confidence: 0,
         };
       }
@@ -2615,6 +2628,11 @@ RULES:
         }
       })();
 
+      // Trend verdict koji LLM NE sme da preispituje — node ga je već rešio.
+      const llmPrimaryTrend = (nodeCtx?.trend || 'unknown').toLowerCase();
+      const llmHigherTrend = (nodeCtx?.higherTimeframeTrend?.trend || 'n/a').toLowerCase();
+      const llmHigherTf = nodeCtx?.higherTimeframeTrend?.timeframe || 'n/a';
+
       const systemPrompt = `You are a professional price action analyst, acting as a TRADE FILTER ONLY.
 You analyze candle close data to confirm trade setups.
 You ONLY respond with JSON. No markdown, no explanation.
@@ -2651,6 +2669,13 @@ The trader's strategy description AND their pre-trade checklist are HARD REJECTI
 - If the setup fails even ONE listed requirement (e.g. wrong candle pattern, missing confirmation candle, RR below the stated minimum, wrong trend context), you MUST set setupValid=false.
 - Do NOT approve a setup that fails a listed rule just because the zone or trend looks good. One failed item = REJECT.
 - In the "reasoning" and the "rule_check" step, explicitly name which requirements PASSED and which FAILED.
+- ⚠️ USE ONLY THE ITEMS YOU WERE GIVEN. The checklist items are listed below under
+  "## TRADER'S PRE-TRADE CHECKLIST". Do NOT invent, infer, paraphrase or extrapolate additional
+  rules from the strategy description (for example, do NOT add a "do not trade against the trend"
+  rule). If a requirement is not literally written in the strategy description or the checklist
+  items below, it does not exist and must not be used to reject.
+- ⚠️ TREND IS NOT YOUR DECISION. The system already resolved the trend for the trading timeframe.
+  Never reject on trend — see the "TREND — DECIDED BY THE SYSTEM" section above.
 ${zone.avoidRangingMarket ? `
 ## MARKET REGIME — AVOID RANGING/CHOPPY (this strategy's rule)
 This strategy is set to AVOID ranging/choppy markets. If the price action looks
@@ -2658,20 +2683,26 @@ ranging (flat, oscillating between levels, no directional structure) or choppy
 (frequent reversals/whipsaws, no follow-through), you MUST set setupValid=false
 regardless of how good the zone looks.` : ''}
 
-## TREND RULE — CRITICAL: MULTI-TIMEFRAME ANALYSIS
-You will receive:
-1. **Primary timeframe** market data (EMA levels, trend direction, RSI, S/R levels, Supply/Demand zones)
-2. **Higher timeframe** trend data (HT trend, HT-EMA20, HT-EMA50)
+## TREND — DECIDED BY THE SYSTEM (DO NOT RE-EVALUATE, DO NOT REJECT ON TREND)
+The system has ALREADY resolved the trend. You must NOT recompute it, must NOT reinterpret it
+from the EMA numbers, and must NOT reject a setup because of trend direction.
 
-You MUST check BOTH timeframes before confirming a setup:
-- **Primary trend** shows short-term momentum (last ~20 candles)
-- **Higher timeframe (HT) trend** shows the dominant market direction
+- Trading timeframe trend (${zone.timeframe}): ${llmPrimaryTrend.toUpperCase()}   ← the ONLY trend that matters
+- Higher timeframe trend (${llmHigherTf}): ${llmHigherTrend.toUpperCase()}      ← zone/context information ONLY
+- System verdict: TREND OK (already validated for the trading timeframe — not your decision)
 
-### TREND CONFLICT RULES:
-1. If primary trend is BULLISH but HT trend is BEARISH → the move up is likely a **counter-trend retracement**. Only approve a SELL if the candle shows a clear rejection at a Supply zone or resistance level.
-2. If primary trend is BEARISH but HT trend is BULLISH → the move down is likely a **pullback in an uptrend**. Only approve a BUY if the candle shows a clear rejection at a Demand zone or support level.
-3. If BOTH timeframes agree (both bullish or both bearish) → the trend is aligned and strong. Higher confidence.
-4. If the strategy says "do not trade against the trend" — the HT trend is the PRIMARY trend to follow.
+RULES:
+1. If the verdict says the trend is OK, trend is NOT a reason to reject. You may comment on it.
+2. The higher timeframe trend must NEVER override or block the trading timeframe. It exists so you
+   can judge WHERE zones live and how much room price has — nothing more.
+3. Do NOT derive "do not trade against the trend" style rules of your own. A trend conflict is
+   already resolved before you are called.
+4. Your job on trend is limited to: NAME the trend you were given and move on to price action.
+
+## HIGHER TIMEFRAME CONTEXT (zones & structure only — never an entry filter)
+The higher-timeframe data below (zones, S/R, EMAs) is provided so you can see the broader
+structure around the level. It is NOT an entry filter and must NEVER be used to reject a setup
+or to negate the trading-timeframe entry zone.
 
 ### ZONE CONTEXT RULES:
 - A rejection candle at a Supply zone (big sell volume) going UP is risky — sellers are there.
@@ -2770,17 +2801,19 @@ ${trendInfo || '  (Market structure data unavailable)'}${aiZoneContextStr}
 ${checklistStr ? '\n' + checklistStr + '\n' : ''}
 ## QUESTION
 Does this candle satisfy the trader's strategy rules (described above) AND every pre-trade checklist item?
-Consider the trend direction, market structure, and candle pattern together.
+Judge ONLY price action quality at the entry zone against the trader's patterns.
 
-### MULTI-TIMEFRAME CHECKLIST (answer these in your reasoning):
-1. ✅ / ❌ Is the primary timeframe trend aligned with the trade direction?
-2. ✅ / ❌ Is the higher timeframe trend aligned with the trade direction?
-3. ✅ / ❌ If trends conflict, does the candle show a clear rejection at a key level (Supply/Demand/ S-R)?
-4. ✅ / ❌ Does the candle pattern match the trader's strategy description?
-5. ✅ / ❌ Does the setup satisfy EVERY pre-trade checklist item listed above?
+### CHECKLIST (answer these in your reasoning):
+1. ✅ / ❌ Does the candle pattern match the trader's strategy description?
+2. ✅ / ❌ Does the setup satisfy EVERY pre-trade checklist item listed above?
+3. ✅ / ❌ Is the candle showing a valid rejection / reaction at the entry zone boundary?
+
+Note: trend is NOT part of this checklist — the system already validated it for the trading
+timeframe and you must not reject on it.
 
 If ALL checks pass: confirm setupValid=true.
-If ANY check fails: setupValid=false, and NAME the exact requirement(s) that failed.`;
+If ANY check fails: setupValid=false, and NAME the exact requirement(s) that failed (using only
+requirements that are literally listed in the strategy description or the checklist above).`;
 
       // Fakticki LLM poziv (gray zone) — broji se u statistiku.
       // Pre-LLM loss-memory hint: if this setup resembles a PAST LOSS, hand the
@@ -2827,44 +2860,17 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
         llmParsed.direction = zone.zoneDirection;
       }
 
-      // 2. Node re-check hard filtera posle LLM-a. Ako je setup pao na
-      //    hard filterima (npr. SL van stil-capa), ignorišemo LLM approve.
-      const nodeRecheck = nodeDecisionFunnel({
-        direction: zone.zoneDirection,
-        entryPrice: nodeEntryPrice,
-        atr: nodeAtr,
-        zoneStrength: 'moderate',
-        primaryTrend: nodeCtx?.trend,
-        higherTrend: nodeCtx?.higherTimeframeTrend?.trend,
-        targetRR: zone.riskRewardRatio || 2.0,
-        lastCandle: candleEvent.candle,
-        tradingStyle: zone.style,
-        marketCtx: nodeCtx?.marketCtxAny,
-        pendingChecklistCount: pendingChecklist,
-        // Per-strategy trade-quality gates (opt-in)
-        enforceTargetRR: zone.enforceTargetRR === true,
-        trendFollowingOnly: zone.trendFollowingOnly === true,
-        requireConfirmationCandle: zone.requireConfirmationCandle === true,
-        avoidRangingMarket: zone.avoidRangingMarket === true,
-        prevCandle: prevCandleForGate,
-      });
-      if (llmParsed.setupValid && nodeRecheck.classification === 'reject') {
-        this.strapi.log.warn(
-          `[PriceEngine] 🔍 Node re-check after LLM REJECTED ${zone.pair}: ${nodeRecheck.reason} — overriding LLM approve.`
-        );
-        // Emituj node override frontendu — trejder vidi da je node presudio posle LLM-a.
-        this.emitSocketEvent('price-engine:log', {
-          userId: zone.userId,
-          phase: 'phase3',
-          status: 'node_override_reject',
-          pair: zone.pair,
-          timeframe: zone.timeframe,
-          message: `Node override after LLM: ${nodeRecheck.reason}`,
-          timestamp: Date.now(),
-        });
-        llmParsed.setupValid = false;
-        llmParsed.reasoning = `[Node override] ${nodeRecheck.reason}`;
-      }
+      // 2. NEMA node re-check-a posle LLM-a (uklonjen namerno).
+      //
+      // Arhitektura je: node (hard filteri) → LLM (da/ne filter) → izvršenje.
+      // Node funnel se izvršava JEDNOM, PRE LLM-a, i tada su provereni SVI hard
+      // filteri (SL cap, RR, trend, confirmation candle, ranging). Posle LLM-a se
+      // ulazi (`lastCandle`, `prevCandle`, `marketCtx`, `atr`) ne menjaju — LLM se
+      // poziva unutar istog candle-a — pa je i deterministički re-check davao ISTI
+      // rezultat, samo je pravio zabunu i ``node_override_reject`` šum.
+      // SL/TP i sizing se ionako ponovo izračunavaju u executeTrade(), a pre samog
+      // ordera i dalje stoje: dnevni limit, otvorena pozicija, spread breaker,
+      // market hours i provera balansa.
 
       // Carry the node's real ATR(14) (from the live market-context window) into
       // execution so SL/TP + sizing are volatility-aware.
@@ -3329,6 +3335,9 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
           status: 'execution_failed',
           message: `❌ Auto-execute failed for ${zone.pair}: ${err.message}`,
           reasoning: llmResult.reasoning,
+        // Dijagnostika: LLM je bio poslednji filter (kategorija 'llm')
+        rejectSource: 'llm',
+        rejectCategory: 'llm_rejected',
           strategyName: zone.strategyName,
           timestamp: Date.now(),
         });
@@ -3350,6 +3359,9 @@ If ANY check fails: setupValid=false, and NAME the exact requirement(s) that fai
         status: 'pending_review',
         message: `${direction} signal detected on ${zone.pair} (${zone.timeframe}). Manual review required.`,
         reasoning: llmResult.reasoning,
+        // Dijagnostika: LLM je bio poslednji filter (kategorija 'llm')
+        rejectSource: 'llm',
+        rejectCategory: 'llm_rejected',
         strategyName: zone.strategyName,
         rrMultiplier,
         rrSource,
