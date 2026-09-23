@@ -8,12 +8,11 @@ import { AuthService } from '../../core/services/auth.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
 import { ToastService } from '../../core/services/toast.service';
 import { ConfirmDialog } from '../confirm-dialog/confirm-dialog';
-import { ToastContainer } from '../toast-container/toast-container';
 
 @Component({
   selector: 'app-discipline',
   standalone: true,
-  imports: [CommonModule, RouterModule, Navbar, FormsModule, ConfirmDialog, ToastContainer],
+  imports: [CommonModule, RouterModule, Navbar, FormsModule, ConfirmDialog],
   templateUrl: './discipline.html',
   styleUrl: './discipline.scss',
 })
