@@ -10,6 +10,7 @@ import { AiTraderService, AccountInfo, OpenPosition } from '../../core/services/
 import { TradeService } from '../../core/services/trade.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
 import { SocketService, PriceEngineLogEvent, AiReasoningEvent, ThinkingStep } from '../../core/services/socket.service';
+import { ToastService } from '../../core/services/toast.service';
 import { Subscription } from 'rxjs';
 
 interface TraderSettings {
@@ -124,6 +125,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   private tradeLogRefreshTimer: any = null;
 
   constructor(
+    private toastService: ToastService,
     private authService: AuthService,
     private agentService: AgentService,
     private aiTraderService: AiTraderService,
@@ -307,8 +309,15 @@ export class AutoTraderUi implements OnInit, OnDestroy {
         if (response.data.status === 'CLOSED') {
           const logEntry = this.tradeLog.find(l => l.positionId === positionId);
           if (logEntry) logEntry.status = 'closed';
+          this.toastService.success('Position closed.', { title: 'Closed' });
           this.loadOpenPositions();
+        } else {
+          this.toastService.error(`Could not close the position: ${response.data.reason || 'unknown reason'}`, { title: 'Close failed' });
         }
+      },
+      error: (err) => {
+        this.toastService.error(`Could not close the position: ${err?.error?.error?.message || err?.message || 'Unknown error'}`, { title: 'Close failed' });
+        this.cdr.detectChanges();
       },
     });
   }
@@ -488,7 +497,19 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       // best-effort
     }
     // Also clear the server-persisted history so it doesn't come back on reload.
-    this.aiTraderService.clearEngineLogs().subscribe({ next: () => {}, error: () => {} });
+    this.aiTraderService.clearEngineLogs().subscribe({
+      next: () => {
+        this.toastService.success('Engine logs cleared (local + server).', { title: 'Logs cleared' });
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.toastService.error(
+          `Local logs cleared, but the server copy could not be deleted: ${err?.error?.error?.message || err?.message || 'unknown error'}`,
+          { title: 'Server clear failed' }
+        );
+        this.cdr.detectChanges();
+      },
+    });
     this.cdr.detectChanges();
   }
 
@@ -523,9 +544,16 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     this.selectedReasoning = null;
     this.showReasoningDetail = false;
     this.agentService.clearAiReasoning().subscribe({
-      next: () => this.cdr.detectChanges(),
+      next: () => {
+        this.toastService.success('AI reasoning logs cleared.', { title: 'Logs cleared' });
+        this.cdr.detectChanges();
+      },
       error: (err) => {
         console.warn('[AutoTrader] Failed to clear AI reasoning logs:', err);
+        this.toastService.error(
+          `Could not clear AI reasoning logs: ${err?.error?.error?.message || err?.message || 'unknown error'}`,
+          { title: 'Clear failed' }
+        );
         this.cdr.detectChanges();
       }
     });

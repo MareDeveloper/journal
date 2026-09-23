@@ -208,7 +208,7 @@ export class Discipline implements OnInit {
       },
       error: (err) => {
         console.error('[Discipline] Failed to load trading plan:', err);
-        this.toastService.error('Failed to load trading plan. Please refresh the page.');
+        this.toastService.error('Please refresh the page and try again.', { title: 'Could not load the trading plan' });
       },
     });
   }
@@ -229,7 +229,12 @@ export class Discipline implements OnInit {
         error: (err) => {
           console.error('[Discipline] Auto-save failed:', err);
           this.isSaving = false;
-          this.toastService.error('Auto-save failed. Your changes may not have been saved.');
+          // Auto-save je pozadinski (svaka sitna izmena), pa je USPEH tih — ali greška
+          // MORA biti glasna, jer korisnik misli da je promena sačuvana.
+          this.toastService.error(
+            err?.error?.error?.message || err?.error?.message || err?.message || 'Your changes may not have been saved.',
+            { title: 'Auto-save failed' }
+          );
         },
       });
     });
@@ -254,7 +259,7 @@ export class Discipline implements OnInit {
 
     // Ne dozvoli uključivanje na inaktivnoj strategiji
     if (checked && strategy.active === false) {
-      this.toastService.error('Activate the strategy first before enabling auto-trade.');
+      this.toastService.error('Activate the strategy first before enabling auto-trade.', { title: 'Auto-trade not enabled' });
       event.target.checked = false;
       return;
     }
@@ -310,7 +315,7 @@ export class Discipline implements OnInit {
     if (!name) return;
     // Avoid duplicates
     if (this.plan.tags.some(t => t.name.toLowerCase() === name.toLowerCase())) {
-      this.toastService.error('Tag already exists');
+      this.toastService.error('That tag already exists.', { title: 'Duplicate tag' });
       return;
     }
     this.plan.tags.push({ id: crypto.randomUUID(), name });
@@ -562,7 +567,10 @@ export class Discipline implements OnInit {
         this.closeStrategyForm();
         this.cdr.detectChanges();
         this.autoSave();
-        this.toastService.success(this.editingStrategy ? 'Strategy updated successfully!' : 'Strategy added successfully!');
+        this.toastService.success(
+          this.editingStrategy ? 'Your strategy has been updated.' : 'Your strategy has been added.',
+          { title: this.editingStrategy ? 'Strategy updated' : 'Strategy added' }
+        );
       } catch (e) {
         console.error('[Discipline] Error saving strategy:', e);
         this.isUploading = false;
@@ -705,7 +713,7 @@ export class Discipline implements OnInit {
       this.plan.strategies.splice(index, 1);
       this.checkAutoTradeEnabled(); // Refresh after deletion
       this.autoSave();
-      this.toastService.success(`Strategy "${strategy.title}" deleted successfully.`);
+      this.toastService.success(`"${strategy.title}" has been deleted.`, { title: 'Strategy deleted' });
     };
   }
 
@@ -790,6 +798,7 @@ export class Discipline implements OnInit {
         this.analysisResult = result;
         this.showAnalysis = true;
         this.isAnalyzing = false;
+        this.toastService.success('Plan analysis complete.', { title: 'Analyzed' });
         this.cdr.detectChanges();
       },
       error: (err) => {
@@ -806,6 +815,7 @@ export class Discipline implements OnInit {
         };
         this.showAnalysis = true;
         this.isAnalyzing = false;
+        this.toastService.error(`AI analysis failed: ${errorMsg}`, { title: 'Analysis failed' });
         this.cdr.detectChanges();
       },
     });

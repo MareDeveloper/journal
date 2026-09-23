@@ -4,6 +4,7 @@ import { RouterModule, ActivatedRoute } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { TradeService } from '../../../core/services/trade.service';
 import { AgentService } from '../../../core/services/agent.service';
+import { ToastService } from '../../../core/services/toast.service';
 import { Navbar } from '../../navbar/navbar';
 import { Trade } from '../../../core/models/trade.model';
 import { TitleizePipe } from '../../../core/pipes/titleize.pipe';
@@ -92,6 +93,7 @@ export class TradeDetail implements OnInit, OnDestroy {
   bcdUri = environment.strapiUrl;
 
   constructor(
+    private toastService: ToastService,
     private route: ActivatedRoute,
     public tradeService: TradeService,
     private agentService: AgentService,
@@ -340,7 +342,10 @@ export class TradeDetail implements OnInit, OnDestroy {
         error: (err) => {
           console.error('Error removing screenshot:', err);
           this.uploading = false;
-          alert('Failed to remove screenshot.');
+          this.toastService.error(
+            err?.error?.error?.message || err?.message || 'Failed to remove the screenshot.',
+            { title: 'Remove failed' }
+          );
         }
       });
     } else {
@@ -366,7 +371,10 @@ export class TradeDetail implements OnInit, OnDestroy {
         error: (err) => {
           console.error('Error removing screenshot:', err);
           this.uploading = false;
-          alert('Failed to remove screenshot.');
+          this.toastService.error(
+            err?.error?.error?.message || err?.message || 'Failed to remove the screenshot.',
+            { title: 'Remove failed' }
+          );
         }
       });
     }
@@ -379,7 +387,10 @@ export class TradeDetail implements OnInit, OnDestroy {
       const maxSize = 2 * 1024 * 1024; // 2 MB u bajtovima
       for (let i = 0; i < files.length; i++) {
         if (files[i].size > maxSize) {
-          alert(`File "${files[i].name}" exceeds the 2 MB size limit. Please select a smaller file.`);
+          this.toastService.error(
+            `File "${files[i].name}" is larger than 2 MB. Please select a smaller file.`,
+            { title: 'File too large' }
+          );
           this.selectedFiles = null;
           event.target.value = ''; // resetuje input
           return;
@@ -446,7 +457,13 @@ export class TradeDetail implements OnInit, OnDestroy {
         this.tradeSubject.next({ ...this.tradeData });
         this.cdr.detectChanges();
       },
-      error: (err) => console.error('Greška pri čuvanju emocije:', err)
+      error: (err) => {
+        console.error('Greška pri čuvanju emocije:', err);
+        this.toastService.error(
+          err?.error?.error?.message || err?.message || 'Could not save the emotion.',
+          { title: 'Save failed' }
+        );
+      },
     });
   }
 
@@ -465,7 +482,13 @@ export class TradeDetail implements OnInit, OnDestroy {
         this.tradeSubject.next({ ...this.tradeData });
         this.cdr.detectChanges();
       },
-      error: (err) => console.error('Greška pri čuvanju beleški:', err)
+      error: (err) => {
+        console.error('Greška pri čuvanju beleški:', err);
+        this.toastService.error(
+          err?.error?.error?.message || err?.message || 'Could not save your notes.',
+          { title: 'Save failed' }
+        );
+      },
     });
   }
 
@@ -576,7 +599,13 @@ export class TradeDetail implements OnInit, OnDestroy {
         this.tradeSubject.next({ ...this.tradeData });
         this.cdr.detectChanges();
       },
-      error: (err) => console.error('Greška pri čuvanju tagova:', err)
+      error: (err) => {
+        console.error('Greška pri čuvanju tagova:', err);
+        this.toastService.error(
+          err?.error?.error?.message || err?.message || 'Could not save the tags.',
+          { title: 'Save failed' }
+        );
+      },
     });
   }
 
@@ -615,10 +644,15 @@ export class TradeDetail implements OnInit, OnDestroy {
         this.toggleTag(newTag);
         this.newTagName = '';
         this.creatingTag = false;
+        this.toastService.success(`Tag "${newTag.name || name}" created.`, { title: 'Tag created' });
       },
       error: (err) => {
         console.error('Greška pri kreiranju taga:', err);
         this.creatingTag = false;
+        this.toastService.error(
+          err?.error?.error?.message || err?.message || 'Could not create the tag.',
+          { title: 'Create failed' }
+        );
       }
     });
   }
@@ -687,7 +721,13 @@ ${tradeDetails}`;
               this.tradeData = { ...this.tradeData, ai_review: this.aiReviewResult };
               this.tradeSubject.next({ ...this.tradeData });
             },
-            error: (err) => console.error('Error saving AI review to backend:', err)
+            error: (err) => {
+              console.error('Error saving AI review to backend:', err);
+              this.toastService.error(
+                'The AI review was generated but could not be saved to the journal.',
+                { title: 'Not saved' }
+              );
+            }
           });
         }
         this.cdr.detectChanges();
@@ -696,6 +736,10 @@ ${tradeDetails}`;
         console.error('Error during AI analysis via backend:', err);
         this.aiReviewResult = 'Failed to generate AI review. Please ensure your API key is configured in Settings and try again.';
         this.analyzing = false;
+        this.toastService.error(
+          err?.error?.error?.message || err?.message || 'Failed to generate the AI review. Check your API key in Settings.',
+          { title: 'Analysis failed' }
+        );
         this.cdr.detectChanges();
       }
     });

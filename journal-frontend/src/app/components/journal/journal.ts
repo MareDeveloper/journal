@@ -3,6 +3,7 @@ import { CommonModule } from '@angular/common';
 import { RouterModule } from '@angular/router';
 import { Subscription } from 'rxjs';
 import { TradeService } from '../../core/services/trade.service';
+import { ToastService } from '../../core/services/toast.service';
 import { AgentService } from '../../core/services/agent.service';
 import { AuthService } from '../../core/services/auth.service';
 import { Trade } from '../../core/models/trade.model';
@@ -60,6 +61,7 @@ export class Journal implements OnInit, OnDestroy {
   aiAnalysisResult: string = '';
 
   constructor(
+    private toastService: ToastService,
     public tradeService: TradeService,
     private agentService: AgentService,
     private authService: AuthService,
@@ -358,9 +360,13 @@ ${tradeSummaries}`;
         this.aiAnalyzing = false;
         this.cdr.detectChanges();
       },
-      error: () => {
+      error: (err) => {
         this.aiAnalysisResult = 'Failed to analyze trades. Please ensure your API key is configured in Settings and try again.';
         this.aiAnalyzing = false;
+        this.toastService.error(
+          err?.error?.error?.message || err?.message || 'Could not analyze trades. Check your API key in Settings.',
+          { title: 'Analysis failed' }
+        );
         this.cdr.detectChanges();
       }
     });

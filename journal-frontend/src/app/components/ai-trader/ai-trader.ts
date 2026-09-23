@@ -11,6 +11,7 @@ import { TradeService } from '../../core/services/trade.service';
 import { AiTraderAlertService } from '../../core/services/ai-trader-alert.service';
 import { MonitorAlert, AiMonitorService } from '../../core/services/ai-monitor.service';
 import { SocketService, PriceEngineLogEvent, AiReasoningEvent, ThinkingStep } from '../../core/services/socket.service';
+import { ToastService } from '../../core/services/toast.service';
 import { Subscription } from 'rxjs';
 
 /**
@@ -253,6 +254,7 @@ export class AiTrader implements OnInit, OnDestroy {
   private tradeLogRefreshTimer: any = null;
 
   constructor(
+    private toastService: ToastService,
     private authService: AuthService,
     private agentService: AgentService,
     private aiTraderService: AiTraderService,
@@ -459,6 +461,7 @@ export class AiTrader implements OnInit, OnDestroy {
     this.authService.updateProfile(updateData).subscribe({
       next: () => {
         this.settingsChanged = false;
+        this.toastService.success('Settings saved.', { title: 'Saved' });
         // Reload account info if environment changed
         this.loadAccountInfo();
         this.loadOpenPositions();
@@ -466,6 +469,10 @@ export class AiTrader implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.errorMessage = 'Failed to save settings';
+        this.toastService.error(
+          err?.error?.error?.message || err?.error?.message || 'Could not save settings.',
+          { title: 'Save failed' }
+        );
       },
     });
   }
@@ -903,6 +910,11 @@ export class AiTrader implements OnInit, OnDestroy {
           });
           this.todayTradeCount++;
 
+          this.toastService.success(
+            `${this.suggestedTrade?.direction} ${this.suggestedTrade?.pair} executed.`,
+            { title: 'Trade executed' }
+          );
+
           // Clear suggested trade
           this.suggestedTrade = null;
 
@@ -913,16 +925,19 @@ export class AiTrader implements OnInit, OnDestroy {
             success: false,
             message: `❌ Trade rejected: ${result.reason || 'Unknown error'}`,
           };
+          this.toastService.error(`Trade rejected: ${result.reason || 'Unknown error'}`, { title: 'Not executed' });
         }
 
         this.cdr.detectChanges();
       },
       error: (err) => {
         this.executing = false;
+        const msg = err.error?.error?.message || err.message || 'Unknown error';
         this.executionResult = {
           success: false,
-          message: `❌ Failed to execute trade: ${err.error?.error?.message || err.message || 'Unknown error'}`,
+          message: `❌ Failed to execute trade: ${msg}`,
         };
+        this.toastService.error(`Failed to execute trade: ${msg}`, { title: 'Execution failed' });
         this.cdr.detectChanges();
       },
     });
@@ -964,8 +979,21 @@ export class AiTrader implements OnInit, OnDestroy {
           // Update log
           const logEntry = this.tradeLog.find(l => l.positionId === positionId);
           if (logEntry) logEntry.status = 'closed';
+          this.toastService.success('Position closed.', { title: 'Closed' });
           this.loadOpenPositions();
+        } else {
+          this.toastService.error(
+            `Could not close the position: ${response.data.reason || 'unknown reason'}`,
+            { title: 'Close failed' }
+          );
         }
+      },
+      error: (err) => {
+        this.toastService.error(
+          `Could not close the position: ${err.error?.error?.message || err.message || 'Unknown error'}`,
+          { title: 'Close failed' }
+        );
+        this.cdr.detectChanges();
       },
     });
   }
@@ -1308,7 +1336,21 @@ export class AiTrader implements OnInit, OnDestroy {
       // best-effort
     }
     // Also clear the server-persisted history so it doesn't come back on reload.
-    this.aiTraderService.clearEngineLogs().subscribe({ next: () => {}, error: () => {} });
+    this.aiTraderService.clearEngineLogs().subscribe({
+      next: () => {
+        this.toastService.success('Engine logs cleared (local + server).', { title: 'Logs cleared' });
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        // Local logs are gone, but the server copy could not be deleted — tell the user,
+        // otherwise the history silently reappears on reload.
+        this.toastService.error(
+          `Local logs cleared, but the server copy could not be deleted: ${err?.error?.error?.message || err?.message || 'unknown error'}`,
+          { title: 'Server clear failed' }
+        );
+        this.cdr.detectChanges();
+      },
+    });
     this.cdr.detectChanges();
   }
 
@@ -1361,10 +1403,15 @@ export class AiTrader implements OnInit, OnDestroy {
     this.showReasoningDetail = false;
     this.agentService.clearAiReasoning().subscribe({
       next: () => {
+        this.toastService.success('AI reasoning logs cleared.', { title: 'Logs cleared' });
         this.cdr.detectChanges();
       },
       error: (err) => {
         console.warn('[AiTrader] Failed to clear AI reasoning logs:', err);
+        this.toastService.error(
+          `Could not clear AI reasoning logs: ${err?.error?.error?.message || err?.message || 'unknown error'}`,
+          { title: 'Clear failed' }
+        );
         this.cdr.detectChanges();
       }
     });

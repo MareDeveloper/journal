@@ -8,6 +8,7 @@ import { ThemeService, ThemeMode } from '../../core/services/theme.service';
 import { AiMonitorService, MonitorSettings } from '../../core/services/ai-monitor.service';
 import { AiTraderService, AvailablePair } from '../../core/services/ai-trader.service';
 import { Subject, debounceTime, distinctUntilChanged } from 'rxjs';
+import { ToastService } from '../../core/services/toast.service';
 
 @Component({
   selector: 'app-settings',
@@ -118,6 +119,7 @@ export class Settings implements OnInit {
   usersTotalPages: number = 1;
 
   constructor(
+    private toastService: ToastService,
     private authService: AuthService,
     private themeService: ThemeService,
     private aiMonitorService: AiMonitorService,
@@ -506,6 +508,7 @@ export class Settings implements OnInit {
     this.authService.updateProfile(updateData).subscribe({
       next: () => {
         this.saveStatus = 'success';
+        this.toastService.success('Your settings have been saved.', { title: 'Saved' });
         
         // Update hasApiKey if we sent an API key
         if (this.ai_api_key) {
@@ -530,8 +533,9 @@ export class Settings implements OnInit {
           this.cdr.detectChanges();
         }, 3000);
       },
-      error: () => {
+      error: (err) => {
         this.saveStatus = 'error';
+        this.toastService.error(this.describeSaveError(err, 'Could not save settings.'), { title: 'Save failed' });
         this.cdr.detectChanges();
         setTimeout(() => {
           this.saveStatus = '';
@@ -539,6 +543,18 @@ export class Settings implements OnInit {
         }, 3000);
       }
     });
+  }
+
+  /**
+   * Build a readable error message for a failed save (HTTP error body or fallback).
+   */
+  private describeSaveError(err: any, fallback: string): string {
+    const serverMessage =
+      err?.error?.error?.message ||
+      err?.error?.message ||
+      err?.message;
+    if (!serverMessage || typeof serverMessage !== 'string') return fallback;
+    return serverMessage.length > 220 ? serverMessage.slice(0, 220) + '…' : serverMessage;
   }
 
   /**
@@ -588,13 +604,15 @@ export class Settings implements OnInit {
         this.authService.updateProfile(updateData).subscribe({
           next: () => {
             this.saveTradingStatus = 'success';
+            this.toastService.success('Trading settings have been saved.', { title: 'Saved' });
             setTimeout(() => {
               this.saveTradingStatus = '';
               this.cdr.detectChanges();
             }, 3000);
           },
-          error: () => {
+          error: (err) => {
             this.saveTradingStatus = 'error';
+            this.toastService.error(this.describeSaveError(err, 'Could not save trading settings.'), { title: 'Save failed' });
             this.cdr.detectChanges();
             setTimeout(() => {
               this.saveTradingStatus = '';
@@ -603,8 +621,9 @@ export class Settings implements OnInit {
           }
         });
       },
-      error: () => {
+      error: (err) => {
         this.saveTradingStatus = 'error';
+        this.toastService.error(this.describeSaveError(err, 'Could not save trading settings.'), { title: 'Save failed' });
         this.cdr.detectChanges();
         setTimeout(() => {
           this.saveTradingStatus = '';
@@ -663,12 +682,14 @@ export class Settings implements OnInit {
     this.authService.toggleAutoExecute(user.id, allow).subscribe({
       next: (response) => {
         this.autoExecuteUserIds = response.allowedUsers || [];
+        this.toastService.success(`${user.username}: auto-execute ${allow ? 'enabled' : 'disabled'}.`);
         this.cdr.detectChanges();
       },
       error: (err) => {
         // Revert the checkbox
         event.target.checked = !allow;
         this.usersError = 'Failed to update: ' + (err.message || 'Unknown error');
+        this.toastService.error(this.describeSaveError(err, 'Could not update this permission.'), { title: 'Update failed' });
         this.cdr.detectChanges();
       }
     });
@@ -685,12 +706,14 @@ export class Settings implements OnInit {
     this.authService.toggleAiTraderAccess(user.id, allow).subscribe({
       next: (response) => {
         this.aiTraderAccessUserIds = response.accessUsers || [];
+        this.toastService.success(`${user.username}: AI Trader access ${allow ? 'granted' : 'revoked'}.`);
         this.cdr.detectChanges();
       },
       error: (err) => {
         // Revert the checkbox
         event.target.checked = !allow;
         this.usersError = 'Failed to update: ' + (err.message || 'Unknown error');
+        this.toastService.error(this.describeSaveError(err, 'Could not update this permission.'), { title: 'Update failed' });
         this.cdr.detectChanges();
       }
     });
@@ -707,12 +730,14 @@ export class Settings implements OnInit {
     this.authService.toggleAutoTradeAccess(user.id, allow).subscribe({
       next: (response) => {
         this.autoTradeAccessUserIds = response.autoTradeUsers || [];
+        this.toastService.success(`${user.username}: Auto-Trade access ${allow ? 'granted' : 'revoked'}.`);
         this.cdr.detectChanges();
       },
       error: (err) => {
         // Revert the checkbox
         event.target.checked = !allow;
         this.usersError = 'Failed to update: ' + (err.message || 'Unknown error');
+        this.toastService.error(this.describeSaveError(err, 'Could not update this permission.'), { title: 'Update failed' });
         this.cdr.detectChanges();
       }
     });
