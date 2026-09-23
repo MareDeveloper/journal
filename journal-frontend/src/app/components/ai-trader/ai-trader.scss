@@ -198,6 +198,87 @@
     text-align: center;
   }
 
+  /* Dnevni rezime odbijanja — koji sloj (node/LLM) i zašto odbija setup-e */
+  .reject-summary {
+    border-bottom: 1px solid var(--border-color, #334155);
+    background: rgba(148, 163, 184, 0.06);
+    padding: 0.6rem 0.75rem;
+  }
+
+  .reject-summary-title {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--text-secondary, #94a3b8);
+    margin-bottom: 0.4rem;
+
+    i {
+      font-size: 0.7rem;
+      color: var(--warning-color, #f59e0b);
+    }
+  }
+
+  .reject-summary-hint {
+    font-weight: 500;
+    text-transform: none;
+    opacity: 0.75;
+  }
+
+  .reject-summary-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .reject-summary-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.74rem;
+  }
+
+  .reject-cat {
+    color: var(--text-primary, #e2e8f0);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .reject-counts {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    flex-shrink: 0;
+  }
+
+  .reject-chip {
+    padding: 0.1rem 0.4rem;
+    border-radius: 4px;
+    font-size: 0.68rem;
+    font-weight: 700;
+  }
+
+  .reject-chip-node {
+    background: rgba(239, 68, 68, 0.15);
+    color: #ef4444;
+  }
+
+  .reject-chip-llm {
+    background: rgba(139, 92, 246, 0.15);
+    color: #8b5cf6;
+  }
+
+  .reject-total {
+    font-weight: 700;
+    color: var(--text-secondary, #94a3b8);
+    min-width: 2.2rem;
+    text-align: right;
+  }
+
   .engine-log-body {
     border-top: 1px solid var(--border-color, #334155);
     max-height: 300px;
