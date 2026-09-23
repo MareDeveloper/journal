@@ -148,12 +148,14 @@
                         </div>
                         <!-- Trade-quality gates (opt-in) -->
                         <div class="card-gates"
-                             *ngIf="strategy.enforceTargetRR || strategy.trendFollowingOnly || strategy.requireConfirmationCandle || strategy.avoidRangingMarket">
+                             *ngIf="strategy.enforceTargetRR || (strategy.trendMode && strategy.trendMode !== 'off') || strategy.requireConfirmationCandle || strategy.avoidRangingMarket">
                             <span class="gate-badge" *ngIf="strategy.enforceTargetRR" title="Rejects trades below the minimum Risk:Reward">
                                 <i class="fa-solid fa-scale-balanced"></i> RR guard
                             </span>
-                            <span class="gate-badge" *ngIf="strategy.trendFollowingOnly" title="No counter-trend entries">
-                                <i class="fa-solid fa-arrow-trend-up"></i> Trend-only
+                            <span class="gate-badge" *ngIf="strategy.trendMode && strategy.trendMode !== 'off'"
+                                  [title]="strategy.trendMode === 'strict' ? 'Requires an explicitly aligned trading-timeframe trend (neutral is rejected)' : 'Rejects entries against the trading-timeframe trend'">
+                                <i class="fa-solid fa-arrow-trend-up"></i>
+                                {{ strategy.trendMode === 'strict' ? 'Trend: strict' : 'Trend: soft' }}
                             </span>
                             <span class="gate-badge" *ngIf="strategy.requireConfirmationCandle" title="Waits for a confirmation candle">
                                 <i class="fa-solid fa-check-double"></i> Confirm
@@ -417,13 +419,16 @@
                 </div>
 
                 <div class="form-group">
-                    <label class="checkbox-label">
-                        <input type="checkbox" [(ngModel)]="strategyFormTrendOnly" id="trend-only-toggle">
-                        <span class="checkbox-custom"></span>
-                        <span>Trend-following only (no counter-trend)</span>
-                    </label>
+                    <label>Trend-following strength (trading timeframe)</label>
+                    <select [(ngModel)]="strategyFormTrendMode" id="trend-mode-select" class="select-input">
+                        <option value="soft">Soft — reject only when the trading-timeframe trend is against (neutral passes) · recommended</option>
+                        <option value="strict">Strict — require the trading-timeframe trend to be explicitly aligned (neutral is rejected)</option>
+                        <option value="off">Off — trend never rejects (affects confidence only)</option>
+                    </select>
                     <p class="text-hint">
-                        When enabled, entries are rejected if the primary or higher-timeframe trend is against the trade direction.
+                        The trend of the timeframe you trade is the only one that can block an entry.
+                        The higher timeframe is used for zone placement context and can only lower the confidence —
+                        it never blocks a trade. (RR guard, confirmation candle and range filter are separate switches below.)
                     </p>
                 </div>
 

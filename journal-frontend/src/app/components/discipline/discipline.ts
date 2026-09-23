@@ -81,7 +81,8 @@ export class Discipline implements OnInit {
 
   // Trade-quality gates (per-strategy, opt-in)
   strategyFormEnforceRR: boolean = false;
-  strategyFormTrendOnly: boolean = false;
+  /** Trend-following strength: 'strict' | 'soft' | 'off' (default 'soft'). */
+  strategyFormTrendMode: 'strict' | 'soft' | 'off' = 'soft';
   strategyFormConfirmation: boolean = false;
   strategyFormAvoidRange: boolean = false;
 
@@ -382,7 +383,10 @@ export class Discipline implements OnInit {
     this.strategyFormTimeframe = strategy.timeframe || '15m';
     this.strategyFormAutoUpdate = strategy.autoUpdateZones || false;
     this.strategyFormEnforceRR = strategy.enforceTargetRR || false;
-    this.strategyFormTrendOnly = strategy.trendFollowingOnly || false;
+    // Legacy zapisi imaju samo `trendFollowingOnly` (bez trendMode); novi default je
+    // 'soft' (neutral prolazi), a `trendFollowingOnly: true` je tada tražio strogo.
+    this.strategyFormTrendMode = strategy.trendMode
+      || (strategy.trendFollowingOnly === true ? 'soft' : 'off');
     this.strategyFormConfirmation = strategy.requireConfirmationCandle || false;
     this.strategyFormAvoidRange = strategy.avoidRangingMarket || false;
     this.strategyFormInactiveSessions = strategy.inactiveSessions ? [...strategy.inactiveSessions] : [];
@@ -405,7 +409,7 @@ export class Discipline implements OnInit {
     this.strategyFormPairInput = '';
     this.strategyFormAutoUpdate = false;
     this.strategyFormEnforceRR = false;
-    this.strategyFormTrendOnly = false;
+    this.strategyFormTrendMode = 'soft';
     this.strategyFormConfirmation = false;
     this.strategyFormAvoidRange = false;
     this.strategyFormInactiveSessions = [];
@@ -522,7 +526,8 @@ export class Discipline implements OnInit {
               autoUpdateZones: this.strategyFormAutoUpdate || undefined,
               autoTradeEnabled: this.editingStrategy!.autoTradeEnabled || undefined,
               enforceTargetRR: this.strategyFormEnforceRR || undefined,
-              trendFollowingOnly: this.strategyFormTrendOnly || undefined,
+              trendMode: this.strategyFormTrendMode || 'soft',
+              trendFollowingOnly: undefined, // legacy polje — zamenjeno sa trendMode
               requireConfirmationCandle: this.strategyFormConfirmation || undefined,
               avoidRangingMarket: this.strategyFormAvoidRange || undefined,
               inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
@@ -546,7 +551,8 @@ export class Discipline implements OnInit {
             autoUpdateZones: this.strategyFormAutoUpdate || undefined,
             autoTradeEnabled: false, // New strategies start without auto-trade
             enforceTargetRR: this.strategyFormEnforceRR || undefined,
-            trendFollowingOnly: this.strategyFormTrendOnly || undefined,
+            trendMode: this.strategyFormTrendMode || 'soft',
+            trendFollowingOnly: undefined, // legacy polje — zamenjeno sa trendMode
             requireConfirmationCandle: this.strategyFormConfirmation || undefined,
             avoidRangingMarket: this.strategyFormAvoidRange || undefined,
             inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
