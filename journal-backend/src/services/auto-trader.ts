@@ -18,6 +18,7 @@ import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
 import { nodeDecisionFunnel } from './node-decision';
+import type { TrendMode } from './node-decision';
 import { isStrategyInactiveBySession } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
@@ -45,6 +46,14 @@ export interface AutoTradeConfig {
   /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
   enforceTargetRR?: boolean;
   /** Per-strategy: trend-following only — odbij counter-trend ulaze. */
+  /**
+   * Koliko strogo se primenjuje trend-following (trading timeframe).
+   * 'strict' | 'soft' | 'off' — vidi `TrendMode` u node-decision.ts.
+   */
+  trendMode?: TrendMode;
+  /**
+   * @deprecated Koristi `trendMode`. `true` bez `trendMode` = 'soft'.
+   */
   trendFollowingOnly?: boolean;
   /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
   requireConfirmationCandle?: boolean;
@@ -924,6 +933,7 @@ export class AutoTrader {
       pendingChecklistCount: pendingChecklist,
       // Per-strategy trade-quality gates (opt-in)
       enforceTargetRR: config.enforceTargetRR === true,
+      trendMode: config.trendMode,
       trendFollowingOnly: config.trendFollowingOnly === true,
       requireConfirmationCandle: config.requireConfirmationCandle === true,
       avoidRangingMarket: config.avoidRangingMarket === true,
@@ -943,6 +953,9 @@ export class AutoTrader {
       status:
         nodeFunnel.classification === 'reject' ? 'node_rejected' :
         nodeFunnel.classification === 'accept' ? 'node_accepted' : 'node_gray_zone',
+      // Dijagnostika: mašinski čitljiva kategorija (dnevni rezime u UI)
+      rejectCategory: nodeFunnel.rejectCategory,
+      rejectSource: nodeFunnel.classification === 'reject' ? 'node' : null,
       pair: config.pair,
       timeframe: config.timeframe,
       message: `[Auto] Node ${nodeFunnel.classification === 'reject' ? 'rejected' : nodeFunnel.classification === 'accept' ? 'accepted' : 'gray zone'} \
@@ -972,6 +985,8 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         direction: matchedZone.direction,
         confidence: 0,
         reasoning: `[Node decision] ${nodeFunnel.reason}`,
+        rejectCategory: nodeFunnel.rejectCategory,
+        rejectSource: 'node',
         timestamp: Date.now(),
       });
       return;
@@ -1013,48 +1028,15 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       llmResult = await this.callLLMForConfirmation(config, lastCandle, zones, marketCtx, state);
       llmCalled = true;
 
-      // Node PONOVO proverava hard filtere posle LLM-a — LLM-ov approve je samo dozvola.
-      // Ako je LLM rekao setupValid=false → odbaci (LLM je filter).
-      // ⚠️ MORA nositi ISTE gate-ove kao prvi funnel poziv — bez njih bi trade-quality
-      // gate-ovi (RR minimum, trend-only, confirmation candle, no-ranging) bili
-      // zaobiđeni u ovoj drugoj liniji odbrane.
-      const nodeRecheck = nodeDecisionFunnel({
-        direction: matchedZone.direction as 'BUY' | 'SELL',
-        entryPrice: nodeEntryPrice,
-        atr: nodeAtr,
-        zoneStrength: (matchedZone as any).strength || 'moderate',
-        primaryTrend: marketCtx?.trend,
-        higherTrend: marketCtx?.higherTimeframeTrend?.trend,
-        targetRR: config.riskRewardRatio || 2.0,
-        lastCandle,
-        tradingStyle: config.style,
-        marketCtx: marketCtx || undefined,
-        pendingChecklistCount: pendingChecklist,
-        // Per-strategy trade-quality gates (opt-in) — parity with the first call.
-        enforceTargetRR: config.enforceTargetRR === true,
-        trendFollowingOnly: config.trendFollowingOnly === true,
-        requireConfirmationCandle: config.requireConfirmationCandle === true,
-        avoidRangingMarket: config.avoidRangingMarket === true,
-        prevCandle,
-      });
-      // Ako je setup posle LLM-a pao na hard filterima (npr. SL van stil-capa),
-      // ignorišemo LLM-ov approve — node je poslednja reč.
-      if (llmResult.setupValid && nodeRecheck.classification === 'reject') {
-        this.strapi.log.warn(
-          `[AutoTrader] 🔍 Node re-check after LLM REJECTED ${config.pair}: ${nodeRecheck.reason} — overriding LLM approve.`
-        );
-        // Emituj node override frontendu — trejder vidi da je node presudio posle LLM-a.
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'node_override_reject',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] Node override after LLM: ${nodeRecheck.reason}`,
-          timestamp: Date.now(),
-        });
-        llmResult = { ...llmResult, setupValid: false, reasoning: `[Node override] ${nodeRecheck.reason}` };
-      }
+      // NEMA node re-check-a posle LLM-a (uklonjen namerno).
+      //
+      // Node funnel se izvršava JEDNOM, PRE LLM-a, i tada su provereni SVI hard filteri
+      // (SL cap, RR, trend, confirmation candle, ranging). Posle LLM-a se ulazi ne
+      // menjaju (LLM se poziva unutar istog candle-a), pa je deterministički re-check
+      // davao isti rezultat — samo je pravio zabunu i ``node_override_reject`` šum.
+      // SL/TP i sizing se ionako ponovo izračunavaju u executeTrade(), a pre ordera i
+      // dalje stoje dnevni limit, otvorena pozicija, spread breaker, market hours i balans.
+
       // Sve što je node odlučio (smer, cene) NIKAD ne dolazi od LLM-a:
       // smer uvek preuzimamo od matchedZone (LLM ga ne bira), a SL/TP node
       // ponovo izračunava u executeTrade.
@@ -1088,6 +1070,9 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         direction: llmResult.direction,
         confidence: llmResult.confidence,
         reasoning: llmResult.reasoning,
+        // Dijagnostika: LLM je bio poslednji filter (kategorija 'llm')
+        rejectSource: 'llm',
+        rejectCategory: 'llm_rejected',
         timestamp: Date.now(),
       });
       return;
@@ -1567,12 +1552,10 @@ IMPORTANT — YOUR ROLE:
 - You do NOT set prices, you do NOT set SL/TP, and you do NOT pick direction.
 - You ONLY decide: APPROVE or REJECT this setup. Your "approve" is the system's permission, never a final decision.
 
-1. ✅ / ❌ TREND ALIGNMENT — HARD REQUIREMENT
-   - Is the primary timeframe trend aligned with the direction shown below?
-   - Is the higher timeframe trend aligned? (If higher TF data is available)
-   - REJECT if BOTH primary AND higher TF are against the direction below.
-   - If primary is aligned but higher TF is neutral → APPROVE (neutral is not against).
-   - If primary is aligned and higher TF is also aligned → STRONG APPROVE.
+1. ✅ / ❌ TREND — RESOLVED BY THE SYSTEM, NOT BY YOU
+   - The trend for the trading timeframe has ALREADY been validated. You must not re-evaluate it.
+   - Do NOT reject a setup for trend reasons (see the TREND section below for the given values).
+   - The higher timeframe trend is context for zone placement only and must never block an entry.
 
 2. ✅ / ❌ RISK:REWARD — HARD REQUIREMENT
    - Reject if projected RR < 1:1
@@ -1591,6 +1574,18 @@ The strategy description above AND the pre-trade checklist in the setup data are
 - If the setup fails even ONE listed requirement (e.g. wrong candle pattern, missing confirmation candle, RR below the stated minimum, wrong trend context), you MUST set setupValid=false.
 - Do NOT approve a setup that fails a listed rule just because the zone or trend looks good. One failed item = REJECT.
 - In "reasoning", explicitly name which requirements PASSED and which FAILED.
+- ⚠️ USE ONLY THE ITEMS YOU WERE GIVEN. Do NOT invent, infer or extrapolate additional rules from the
+  strategy description (for example, do NOT add a "do not trade against the trend" rule). If a
+  requirement is not literally written in the strategy description or the checklist items, it does
+  not exist and must not be used to reject.
+
+## TREND — DECIDED BY THE SYSTEM (DO NOT RE-EVALUATE, DO NOT REJECT ON TREND)
+The system has ALREADY resolved the trend for the TRADING timeframe (${config.timeframe}):
+- Trading timeframe trend: ${(marketCtx?.trend || 'unknown').toUpperCase()}   ← the ONLY trend that matters
+- Higher timeframe trend (${marketCtx?.higherTimeframeTrend?.timeframe || 'n/a'}): ${(marketCtx?.higherTimeframeTrend?.trend || 'n/a').toUpperCase()}   ← zone/context information ONLY
+You must NOT recompute the trend, must NOT reinterpret it from EMA numbers, and must NOT reject a
+setup because of trend direction. The higher timeframe trend must NEVER override the trading
+timeframe — it exists only so you can judge WHERE zones live.
 ${config.avoidRangingMarket ? `
 ## MARKET REGIME — AVOID RANGING/CHOPPY (this strategy's rule)
 This strategy is set to AVOID ranging/choppy markets. If the price action looks
@@ -1602,7 +1597,7 @@ Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,
   "confidence": 0-100,
-  "reasoning": "First state trend alignment (primary + higher TF), then RR assessment, then checklist evaluation. Do NOT propose a direction or prices. Example: 'Primary 15m bullish, 1H neutral → trend OK. RR 1:2.0 within strategy target 1:2 → OK. Trader checklist: PA candle pending → rejected.'"
+  "reasoning": "State the trend you were GIVEN (do not re-evaluate it), then RR assessment, then checklist evaluation. Do NOT propose a direction or prices. Example: 'Trend (given): 15m bullish → OK. RR 1:2.0 within strategy target 1:2 → OK. Trader checklist: PA candle pending → rejected.'"
 }`;
 
     let userPrompt = `## MARKET DATA
@@ -2349,6 +2344,7 @@ ${checklistStr}
             riskRewardRatio: activeStrategy.riskRewardRatio || undefined,
             partialTpEnabled: activeStrategy.partialTpEnabled !== false, // default true
             enforceTargetRR: activeStrategy.enforceTargetRR === true,
+            trendMode: activeStrategy.trendMode,
             trendFollowingOnly: activeStrategy.trendFollowingOnly === true,
             requireConfirmationCandle: activeStrategy.requireConfirmationCandle === true,
             avoidRangingMarket: activeStrategy.avoidRangingMarket === true,

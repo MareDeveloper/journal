@@ -76,6 +76,12 @@ export interface PriceEngineLogEvent {
   remainingSec?: number;
   isInZone?: boolean;
   error?: string;
+  /**
+   * Dijagnostika odbijanja: koji sloj je odbio ('node' = hard filteri pre LLM-a,
+   * 'llm' = LLM kao da/ne filter) i mašinski čitljiva kategorija.
+   */
+  rejectSource?: 'node' | 'llm' | null;
+  rejectCategory?: string | null;
   message: string;
   timestamp: number;
 }

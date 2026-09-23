@@ -163,6 +163,51 @@ export class AiTrader implements OnInit, OnDestroy {
   engineLogs: PriceEngineLogEvent[] = [];
   engineLogsCollapsed: boolean = false;
   private readonly MAX_ENGINE_LOGS = 500;
+
+  /**
+   * Dnevni rezime odbijanja po kategoriji (od lokalnog ponoća).
+   * Služi da se vidi KOJI sloj i ZAŠTO odbija setup-e najčešće
+   * (node hard filteri vs LLM kao da/ne filter).
+   */
+  readonly REJECT_CATEGORY_LABELS: Record<string, string> = {
+    primary_trend_against: 'Trend (trading TF) against',
+    trend_not_confirmed: 'Trend not confirmed (strict)',
+    rr_below_min: 'RR below 1:1',
+    rr_below_target: 'RR below strategy target',
+    sl_out_of_bounds: 'SL out of style bounds',
+    confirmation_candle: 'No confirmation candle',
+    ranging_market: 'Ranging / choppy market',
+    llm_rejected: 'LLM filter rejected',
+    no_setup: 'No setup',
+  };
+
+  get rejectionSummary(): Array<{ category: string; label: string; node: number; llm: number; total: number }> {
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const since = todayStart.getTime();
+
+    const byCategory = new Map<string, { node: number; llm: number }>();
+    for (const log of this.engineLogs) {
+      if ((log?.timestamp ?? 0) < since) continue;
+      const category = log?.rejectCategory;
+      if (!category || category === 'none') continue;
+      const entry = byCategory.get(category) || { node: 0, llm: 0 };
+      if (log.rejectSource === 'node') entry.node++;
+      else if (log.rejectSource === 'llm') entry.llm++;
+      else entry.node++; // legacy log bez rejectSource
+      byCategory.set(category, entry);
+    }
+
+    return Array.from(byCategory.entries())
+      .map(([category, counts]) => ({
+        category,
+        label: this.REJECT_CATEGORY_LABELS[category] || category,
+        node: counts.node,
+        llm: counts.llm,
+        total: counts.node + counts.llm,
+      }))
+      .sort((a, b) => b.total - a.total);
+  }
   /** localStorage key so engine logs survive page changes / refresh / logout. */
   private readonly ENGINE_LOG_STORAGE_KEY = 'ai_trader_engine_logs';
   private engineLogSub: Subscription | null = null;
