@@ -45,6 +45,9 @@
                         <a routerLink="/" routerLinkActive="active" (click)="mobileMenuOpen = false">Dashboard</a>
                         <a routerLink="/journal" routerLinkActive="active" (click)="mobileMenuOpen = false">Journal</a>
                         <a routerLink="/discipline" routerLinkActive="active" (click)="mobileMenuOpen = false">Plan & Rules</a>
+                        <a routerLink="/zone-scout" routerLinkActive="active" (click)="mobileMenuOpen = false">
+                            <span class="nav-link-inner">Zone Scout <span class="nav-badge-scout" title="Shadow mode — no writes to your plan">AI</span></span>
+                        </a>
                         <a routerLink="/analytics" routerLinkActive="active" (click)="mobileMenuOpen = false">Analytics</a>
                         <a routerLink="/ai-trader" routerLinkActive="active" (click)="mobileMenuOpen = false" *ngIf="showAiTraderLink">
                             <i class="fa-solid fa-robot"></i> AI Trader

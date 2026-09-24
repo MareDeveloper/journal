@@ -1,0 +1,441 @@
+/* AI ZONE SCOUT — pregled nacrta i Accept/Discard odluke */
+
+.scout-page {
+  max-width: 1000px;
+  margin: 0 auto;
+  padding: 24px 16px 64px;
+}
+
+.scout-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+
+  h1 {
+    margin: 0;
+    font-size: 26px;
+  }
+
+  .subtitle {
+    margin: 4px 0 0;
+    color: var(--text-secondary, #888);
+    font-size: 14px;
+  }
+}
+
+/* ── Shadow banner ───────────────────────────────────────────────── */
+.shadow-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(255, 176, 32, 0.1);
+  border: 1px solid rgba(255, 176, 32, 0.35);
+  font-size: 13px;
+  line-height: 1.5;
+  margin-bottom: 16px;
+
+  .shadow-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #ffb020;
+    margin-top: 6px;
+    flex-shrink: 0;
+  }
+}
+
+/* ── Status traka ────────────────────────────────────────────────── */
+.status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  background: var(--surface-2, #f6f7f9);
+  margin-bottom: 16px;
+}
+
+.status-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  .status-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary, #888);
+  }
+
+  .status-value {
+    font-size: 14px;
+    font-weight: 600;
+  }
+}
+
+/* ── Statistika ──────────────────────────────────────────────────── */
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #e3e5e8);
+  background: var(--surface-1, #fff);
+
+  .stat-value {
+    font-size: 20px;
+    font-weight: 700;
+  }
+
+  .stat-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary, #888);
+  }
+}
+
+/* ── Toolbar / filter ────────────────────────────────────────────── */
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.filter-group {
+  display: flex;
+  gap: 6px;
+}
+
+.filter-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #e3e5e8);
+  background: transparent;
+  font-size: 13px;
+  cursor: pointer;
+
+  &.active {
+    background: var(--accent, #2f6fed);
+    border-color: var(--accent, #2f6fed);
+    color: #fff;
+  }
+}
+
+/* ── Empty state ─────────────────────────────────────────────────── */
+.empty-state {
+  text-align: center;
+  padding: 48px 16px;
+  color: var(--text-secondary, #888);
+
+  .empty-icon {
+    font-size: 32px;
+    margin-bottom: 8px;
+  }
+
+  .empty-hint {
+    font-size: 13px;
+    margin-top: 4px;
+  }
+}
+
+/* ── Draft kartice ───────────────────────────────────────────────── */
+.draft-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.draft-card {
+  padding: 18px;
+  border-radius: 10px;
+  border: 1px solid var(--border, #e3e5e8);
+  background: var(--surface-1, #fff);
+
+  &.is-expired {
+    opacity: 0.65;
+  }
+}
+
+.draft-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+
+  .draft-head-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .pair {
+    font-size: 16px;
+    font-weight: 700;
+  }
+
+  .tf {
+    font-size: 12px;
+    color: var(--text-secondary, #888);
+  }
+
+  .confidence {
+    font-size: 12px;
+    color: var(--text-secondary, #888);
+  }
+}
+
+.draft-title {
+  margin: 0 0 6px;
+  font-size: 16px;
+}
+
+.draft-summary {
+  margin: 0 0 12px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text-secondary, #666);
+}
+
+/* ── Badge ───────────────────────────────────────────────────────── */
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+
+  &.badge-sm {
+    font-size: 10px;
+    padding: 1px 6px;
+  }
+
+  &.bias-buy {
+    background: rgba(24, 160, 88, 0.15);
+    color: #14804a;
+  }
+
+  &.bias-sell {
+    background: rgba(220, 60, 60, 0.15);
+    color: #b62b2b;
+  }
+
+  &.bias-none {
+    background: rgba(140, 140, 140, 0.15);
+    color: #6b6b6b;
+  }
+
+  &.status-pending { background: rgba(47, 111, 237, 0.15); color: #2455c0; }
+  &.status-accepted { background: rgba(24, 160, 88, 0.15); color: #14804a; }
+  &.status-discarded { background: rgba(140, 140, 140, 0.15); color: #6b6b6b; }
+  &.status-expired { background: rgba(255, 176, 32, 0.18); color: #9a6800; }
+  &.status-rejected { background: rgba(220, 60, 60, 0.12); color: #b62b2b; }
+}
+
+/* ── Zone ────────────────────────────────────────────────────────── */
+.zone-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.zone-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+
+  .zone-range {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-weight: 600;
+  }
+
+  .zone-why {
+    color: var(--text-secondary, #888);
+    font-size: 12px;
+  }
+}
+
+/* ── Meta (gate-ovi) ─────────────────────────────────────────────── */
+.meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-2, #f6f7f9);
+  margin-bottom: 12px;
+}
+
+.meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  .meta-label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary, #888);
+  }
+
+  .meta-value {
+    font-size: 13px;
+    font-weight: 600;
+  }
+}
+
+/* ── Proces (traderov opis) ──────────────────────────────────────── */
+.process-block {
+  padding: 10px 12px;
+  border-left: 3px solid var(--border, #e3e5e8);
+  margin-bottom: 12px;
+
+  .process-label {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary, #888);
+  }
+
+  .process-source {
+    text-transform: none;
+    letter-spacing: 0;
+    color: #14804a;
+
+    &.is-generated {
+      color: #9a6800;
+    }
+  }
+
+  .process-text {
+    margin: 6px 0 0;
+    font-size: 13px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+  }
+}
+
+/* ── Invalidacije ────────────────────────────────────────────────── */
+.invalidations {
+  font-size: 12px;
+  color: var(--text-secondary, #888);
+  margin-bottom: 12px;
+
+  .inv-label {
+    font-weight: 600;
+  }
+
+  ul {
+    margin: 4px 0 0;
+    padding-left: 18px;
+  }
+}
+
+/* ── Snapshot ────────────────────────────────────────────────────── */
+.snapshot {
+  font-size: 12px;
+  margin-bottom: 12px;
+
+  summary {
+    cursor: pointer;
+    color: var(--text-secondary, #888);
+  }
+
+  .snapshot-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 8px;
+
+    strong {
+      font-weight: 600;
+    }
+  }
+}
+
+/* ── Akcije ──────────────────────────────────────────────────────── */
+.draft-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--border, #e3e5e8);
+
+  .decided-note,
+  .retest-note {
+    font-size: 12px;
+    color: var(--text-secondary, #888);
+  }
+}
+
+.btn-accept {
+  background: #14804a;
+  border-color: #14804a;
+  color: #fff;
+
+  &:hover:not(:disabled) {
+    background: #106b3e;
+  }
+}
+
+.btn-discard {
+  background: transparent;
+  border-color: var(--border, #e3e5e8);
+  color: inherit;
+}
+
+.expired-warning {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: rgba(255, 176, 32, 0.12);
+  color: #9a6800;
+}
+
+/* ── Spinner ─────────────────────────────────────────────────────── */
+.spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.4);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+  margin-right: 6px;
+  vertical-align: middle;
+
+  &.spinner-dark {
+    border-color: rgba(0, 0, 0, 0.15);
+    border-top-color: #666;
+  }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}

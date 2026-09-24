@@ -1,0 +1,215 @@
+<navbar></navbar>
+
+<div class="scout-page">
+  <div class="scout-header">
+    <div class="header-titles">
+      <h1>AI Zone Scout</h1>
+      <p class="subtitle">
+        AI predlaže gde danas vredi čekati setup — na tebi je da prihvatiš ili odbaciš.
+      </p>
+    </div>
+    <div class="header-actions">
+      <button
+        class="btn btn-primary"
+        (click)="generate()"
+        [disabled]="!canGenerate"
+        [title]="(status?.pairsMonitored || 0) === 0 ? 'Add pairs to a strategy in your plan first.' : 'One press covers the whole trading day.'">
+        <span *ngIf="generating" class="spinner"></span>
+        {{ generating ? 'Scouting…' : "Scout today's setups" }}
+      </button>
+    </div>
+  </div>
+
+  <div class="shadow-banner">
+    <span class="shadow-dot"></span>
+    <div>
+      <strong>Shadow mode</strong> — Accept only records your decision so we can measure whether this
+      feature is worth keeping. <strong>Nothing is written to your trading plan yet.</strong>
+    </div>
+  </div>
+
+  <div class="status-bar" *ngIf="status">
+    <div class="status-item">
+      <span class="status-label">Window</span>
+      <span class="status-value">{{ unlockLabel }}</span>
+    </div>
+    <div class="status-item">
+      <span class="status-label">Monitored pairs</span>
+      <span class="status-value">{{ status.pairsMonitored }}</span>
+    </div>
+    <div class="status-item">
+      <span class="status-label">Awaiting decision</span>
+      <span class="status-value">{{ pendingCount }}</span>
+    </div>
+    <div class="status-item" *ngIf="pendingCount > 0">
+      <span class="status-label">Expires in</span>
+      <span class="status-value">{{ expiryLabel }}</span>
+    </div>
+  </div>
+
+  <div class="stats-grid" *ngIf="stats">
+    <div class="stat-card">
+      <span class="stat-value">{{ stats.total }}</span>
+      <span class="stat-label">Drafts ({{ stats.windowDays }}d)</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-value">{{ formatRate(stats.acceptRate) }}</span>
+      <span class="stat-label">Accept rate</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-value">{{ stats.accepted }} / {{ stats.discarded }}</span>
+      <span class="stat-label">Accepted / Discarded</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-value">{{ formatRate(stats.retestHeldRate) }}</span>
+      <span class="stat-label">Zones held on retest</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-value">{{ stats.rejected }}</span>
+      <span class="stat-label">Rejected by validation</span>
+    </div>
+  </div>
+
+  <div class="toolbar">
+    <div class="filter-group">
+      <button class="filter-btn" [class.active]="filter === 'pending'" (click)="filter = 'pending'">
+        Awaiting decision
+      </button>
+      <button class="filter-btn" [class.active]="filter === 'all'" (click)="filter = 'all'">
+        All today
+      </button>
+    </div>
+    <button class="btn btn-ghost btn-sm" (click)="checkRetests()" [disabled]="checkingRetests">
+      {{ checkingRetests ? 'Checking…' : 'Check zone retests' }}
+    </button>
+
+  <div class="empty-state" *ngIf="loading">
+    <span class="spinner spinner-dark"></span>
+    <p>Loading drafts…</p>
+  </div>
+
+  <div class="empty-state" *ngIf="!loading && visibleDrafts.length === 0">
+    <div class="empty-icon">🎯</div>
+    <p *ngIf="filter === 'pending'">No drafts awaiting your decision.</p>
+    <p *ngIf="filter === 'all'">No drafts generated today.</p>
+    <p class="empty-hint" *ngIf="(status?.pairsMonitored || 0) > 0">
+      Press <strong>Scout today's setups</strong> to ask the AI where it would wait.
+    </p>
+    <p class="empty-hint" *ngIf="(status?.pairsMonitored || 0) === 0">
+      Add pairs to a strategy in your <strong>Trading Plan</strong> first — the Scout only looks at
+      pairs you already monitor.
+    </p>
+  </div>
+
+  <div class="draft-list" *ngIf="!loading">
+    <div class="draft-card" *ngFor="let draft of visibleDrafts" [class.is-expired]="draft.expired">
+
+      <div class="draft-head">
+        <div class="draft-head-left">
+          <span class="pair">{{ draft.pair }}</span>
+          <span class="tf">{{ draft.timeframe }}</span>
+          <span class="badge" [ngClass]="biasClass(draft.bias)">{{ draft.bias }}</span>
+          <span class="badge" [ngClass]="statusClass(draft.status)">{{ draft.status }}</span>
+        </div>
+        <div class="draft-head-right">
+          <span class="confidence" *ngIf="draft.bias !== 'NO_SETUP'">
+            Confidence {{ draft.confidence }}%
+          </span>
+        </div>
+      </div>
+
+      <h3 class="draft-title">{{ draft.title }}</h3>
+      <p class="draft-summary">{{ draft.summary }}</p>
+
+      <div class="zone-block" *ngIf="draft.zones.length > 0">
+        <div class="zone-row" *ngFor="let zone of draft.zones">
+          <span class="badge badge-sm" [ngClass]="biasClass(zone.direction)">{{ zone.direction }}</span>
+          <span class="zone-range">{{ formatZone(zone.min, zone.max) }}</span>
+          <span class="zone-why">{{ zone.why }}</span>
+        </div>
+      </div>
+
+      <div class="meta-grid" *ngIf="draft.bias !== 'NO_SETUP'">
+        <div class="meta-item">
+          <span class="meta-label">RRR</span>
+          <span class="meta-value">1:{{ draft.riskRewardRatio ?? '—' }}</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-label">Trend mode</span>
+          <span class="meta-value">{{ draft.gates.trendMode || '—' }}</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-label">Avoid ranging</span>
+          <span class="meta-value">{{ draft.gates.avoidRangingMarket ? 'On' : 'Off' }}</span>
+        </div>
+        <div class="meta-item">
+          <span class="meta-label">Confirmation candle</span>
+          <span class="meta-value">{{ draft.gates.requireConfirmationCandle ? 'Required' : 'Not required' }}</span>
+        </div>
+      </div>
+
+      <div class="process-block" *ngIf="draft.description">
+        <span class="process-label">
+          Process
+          <span class="process-source" *ngIf="draft.descriptionSource === 'inherited'">(your description, unchanged)</span>
+          <span class="process-source is-generated" *ngIf="draft.descriptionSource === 'generated'">(written by AI — no strategy existed for this pair)</span>
+        </span>
+        <p class="process-text">{{ draft.description }}</p>
+      </div>
+
+      <div class="invalidations" *ngIf="draft.invalidations.length > 0">
+        <span class="inv-label">Draft invalid if:</span>
+        <ul>
+          <li *ngFor="let inv of draft.invalidations">{{ inv }}</li>
+        </ul>
+      </div>
+
+      <details class="snapshot" *ngIf="draft.marketSnapshot.price">
+        <summary>Market snapshot at generation</summary>
+        <div class="snapshot-grid">
+          <span>Price <strong>{{ draft.marketSnapshot.price }}</strong></span>
+          <span>Trend <strong>{{ draft.marketSnapshot.trend }}</strong></span>
+          <span *ngIf="draft.marketSnapshot.higherTimeframe">
+            {{ draft.marketSnapshot.higherTimeframe }} trend <strong>{{ draft.marketSnapshot.higherTrend }}</strong>
+          </span>
+          <span *ngIf="draft.marketSnapshot.atr">
+            ATR <strong>{{ draft.marketSnapshot.atr }}</strong> <em>({{ draft.marketSnapshot.volatility }} volatility)</em>
+          </span>
+          <span *ngIf="draft.marketSnapshot.rsi14 !== undefined">
+            RSI <strong>{{ draft.marketSnapshot.rsi14 }}</strong>
+          </span>
+        </div>
+      </details>
+
+      <div class="draft-actions">
+        <ng-container *ngIf="draft.status === 'pending' && !draft.expired">
+          <button class="btn btn-accept" (click)="decide(draft, 'accept')" [disabled]="decidingId !== null">
+            {{ decidingId === draft.id ? 'Saving…' : 'Accept' }}
+          </button>
+          <button class="btn btn-discard" (click)="decide(draft, 'discard')" [disabled]="decidingId !== null">
+            Discard
+          </button>
+        </ng-container>
+
+        <span class="decided-note" *ngIf="draft.status !== 'pending'">
+          <ng-container *ngIf="draft.status === 'accepted'">Accepted — recorded for measurement (shadow mode).</ng-container>
+          <ng-container *ngIf="draft.status === 'discarded'">Discarded.</ng-container>
+          <ng-container *ngIf="draft.status === 'expired'">Expired — zones were stale, decision no longer possible.</ng-container>
+          <ng-container *ngIf="draft.status === 'rejected'">Did not pass validation (the AI's proposal was refused, not shown as a setup).</ng-container>
+        </span>
+
+        <span class="retest-note" *ngIf="draft.retestOutcome && draft.retestOutcome !== 'pending'">
+          Zone retest: <strong>{{ retestLabel(draft.retestOutcome) }}</strong>
+        </span>
+      </div>
+
+      <div class="expired-warning" *ngIf="draft.expired && draft.status === 'pending'">
+        This draft expired — stale zones cannot be accepted.
+      </div>
+    </div>
+  </div>
+</div>
+
+<toast-container></toast-container>
+
+  </div>

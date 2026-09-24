@@ -46,6 +46,11 @@ export const routes: Routes = [
         canActivate: [authGuard]
     },
     {
+        path: 'zone-scout',
+        loadComponent: () => import('./components/zone-scout/zone-scout').then(m => m.ZoneScout),
+        canActivate: [authGuard]
+    },
+    {
         path: 'discipline',
         loadComponent: () => import('./components/discipline/discipline').then(m => m.Discipline),
         canActivate: [authGuard]

@@ -444,3 +444,17 @@
     }
 }
 
+/* Zone Scout nav link: "AI" badge označava AI-generisan sadržaj (shadow mode). */
+.nav-badge-scout {
+    display: inline-block;
+    margin-left: 5px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    vertical-align: middle;
+    background: rgba(140, 100, 255, 0.15);
+    color: #6b4fd8;
+}
+

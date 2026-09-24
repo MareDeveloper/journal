@@ -119,6 +119,23 @@ export interface ThinkingStep {
   conclusion: string;
 }
 
+/**
+ * Zone Scout notifikacija: AI je pripremio nacrte za pregled.
+ * Shadow režim — ovo samo obaveštava, ništa nije upisano u trading plan.
+ */
+export interface ZoneScoutReadyEvent {
+  userId: number;
+  type: 'zone_scout_drafts_ready';
+  /** Ukupan broj nacrta (uključujući NO_SETUP) */
+  count: number;
+  /** Parovi za koje postoji nacrt */
+  pairs: string[];
+  /** Nacrti koji nose smer (bez NO_SETUP) — oni zahtevaju traderovu pažnju */
+  actionableCount: number;
+  createdAt: string;
+  message: string;
+}
+
 @Injectable({
   providedIn: 'root',
 })
@@ -135,6 +152,8 @@ export class SocketService implements OnDestroy {
   private priceEngineLogSubject = new Subject<PriceEngineLogEvent>();
   /** Subject za price-engine:ai-reasoning događaje */
   private aiReasoningSubject = new Subject<AiReasoningEvent>();
+  /** Subject za zone_scout_drafts_ready događaje */
+  private zoneScoutReadySubject = new Subject<ZoneScoutReadyEvent>();
 
   /** Heartbeat timer za održavanje aktivne sesije */
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -150,6 +169,7 @@ export class SocketService implements OnDestroy {
     this.tradeExecutedSubject.complete();
     this.priceEngineLogSubject.complete();
     this.aiReasoningSubject.complete();
+    this.zoneScoutReadySubject.complete();
   }
 
   /**
@@ -234,6 +254,10 @@ export class SocketService implements OnDestroy {
         this.aiReasoningSubject.next(data);
       });
 
+      this.socket.on('zone_scout_drafts_ready', (data: ZoneScoutReadyEvent) => {
+        this.zoneScoutReadySubject.next(data);
+      });
+
     } catch (err: any) {
       this.isConnecting = false;
     }
@@ -293,6 +317,18 @@ export class SocketService implements OnDestroy {
    */
   onAiReasoning(): Observable<AiReasoningEvent> {
     return this.aiReasoningSubject.asObservable().pipe(
+      filter(data => {
+        return this.userId === null || data.userId === this.userId;
+      })
+    );
+  }
+
+  /**
+   * Observable za zone_scout_drafts_ready događaje (AI Zone Scout nacrti spremni).
+   * Automatski filtrira samo za trenutno ulogovanog korisnika.
+   */
+  onZoneScoutReady(): Observable<ZoneScoutReadyEvent> {
+    return this.zoneScoutReadySubject.asObservable().pipe(
       filter(data => {
         return this.userId === null || data.userId === this.userId;
       })
