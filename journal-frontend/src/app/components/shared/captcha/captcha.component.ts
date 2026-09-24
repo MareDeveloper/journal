@@ -38,6 +38,7 @@ export class CaptchaComponent implements AfterViewInit, OnDestroy {
   private widgetId: any = null;
   private scriptLoaded = false;
   private destroyed = false;
+  private renderRetries = 0;
 
   ngAfterViewInit(): void {
     if (!this.enabled) return;
@@ -133,22 +134,45 @@ export class CaptchaComponent implements AfterViewInit, OnDestroy {
   private renderWidget(api: any): void {
     const el = document.getElementById(this.containerId);
     if (!el) {
+      // The host element can be missing on the very first tick (e.g. when the
+      // widget sits behind an *ngIf). Retry shortly instead of giving up.
+      this.renderRetries++;
+      if (this.renderRetries <= 5) {
+        setTimeout(() => {
+          if (!this.destroyed) this.renderWidget(api);
+        }, 100);
+        return;
+      }
       this.error = 'CAPTCHA container not found in the DOM.';
+      this.tokenChange.emit('');
       return;
     }
 
     try {
       this.widgetId = api.render(el, {
         sitekey: environment.captchaSiteKey,
-        callback: (token: string) => this.tokenChange.emit(token),
+        theme: 'auto',
+        callback: (token: string) => {
+          this.error = '';
+          this.tokenChange.emit(token);
+        },
         'expired-callback': () => this.tokenChange.emit(''),
-        'error-callback': () => {
-          this.error = 'CAPTCHA error — please retry.';
+        'timeout-callback': () => this.tokenChange.emit(''),
+        'error-callback': (code?: string) => {
+          // The most common cause is a Content-Security-Policy that does not
+          // allow frame-src/script-src for the CAPTCHA provider — Turnstile
+          // renders in an iframe, so a missing frame-src blocks it outright.
+          // Surfacing the provider code makes the real cause obvious (browser
+          // console shows the CSP violation).
+          this.error = code
+            ? `CAPTCHA error (${code}). Please retry.`
+            : 'CAPTCHA error — please retry.';
           this.tokenChange.emit('');
         },
       });
     } catch (e: any) {
       this.error = `CAPTCHA failed to render: ${e?.message || 'unknown error'}`;
+      this.tokenChange.emit('');
     }
   }
 }
