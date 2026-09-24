@@ -4,8 +4,10 @@
  */
 
 import { getMarketContext } from '../../agent/services/market-data';
-import { STYLE_CANDLE_COUNT } from '../../../services/sl-tp-calculator';
+import { STYLE_ZONE_LOOKBACK } from '../../../services/sl-tp-calculator';
+import { parsePriceRange } from '../../../services/level-parsing';
 import { capSizeByNotional } from '../../../services/position-sizing';
+import { isStrategyInactiveBySession } from '../../../services/trading-sessions';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { getMonitorSettings } from '../controllers/ai-monitor';
@@ -26,11 +28,22 @@ function parseTimeframeToMinutes(timeframe: string): number {
 const AUTO_EXECUTE_DELAY_MS = 60_000;
 
 /**
- * Check if a given user ID is allowed to have auto-execution enabled
- * by consulting the owner's ai_monitor_auto_execute_users list.
+ * Check if a given user ID is allowed to have auto-execution enabled:
+ *   (1) the user's OWN master switch must not be OFF (Trading Settings → Auto Execute;
+ *       PE reads the same flag as `zone.autoExecute`), and
+ *   (2) the owner's `ai_monitor_auto_execute_users` list must contain the user.
+ *
+ * (1) is deliberately checked first: being listed on the owner's allow-list is a
+ * permission, it must never override the user turning auto-execute OFF.
  */
 async function isUserAllowedAutoExecute(strapi: any, userId: number): Promise<boolean> {
   try {
+    const targetUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userId },
+    });
+    if (!targetUser) return false;
+    if (targetUser.ai_monitor_auto_execute === false) return false;
+
     const ownerEmail = process.env.JOURNAL_USER_EMAIL;
     if (!ownerEmail) return false;
 
@@ -108,6 +121,41 @@ function scheduleAutoExecute(
       } catch (newsErr: any) {
         // News filter unavailable → soft-degrade, proceed (consistent with PE/AutoTrader).
         strapi.log.warn(`[AI Monitor] News Guard check skipped: ${newsErr?.message}`);
+      }
+
+      // Trading-session gate — never auto-execute while the governing strategy is
+      // inside one of its "inactive" session windows. Mirrors the PE/Auto-Trader
+      // gate. The alert is left pending (publishedAt refreshed so the recovery
+      // loop doesn't retry immediately) so the user can still execute manually.
+      try {
+        const gateUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: userId },
+        });
+        const gateStrategies: any[] = Array.isArray((gateUser as any)?.trading_plan?.strategies)
+          ? (gateUser as any).trading_plan.strategies
+          : [];
+        const pairUpperGate = String(pair).toUpperCase();
+        const applicableGate = gateStrategies.filter((s: any) => {
+          if (!s || s.active === false) return false;
+          const sPairs = Array.isArray(s.pairs) ? s.pairs : [];
+          if (sPairs.length === 0) return true;
+          return sPairs.some((p: string) => String(p).toUpperCase() === pairUpperGate);
+        });
+        if (
+          applicableGate.length > 0 &&
+          applicableGate.every((s: any) => isStrategyInactiveBySession(s.inactiveSessions))
+        ) {
+          strapi.log.info(
+            `[AI Monitor] ⏸️ Auto-execute SKIPPED for alert #${alertId} (${pair}): strategy is inside an inactive trading session window.`
+          );
+          await strapi.db.query('api::ai-monitor.ai-monitor').update({
+            where: { id: alertId },
+            data: { status: 'pending_review', publishedAt: new Date() },
+          });
+          return;
+        }
+      } catch (gateErr: any) {
+        strapi.log.warn(`[AI Monitor] Trading-session gate skipped: ${gateErr?.message}`);
       }
 
       strapi.log.info(`[AI Monitor] 🚀 Auto-executing trade for alert #${alertId}: ${direction} ${pair}`);
@@ -195,17 +243,79 @@ function scheduleAutoExecute(
           : ((parsedSL > 0 ? parsedSL : entryPrice * 1.005) - entryPrice);
 
         if (riskPerUnit > 0) {
-          size = Math.round((riskAmount / riskPerUnit) * 100) / 100;
+          // Floor (never round up) so the size can never exceed the configured risk.
+          size = Math.floor((riskAmount / riskPerUnit) * 100) / 100;
           // Sanity guard only (see position-sizing.ts) — replaces the old hard cap
           // of 100 units, which under-sized forex/gold/index positions.
           size = capSizeByNotional(size, entryPrice, accountBalance).size;
-          if (size < 0.01) size = 0.01;
+          // Do NOT upsize to a minimum here — that would risk MORE than configured.
         }
       }
 
       strapi.log.info(
         `[AI Monitor] Auto-execute calculated: entryPrice=${entryPrice}, SL=${parsedSL}, TP=${parsedTP}, size=${size}, risk=${riskPercent}% of $${accountBalance}`
       );
+
+      // ============================================================
+      // 5b. PRICE-VALIDITY GATE (fail-closed)
+      // ============================================================
+      // This path fires a MARKET order with the alert's STORED levels, after a delay —
+      // and the recovery loop can pick an alerted setup up again later. By then the
+      // market may have moved through the stop or out of the entry zone, and the order
+      // would be opened with a stop on the WRONG SIDE of the entry (which is exactly how
+      // journal rows ended up showing "entry above stop" on a BUY). So: re-check the LIVE
+      // price against the alert's levels and refuse to fire when they no longer describe
+      // the market. If the price cannot be fetched, we do NOT trade blind.
+      try {
+        const { getMarketContext } = await import('../../agent/services/market-data.js');
+        const liveCtx = await getMarketContext(
+          strapi,
+          userId,
+          pair,
+          (alert.timeframe as any) || '15m',
+          traderEnvironment,
+        );
+        const bid = liveCtx?.price?.bid;
+        const ask = liveCtx?.price?.ask;
+        const mid = liveCtx?.price?.mid;
+        const livePrice = Number.isFinite(mid as number) && (mid as number) > 0
+          ? (mid as number)
+          : (Number.isFinite(bid as number) && (bid as number) > 0 ? (bid as number) : Number(ask));
+
+        if (!Number.isFinite(livePrice) || livePrice <= 0) {
+          throw new Error('live price unavailable');
+        }
+
+        const slInvalid = parsedSL > 0 && (direction === 'BUY' ? parsedSL >= livePrice : parsedSL <= livePrice);
+        const tpInvalid = parsedTP > 0 && (direction === 'BUY' ? parsedTP <= livePrice : parsedTP >= livePrice);
+        const zone = parsePriceRange(entryZone);
+        const zoneTolerance = zone ? Math.max(zone.max - zone.min, livePrice * 0.003) : livePrice * 0.003;
+        const zoneInvalid = zone ? Math.abs(livePrice - zone.mid) > (zone.max - zone.min) / 2 + zoneTolerance : false;
+
+        if (slInvalid || tpInvalid || zoneInvalid) {
+          strapi.log.warn(
+            `[AI Monitor] ⛔ Auto-execute SKIPPED for alert #${alertId} (${pair} ${direction}): ` +
+            `live price ${livePrice} makes the stored levels invalid ` +
+            `(SL=${parsedSL}${slInvalid ? ' [wrong side]' : ''}, TP=${parsedTP}${tpInvalid ? ' [wrong side]' : ''}, ` +
+            `entry zone="${entryZone}"${zoneInvalid ? ' [price left the zone]' : ''}). Alert left pending.`
+          );
+          await strapi.db.query('api::ai-monitor.ai-monitor').update({
+            where: { id: alertId },
+            data: { status: 'pending_review', publishedAt: new Date() },
+          });
+          return;
+        }
+      } catch (priceGateErr: any) {
+        strapi.log.warn(
+          `[AI Monitor] ⛔ Auto-execute ABORTED for alert #${alertId} (${pair}): could not verify the live price ` +
+          `(${priceGateErr?.message}). Alert left pending — never trading blind.`
+        );
+        await strapi.db.query('api::ai-monitor.ai-monitor').update({
+          where: { id: alertId },
+          data: { status: 'pending_review', publishedAt: new Date() },
+        });
+        return;
+      }
 
       // 6. Execute the trade via AI Trader
       const { executeTrade } = await import('../../ai-trader/services/ai-trader.js');
@@ -668,6 +778,35 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
         traderEnvironment = dbUser.ai_trader_environment || 'demo';
         riskPercent = dbUser.ai_trader_risk_percent || 1.0; // load user's risk % setting
         userEmail = dbUser.email; // Get user email
+
+        // ========== HARD TRADING-SESSION GATE ==========
+        // Mirror the Price Engine / Auto-Trader gate: if every active strategy that
+        // governs this pair is currently inside one of its "inactive" session
+        // windows, skip the pair entirely (no alert, no auto-execute).
+        // Previously only the PROMPT context excluded such strategies, so the LLM
+        // could still emit a setup and the AI Monitor would execute it — which is
+        // why the session pause worked for the Price Engine but not for users
+        // whose trades run through the AI Monitor.
+        const strategies: any[] = Array.isArray((dbUser as any).trading_plan?.strategies)
+          ? (dbUser as any).trading_plan.strategies
+          : [];
+        const pairUpper = String(pair).toUpperCase();
+        const applicableStrategies = strategies.filter((s: any) => {
+          if (!s || s.active === false) return false;
+          const pairs = Array.isArray(s.pairs) ? s.pairs : [];
+          if (pairs.length === 0) return true; // no pairs ⇒ applies to every pair
+          return pairs.some((p: string) => String(p).toUpperCase() === pairUpper);
+        });
+        if (
+          applicableStrategies.length > 0 &&
+          applicableStrategies.every((s: any) => isStrategyInactiveBySession(s.inactiveSessions))
+        ) {
+          strapi.log.info(
+            `[AI Monitor] ⏸️ SKIPPING ${pair} for user ${userId}: strategy is inside an inactive trading session window.`
+          );
+          return null;
+        }
+        // ========== END HARD TRADING-SESSION GATE ==========
         if (dbUser.trading_plan) {
           tradingPlanText = formatTradingPlanForPrompt(dbUser.trading_plan);
           hasTradingPlan = !!(dbUser.trading_plan.checklistItems?.length || dbUser.trading_plan.strategies?.length);
@@ -689,7 +828,7 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
     strapi.log.info(`[AI Monitor] 🟡 STEP 2/5: User settings for ${pair}: environment=${traderEnvironment}, email=${userEmail || 'none'}, hasTradingPlan=${hasTradingPlan}, accountBalance=${accountBalance}, riskPercent=${riskPercent}%`);
 
     const marketContext = await getMarketContext(
-      strapi, userId, pair, timeframe as any, traderEnvironment, undefined, STYLE_CANDLE_COUNT[tradingStyle] || 50
+      strapi, userId, pair, timeframe as any, traderEnvironment, undefined, STYLE_ZONE_LOOKBACK[tradingStyle] || 100
     );
     const marketContextStr = formatMarketContext(marketContext);
 
@@ -890,11 +1029,12 @@ Return valid JSON with the setupData object as specified in the system prompt.`;
       const riskAmount = accountBalance * (riskPercent / 100); // dollar amount at risk
       let suggestedSize = 1.0;
       if (riskPerUnit > 0) {
-        suggestedSize = Math.round((riskAmount / riskPerUnit) * 100) / 100;
+        // Floor (never round up) so the size can never exceed the configured risk.
+        suggestedSize = Math.floor((riskAmount / riskPerUnit) * 100) / 100;
         // Sanity guard only (see position-sizing.ts) — replaces the old hard cap
         // of 100 units, which under-sized forex/gold/index positions.
         suggestedSize = capSizeByNotional(suggestedSize, avgEntryPrice, accountBalance).size;
-        if (suggestedSize < 0.01) suggestedSize = 0.01;
+        // Do NOT upsize to a minimum here — that would risk MORE than configured.
       }
       const riskAmountDisplay = riskAmount.toFixed(2);
 
@@ -996,11 +1136,18 @@ export async function runMonitoringCheck(strapi: any, userId: number): Promise<n
   try {
     const now = Date.now();
     const autoExecDelayMs = 60_000; // Same as AUTO_EXECUTE_DELAY_MS
+    // Only recover setups that are still actionable. An alert older than this describes
+    // a market that no longer exists (its SL/TP/zone are stale), and firing a market
+    // order against stale levels is how stops end up on the wrong side of the entry.
+    const autoExecRecoveryMaxAgeMs = 30 * 60 * 1000; // 30 minutes
     const pendingOwnerAlerts = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
       where: {
         user: userId,
         status: 'pending_review',
-        publishedAt: { $lt: new Date(now - autoExecDelayMs).toISOString() },
+        publishedAt: {
+          $lt: new Date(now - autoExecDelayMs).toISOString(),
+          $gt: new Date(now - autoExecRecoveryMaxAgeMs).toISOString(),
+        },
       },
     });
 

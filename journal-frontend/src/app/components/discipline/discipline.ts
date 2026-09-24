@@ -79,6 +79,22 @@ export class Discipline implements OnInit {
   // Auto-update zone toggle
   strategyFormAutoUpdate: boolean = false;
 
+  // Trade-quality gates (per-strategy, opt-in)
+  strategyFormEnforceRR: boolean = false;
+  /** Trend-following strength: 'strict' | 'soft' | 'off' (default 'soft'). */
+  strategyFormTrendMode: 'strict' | 'soft' | 'off' = 'soft';
+  strategyFormConfirmation: boolean = false;
+  strategyFormAvoidRange: boolean = false;
+
+  // Inactive trading sessions (UTC windows) — user picks when the strategy is OFF
+  strategyFormInactiveSessions: string[] = [];
+  readonly sessionOptions: { value: string; label: string }[] = [
+    { value: 'asia', label: 'Asia (00:00–09:00 UTC)' },
+    { value: 'australia', label: 'Australia (21:00–06:00 UTC)' },
+    { value: 'london', label: 'London (07:00–16:00 UTC)' },
+    { value: 'newyork', label: 'New York (12:00–21:00 UTC)' },
+  ];
+
   // Upload state
   isUploading: boolean = false;
   uploadError: string | null = null;
@@ -366,6 +382,14 @@ export class Discipline implements OnInit {
     this.strategyFormPairs = strategy.pairs ? [...strategy.pairs] : [];
     this.strategyFormTimeframe = strategy.timeframe || '15m';
     this.strategyFormAutoUpdate = strategy.autoUpdateZones || false;
+    this.strategyFormEnforceRR = strategy.enforceTargetRR || false;
+    // Legacy zapisi imaju samo `trendFollowingOnly` (bez trendMode); novi default je
+    // 'soft' (neutral prolazi), a `trendFollowingOnly: true` je tada tražio strogo.
+    this.strategyFormTrendMode = strategy.trendMode
+      || (strategy.trendFollowingOnly === true ? 'soft' : 'off');
+    this.strategyFormConfirmation = strategy.requireConfirmationCandle || false;
+    this.strategyFormAvoidRange = strategy.avoidRangingMarket || false;
+    this.strategyFormInactiveSessions = strategy.inactiveSessions ? [...strategy.inactiveSessions] : [];
     this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
@@ -384,6 +408,11 @@ export class Discipline implements OnInit {
     this.strategyFormPairs = [];
     this.strategyFormPairInput = '';
     this.strategyFormAutoUpdate = false;
+    this.strategyFormEnforceRR = false;
+    this.strategyFormTrendMode = 'soft';
+    this.strategyFormConfirmation = false;
+    this.strategyFormAvoidRange = false;
+    this.strategyFormInactiveSessions = [];
     this.uploadError = null;
   }
 
@@ -423,6 +452,48 @@ export class Discipline implements OnInit {
     this.cdr.detectChanges();
   }
 
+  // ============================================================
+  // Inactive trading sessions (soft gate) — UTC windows
+  // ============================================================
+
+  private readonly sessionWindows: Record<string, { label: string; from: number; to: number; crosses: boolean }> = {
+    asia: { label: 'Asia', from: 0, to: 540, crosses: false },
+    australia: { label: 'Australia', from: 1260, to: 360, crosses: true },
+    london: { label: 'London', from: 420, to: 960, crosses: false },
+    newyork: { label: 'New York', from: 720, to: 1260, crosses: false },
+  };
+
+  /** Label of the currently-active inactive session, or '' if none. */
+  getActiveInactiveSession(strategy: Strategy): string {
+    if (!strategy.inactiveSessions || strategy.inactiveSessions.length === 0) return '';
+    const now = new Date();
+    const nowUtcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+    for (const id of strategy.inactiveSessions) {
+      const s = this.sessionWindows[id];
+      if (!s) continue;
+      const inSession = s.crosses
+        ? nowUtcMinutes >= s.from || nowUtcMinutes < s.to
+        : nowUtcMinutes >= s.from && nowUtcMinutes < s.to;
+      if (inSession) return s.label;
+    }
+    return '';
+  }
+
+  isStrategyInactiveBySession(strategy: Strategy): boolean {
+    return this.getActiveInactiveSession(strategy) !== '';
+  }
+
+  toggleInactiveSession(sessionId: string, event: any) {
+    const checked = event.target.checked;
+    if (checked) {
+      if (!this.strategyFormInactiveSessions.includes(sessionId)) {
+        this.strategyFormInactiveSessions.push(sessionId);
+      }
+    } else {
+      this.strategyFormInactiveSessions = this.strategyFormInactiveSessions.filter(s => s !== sessionId);
+    }
+  }
+
   saveStrategy() {
     const title = this.strategyFormTitle.trim();
     const description = this.strategyFormDesc.trim();
@@ -454,6 +525,12 @@ export class Discipline implements OnInit {
               riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
               autoUpdateZones: this.strategyFormAutoUpdate || undefined,
               autoTradeEnabled: this.editingStrategy!.autoTradeEnabled || undefined,
+              enforceTargetRR: this.strategyFormEnforceRR || undefined,
+              trendMode: this.strategyFormTrendMode || 'soft',
+              trendFollowingOnly: undefined, // legacy polje — zamenjeno sa trendMode
+              requireConfirmationCandle: this.strategyFormConfirmation || undefined,
+              avoidRangingMarket: this.strategyFormAvoidRange || undefined,
+              inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
             };
           }
         } else {
@@ -473,6 +550,12 @@ export class Discipline implements OnInit {
             riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : undefined,
             autoUpdateZones: this.strategyFormAutoUpdate || undefined,
             autoTradeEnabled: false, // New strategies start without auto-trade
+            enforceTargetRR: this.strategyFormEnforceRR || undefined,
+            trendMode: this.strategyFormTrendMode || 'soft',
+            trendFollowingOnly: undefined, // legacy polje — zamenjeno sa trendMode
+            requireConfirmationCandle: this.strategyFormConfirmation || undefined,
+            avoidRangingMarket: this.strategyFormAvoidRange || undefined,
+            inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
           });
         }
 

@@ -194,7 +194,7 @@ function countDecimals(value: number): number {
  *    minimum deal size. The caller must then SKIP the trade — silently bumping the
  *    size up to the broker minimum would risk MORE than the user configured.
  */
-function adjustSizeForDealingRules(
+export function adjustSizeForDealingRules(
   requestedSize: number,
   minDealSize: number,
   increment: number

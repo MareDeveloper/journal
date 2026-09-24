@@ -8,6 +8,7 @@ import 'dotenv/config';
 import { decrypt } from '../../../utils/encryption';
 import { capitalRateLimiter } from '../../agent/services/capital-auth';
 import { reviewClosedTrade } from '../../../services/ai-review';
+import { parsePriceRange } from '../../../services/level-parsing';
 
 const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
@@ -34,8 +35,20 @@ function mapCloseSource(source: string): string {
 // containing "Strategy: X" and "RR 1:2.00"). We best-effort copy those onto the
 // journal trade so the AI review can reason about them.
 
-/** How far around the trade's entry an alert may have been created. */
+/**
+ * How far BEFORE the trade's entry an alert may have been created.
+ *
+ * NOTE: this is a BACKSTOP only. The timestamp is not a reliable key: alert
+ * `createdAt` (local wall-clock stored as timestamp-without-timezone) and the
+ * trade's `entry_time` (a real UTC instant) are read on different clocks, so a
+ * perfect match can appear ~2h apart. The authoritative check is the alert's
+ * ENTRY ZONE vs the trade's entry PRICE (see `enrichTradeFromAlert`).
+ */
 const ALERT_MATCH_WINDOW_MS = 6 * 60 * 60 * 1000; // 6h
+/** Clock/timezone skew allowance for "the alert must precede the entry" rule. */
+const ALERT_TIME_SKEW_MS = 15 * 60 * 1000; // 15 min
+/** Price tolerance (fraction of price) when an alert has no parseable entry zone. */
+const ALERT_PRICE_TOLERANCE = 0.003; // 0.3%
 
 /** Normalise an instrument name/epic so alert.pair and trade.instrument_name compare equal. */
 function canonicalInstrument(name: string): string {
@@ -74,7 +87,7 @@ function parseRRFromReasoning(reasoning: string): number | null {
 async function enrichTradeFromAlert(
     strapi: any,
     userId: number,
-    tradeLike: { instrument_name?: string; direction?: string; entry_time?: any }
+    tradeLike: { instrument_name?: string; direction?: string; entry_time?: any; entry_price?: number | null }
 ): Promise<{ strategy_name?: string; stop_loss?: number; take_profit?: number; r_multiple?: number }> {
     try {
         const pair = canonicalInstrument(tradeLike.instrument_name);
@@ -82,6 +95,8 @@ async function enrichTradeFromAlert(
         if (!pair || !direction) return {};
 
         const entryMs = tradeLike.entry_time ? new Date(tradeLike.entry_time).getTime() : Date.now();
+        const entryPrice = Number(tradeLike.entry_price);
+        const hasEntryPrice = Number.isFinite(entryPrice) && entryPrice > 0;
 
         const alerts = await strapi.db.query('api::ai-monitor.ai-monitor').findMany({
             where: { user: userId, direction },
@@ -90,16 +105,39 @@ async function enrichTradeFromAlert(
         });
         if (!alerts || alerts.length === 0) return {};
 
+        // Pick the LATEST alert that is compatible (price first, then time). Alerts are
+        // read newest-first, so the first compatible candidate wins. Rationale: among
+        // several alerts pointing at this exact price level, the most recent one is the
+        // least stale. (Timestamps alone CANNOT rank them here: `createdAt` and the
+        // trade's `entry_time` are read with different timezone conventions, so a
+        // perfect match can look ~2h apart.)
         let best: any = null;
-        let bestDelta = Number.POSITIVE_INFINITY;
         for (const a of alerts) {
             if (canonicalInstrument(a.pair) !== pair) continue;
+
             const createdMs = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-            const delta = Math.abs(entryMs - createdMs);
-            if (delta <= ALERT_MATCH_WINDOW_MS && delta < bestDelta) {
-                best = a;
-                bestDelta = delta;
+            if (!createdMs) continue;
+
+            // An alert can only be the source of a trade that was entered AFTER it was
+            // created. A small negative delta is tolerated (clock/timezone skew), but an
+            // alert created well after the entry belongs to a DIFFERENT trade.
+            const delta = entryMs - createdMs;
+            if (delta < -ALERT_TIME_SKEW_MS || delta > ALERT_MATCH_WINDOW_MS) continue;
+
+            // STRONGEST SIGNAL: the trade must have been entered at (or very near) the
+            // alert's own entry zone. Without this check a stale alert for the same
+            // instrument (e.g. created 3h earlier, $16 away) silently donates its SL/TP
+            // to this trade — which is how journal rows ended up with stops that sat on
+            // the WRONG SIDE of their entry.
+            const zone = parsePriceRange(a.entryZone);
+            if (zone && hasEntryPrice) {
+                const zoneWidth = zone.max - zone.min;
+                const tolerance = Math.max(zoneWidth, entryPrice * ALERT_PRICE_TOLERANCE);
+                if (Math.abs(entryPrice - zone.mid) > zoneWidth / 2 + tolerance) continue;
             }
+
+            best = a;
+            break;
         }
         if (!best) return {};
 
@@ -270,13 +308,18 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         }
 
         // Check for existing trades with same external_id AND same account_type
-        // to skip creating duplicates. We check both by trans.reference (the default
-        // external_id used by sync) AND by any trades whose external_id we've updated
-        // in a previous sync run (auto-executed trades that were matched and updated).
-        const transactionRefs = transactions.map(t => t.reference);
+        // to skip creating duplicates.
+        //
+        // A journal row is keyed by Capital's DEAL id: the app stores the position's
+        // dealId in `external_id` when it opens a trade, while a transaction carries BOTH
+        // its own `reference` and the position's `dealId`. Matching on BOTH id spaces is
+        // what makes the sync idempotent — otherwise the "open" transaction creates a row
+        // and the "close" transaction creates a SECOND row for the same position.
+        const transactionRefs = transactions.map(t => t.reference).filter(Boolean);
+        const transactionDealIds = transactions.map(t => t.dealId).filter(Boolean);
         const existingTradesByExternalId = await strapi.entityService.findMany('api::trade.trade', {
             filters: { 
-                external_id: { $in: transactionRefs },
+                external_id: { $in: [...transactionRefs, ...transactionDealIds] },
                 owner: { id: user.id },
                 account_type: accountType as 'demo' | 'real'
             }
@@ -316,6 +359,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
         });
         strapi.log.info(`[Sync] User ${user.username}: ${openSystemTrades.length} open local trades that may need closing`);
 
+        // Tracks positions already journaled in THIS run (dealId/reference -> trade id).
+        // The existing-ids lookup above is done BEFORE the loop, so it cannot see rows this
+        // run creates; without this map the second record of the same position created a
+        // duplicate row (73 identical pairs in the local DB, same-millisecond timestamps).
+        const processedInThisRun = new Map<string, string | number>();
+
         for (const trans of transactions) {
             if (!trans.dealId) continue;
 
@@ -323,6 +372,24 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             const transDealId = trans.dealId;
             const isClosedOnCapital = !openPositionIds.has(transDealId);
             const isTradeClosed = trans.status === 'CLOSED' || (trans as any).status === 'closed';
+
+            // Capital.com can return more than one TRADE record for the same position in one
+            // batch (an open and a close record can even share the deal reference). Skip a
+            // repeat of a position we already handled in this run — unless the row we
+            // journaled for it still lacks the close data, so nothing is lost.
+            const dedupeKeys = [transDealId, transReference].filter(Boolean) as string[];
+            const handledTradeId = dedupeKeys
+                .map(key => processedInThisRun.get(key))
+                .find(id => id !== undefined);
+            if (handledTradeId) {
+                const handledRow = await strapi.db.query('api::trade.trade').findOne({ where: { id: handledTradeId } });
+                if (handledRow && handledRow.exit_time) {
+                    strapi.log.info(
+                        `[Sync] Skipping repeated record for ${transReference} (position already journaled in this run as trade #${handledTradeId})`
+                    );
+                    continue;
+                }
+            }
 
             // --- STEP 1: Try to UPDATE an existing trade that matches this transaction ---
             // This handles the case where AI Monitor auto-executed a trade and now Capital.com
@@ -332,16 +399,25 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             
             let matchedLocalTrade = null;
 
-            // Strategy A: Match by external_id directly (if it matches the transaction reference)
-            if (existingIdsByRef.has(transReference)) {
-                matchedLocalTrade = existingTradeByRef.get(transReference) || null;
+            // Strategy A: match by Capital id — the transaction reference OR the position
+            // dealId (the id the app/previous sync runs store as `external_id`).
+            for (const candidateId of [transReference, transDealId]) {
+                if (!candidateId) continue;
+                if (existingIdsByRef.has(candidateId)) {
+                    matchedLocalTrade = existingTradeByRef.get(candidateId) || null;
+                    if (matchedLocalTrade) break;
+                }
             }
 
-            // Strategy B: Match by instrument_name with any existing trade (open OR closed)
-            // The AI Monitor creates trades with external_id = positionId (not transaction reference).
-            // So we need to find the trade by instrument name and check proximity.
-            // We check ALL user trades (not just open ones) because in rare cases a trade
-            // might have been matched in a previous sync without updating external_id.
+            if (matchedLocalTrade) {
+                strapi.log.info(
+                    `[Sync] Matched transaction ${transReference} (dealId=${transDealId}) to trade #${matchedLocalTrade.id} by Capital id`
+                );
+            }
+            // Strategy B (LAST RESORT): match by instrument_name with an existing OPEN
+            // journal trade. Needed only for legacy rows whose `external_id` is neither the
+            // transaction reference nor the position dealId (they were rewritten by older
+            // sync runs). Kept deliberately conservative: only for closed transactions.
             if (!matchedLocalTrade && (isTradeClosed || isClosedOnCapital)) {
                 const instrumentName = trans.instrumentName || '';
                 // Map instrument name if needed
@@ -396,7 +472,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
                 const parseDate = (dStr) => {
                     if (!dStr) return null;
-                    return new Date(dStr.endsWith('Z') ? dStr : dStr + 'Z');
+                    const s = String(dStr);
+                    // Capital.com sends UTC instants WITHOUT a timezone designator
+                    // (e.g. "2026-09-11T06:15:18.124"). `new Date()` would parse that as
+                    // LOCAL time, shifting every entry/exit by the server's UTC offset
+                    // (2h in Croatia) — which is what made the alert-enrichment below
+                    // match the WRONG alert. Append 'Z' only when no zone is present.
+                    const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
+                    return new Date(hasZone ? s : s + 'Z');
                 };
 
                 const transDate = parseDate(trans.dateUtc || trans.date);
@@ -454,12 +537,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                             tradeUpdateData.lot_size = openActivity.details.size;
                         }
                         if (!matchedLocalTrade.entry_time) {
-                            tradeUpdateData.entry_time = new Date(openActivity.dateUTC || openActivity.date);
+                            tradeUpdateData.entry_time = parseDate(openActivity.dateUTC || openActivity.date);
                         }
 
                         tradeUpdateData.exit_price = closeActivity.details.level;
                         if (!tradeUpdateData.exit_time) {
-                            tradeUpdateData.exit_time = new Date(closeActivity.dateUTC || closeActivity.date);
+                            tradeUpdateData.exit_time = parseDate(closeActivity.dateUTC || closeActivity.date);
                         }
 
                         if (closeActivity.source) {
@@ -502,7 +585,12 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 // so that future syncs can find this trade by external_id and won't
                 // create duplicates. The auto-executed trade was created with
                 // external_id = positionId, but the transaction reference is different.
-                tradeUpdateData.external_id = transReference;
+                // Never rewrite an existing journal id: the row is keyed by the position's
+                // dealId (stable across the open/close transactions). Only fill it in when
+                // the row has none yet.
+                if (!matchedLocalTrade.external_id) {
+                    tradeUpdateData.external_id = transDealId || transReference;
+                }
 
                 // Attach setup snapshot from the Trade Manager (matched by positionId)
                 // without overwriting one that may already exist on this trade.
@@ -543,46 +631,32 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     data: tradeUpdateData,
                 });
                 strapi.log.info(`[Sync] ✅ Updated trade #${matchedLocalTrade.id} (${trans.instrumentName}): status=closed, exit_price=${tradeUpdateData.exit_price}, profit_loss=${tradeUpdateData.profit_loss}, close_reason=${tradeUpdateData.close_reason}, external_id=${transReference}`);
+                for (const key of dedupeKeys) processedInThisRun.set(key, matchedLocalTrade.id);
 
-                // Automatski pokreni AI review za zatvoreni trejd
-                // Ovo popunjava lessons_learned, mistakes i ai_review polja.
+                // AI review za zatvoreni trejd, pa losses-only učenje (silentno —
+                // pamti matematiku setup-a + mistakes, ali NIKAD ne blokira ulaze).
                 try {
                     const updatedTrade = {
                         ...matchedLocalTrade,
                         ...tradeUpdateData,
                         id: matchedLocalTrade.id,
                     };
-                    await reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id);
+                    const review = await reviewClosedTrade(strapi, updatedTrade, credentials, baseUrl, user.id);
+                    try {
+                        const { ingestLostTrade } = await import('../../../services/learning-engine.js');
+                        const updatedTradeForLearning = {
+                            ...updatedTrade,
+                            setup_snapshot: (await (async () => {
+                                const { getSetupSnapshot } = await import('../../../services/trade-manager-monitor.js');
+                                return (matchedLocalTrade.setup_snapshot) || getSetupSnapshot(user.id, transDealId) || null;
+                            }))(),
+                        };
+                        await ingestLostTrade(strapi, user.id, updatedTradeForLearning, review?.mistakes);
+                    } catch (ingestErr: any) {
+                        strapi.log.warn(`[Sync] Loss learning skipped: ${ingestErr.message}`);
+                    }
                 } catch (reviewErr: any) {
                     strapi.log.warn(`[Sync] AI Review failed for updated trade #${matchedLocalTrade.id}: ${reviewErr.message}`);
-                }
-
-                // Nakon zatvorenog trejda, osveži Learning Engine (throttled, DB-only).
-                // C4: also ingest this live outcome as a PENDING winner/loser pattern
-                //     for the user to approve (never auto gates entry).
-                try {
-                    const { ingestLiveOutcome } = await import('../../../services/learning-engine.js');
-                    const updatedTradeForLearning = {
-                        ...matchedLocalTrade,
-                        ...tradeUpdateData,
-                        setup_snapshot: (await (async () => {
-                            const { getSetupSnapshot } = await import('../../../services/trade-manager-monitor.js');
-                            return (matchedLocalTrade.setup_snapshot) || getSetupSnapshot(user.id, transDealId) || null;
-                        }))(),
-                    };
-                    await ingestLiveOutcome(strapi, user.id, updatedTradeForLearning);
-                } catch (ingestErr: any) {
-                    strapi.log.warn(`[Sync] Live outcome ingest skipped: ${ingestErr.message}`);
-                }
-
-                try {
-                    const { refreshPlaybookMemoryThrottled } = await import('../../../services/learning-engine.js');
-                    const res = await refreshPlaybookMemoryThrottled(strapi, user.id);
-                    if (!res?.skipped) {
-                        strapi.log.info(`[Sync] Learning Engine refreshed for user ${user.id} (${res?.winningSetups ?? 0} winning, ${res?.antiPatterns ?? 0} anti-patterns)`);
-                    }
-                } catch (learnErr: any) {
-                    strapi.log.warn(`[Sync] Learning Engine refresh skipped for user ${user.id}: ${learnErr.message}`);
                 }
 
                 // Remove from openSystemTrades so we don't try to match it again
@@ -593,11 +667,16 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             }
 
             // --- STEP 2: Create new trade if no duplicate exists ---
-            // Check both existingIdsByRef (from the initial query) AND allExternalIds
-            // (which includes trades whose external_id was updated in a previous sync run
-            // to match this transaction's reference via Strategy B).
-            if (existingIdsByRef.has(transReference) || allExternalIds.has(transReference)) {
-                strapi.log.info(`[Sync] Skipping duplicate creation for ${transReference}: trade already exists (external_id match)`);
+            // Check by BOTH id spaces: the transaction reference AND the position dealId
+            // (the latter is what the app stores when it opens a trade, and what previous
+            // sync runs stored), against this batch and against all existing rows.
+            const isAlreadyJournaled =
+                existingIdsByRef.has(transReference) || allExternalIds.has(transReference) ||
+                (!!transDealId && (existingIdsByRef.has(transDealId) || allExternalIds.has(transDealId)));
+            if (isAlreadyJournaled) {
+                strapi.log.info(
+                    `[Sync] Skipping duplicate creation for ${transReference} (dealId=${transDealId}): trade already exists (external_id match)`
+                );
                 continue;
             }
 
@@ -614,7 +693,11 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
             const pairName = epicToPair[trans.instrumentName] || trans.instrumentName;
 
             let tradeData: any = {
-                external_id: transReference,
+                // Key the row by the POSITION dealId (stable across its open/close
+                // transactions); fall back to the transaction reference when absent.
+                // This is what makes the close transaction UPDATE this row instead of
+                // creating a duplicate one.
+                external_id: transDealId || transReference,
                 instrument_name: pairName,
                 profit_loss: parseFloat(trans.size),
                 currency: trans.currency,
@@ -627,7 +710,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
             const parseDate = (dStr) => {
                 if (!dStr) return null;
-                return new Date(dStr.endsWith('Z') ? dStr : dStr + 'Z');
+                const s = String(dStr);
+                // Capital.com sends UTC instants WITHOUT a timezone designator
+                // (e.g. "2026-09-11T06:15:18.124"). `new Date()` would parse that as
+                // LOCAL time, shifting every entry/exit by the server's UTC offset
+                // (2h in Croatia) — which made the alert-enrichment below match the
+                // WRONG alert's SL/TP. Append 'Z' only when no zone is present.
+                const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(s);
+                return new Date(hasZone ? s : s + 'Z');
             };
 
             const transDate = parseDate(trans.dateUtc || trans.date);
@@ -673,9 +763,9 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     const openActivity = positionActivities[0];
                     const closeActivity = positionActivities[positionActivities.length - 1];
                     tradeData.entry_price = openActivity.details.level;
-                    tradeData.entry_time = new Date(openActivity.dateUTC || openActivity.date);
+                    tradeData.entry_time = parseDate(openActivity.dateUTC || openActivity.date);
                     tradeData.exit_price = closeActivity.details.level;
-                    tradeData.exit_time = new Date(closeActivity.dateUTC || closeActivity.date);
+                    tradeData.exit_time = parseDate(closeActivity.dateUTC || closeActivity.date);
                     tradeData.lot_size = openActivity.details.size;
                     tradeData.direction = openActivity.details.direction;
 
@@ -732,12 +822,14 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 const snapshot = getSetupSnapshot(user.id, trans.dealId);
                 if (snapshot) {
                     tradeData.setup_snapshot = snapshot;
-                    // Also lift SL/TP into the dedicated columns when we don't have
-                    // them yet (the snapshot carries them for bot-generated trades).
-                    if (snapshot.stopLoss != null && tradeData.stop_loss == null) {
+                    // The snapshot carries the FINAL, live stop/target (updated by the
+                    // Trade Manager as the position was managed: BE / trailing). Prefer
+                    // it over the open-time value captured from the activity, otherwise
+                    // the journal would show a stop that is no longer the real one.
+                    if (snapshot.stopLoss != null) {
                         tradeData.stop_loss = snapshot.stopLoss;
                     }
-                    if (snapshot.takeProfit != null && tradeData.take_profit == null) {
+                    if (snapshot.takeProfit != null) {
                         tradeData.take_profit = snapshot.takeProfit;
                     }
                 }
@@ -747,38 +839,32 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
 
             // Best-effort: copy strategy / planned R:R / SL / TP from the alert that
             // generated this trade so the AI review can reason about them.
-            Object.assign(tradeData, await enrichTradeFromAlert(strapi, user.id, tradeData));
+            // Only FILL missing values — the broker/activity values always win, and a
+            // wrong SL/TP here poisons the AI review + the learning engine.
+            const alertMeta = await enrichTradeFromAlert(strapi, user.id, tradeData);
+            if (alertMeta.strategy_name && !tradeData.strategy_name) tradeData.strategy_name = alertMeta.strategy_name;
+            if (alertMeta.stop_loss != null && tradeData.stop_loss == null) tradeData.stop_loss = alertMeta.stop_loss;
+            if (alertMeta.take_profit != null && tradeData.take_profit == null) tradeData.take_profit = alertMeta.take_profit;
+            if (alertMeta.r_multiple != null && tradeData.r_multiple == null) tradeData.r_multiple = alertMeta.r_multiple;
 
             const newTrade = await strapi.entityService.create('api::trade.trade', { data: tradeData });
             strapi.log.info(`Saved ${accountType} trade ${trans.reference} (id=${newTrade.id}) for ${user.username}`);
+            for (const key of dedupeKeys) processedInThisRun.set(key, newTrade.id);
 
             // Automatski pokreni AI review za zatvoreni trejd
             // Ovo popunjava lessons_learned, mistakes i ai_review polja.
+            // AI review za zatvoreni trejd, pa losses-only učenje (silentno —
+            // pamti matematiku setup-a + mistakes, ali NIKAD ne blokira ulaze).
             try {
-                await reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id);
+                const review = await reviewClosedTrade(strapi, newTrade, credentials, baseUrl, user.id);
+                try {
+                    const { ingestLostTrade } = await import('../../../services/learning-engine.js');
+                    await ingestLostTrade(strapi, user.id, newTrade, review?.mistakes);
+                } catch (ingestErr: any) {
+                    strapi.log.warn(`[Sync] Loss learning skipped for user ${user.id}: ${ingestErr.message}`);
+                }
             } catch (reviewErr: any) {
                 strapi.log.warn(`[Sync] AI Review failed for trade #${newTrade.id}: ${reviewErr.message}`);
-            }
-
-            // Nakon zatvorenog trejda, osveži Learning Engine (throttled, DB-only).
-            // Ovo ažurira korisnikov learning_profile i mined patterns tako da
-            // sledeći getPreTradeMemoryCheck već poznaje najnoviji ishod.
-            // C4: ingest this live outcome as a PENDING winner/loser pattern too.
-            try {
-                const { ingestLiveOutcome } = await import('../../../services/learning-engine.js');
-                await ingestLiveOutcome(strapi, user.id, newTrade);
-            } catch (ingestErr: any) {
-                strapi.log.warn(`[Sync] Live outcome ingest skipped for user ${user.id}: ${ingestErr.message}`);
-            }
-
-            try {
-                const { refreshPlaybookMemoryThrottled } = await import('../../../services/learning-engine.js');
-                const res = await refreshPlaybookMemoryThrottled(strapi, user.id);
-                if (!res?.skipped) {
-                    strapi.log.info(`[Sync] Learning Engine refreshed for user ${user.id} (${res?.winningSetups ?? 0} winning, ${res?.antiPatterns ?? 0} anti-patterns)`);
-                }
-            } catch (learnErr: any) {
-                strapi.log.warn(`[Sync] Learning Engine refresh skipped for user ${user.id}: ${learnErr.message}`);
             }
         }
     }

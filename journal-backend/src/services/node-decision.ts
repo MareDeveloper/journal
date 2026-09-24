@@ -44,6 +44,24 @@ export type NodeFunnelClassification =
   | 'accept'       // Čist slučaj — node prihvata BEZ LLM-a.
   | 'gray_zone';   // Siva zona — pozovi LLM kao filter.
 
+/**
+ * Koliko strogo se primenjuje trend-following (per-strategy).
+ *
+ *  - 'strict' — odbija ako primarni trend NIJE eksplicitno usklađen
+ *               ('neutral'/'unknown' = fail; traži se potvrda trenda).
+ *  - 'soft'   — odbija SAMO ako je primarni trend PROTIV smera
+ *               ('neutral'/'unknown' PROLAZE). Ovo je DEFAULT.
+ *  - 'off'    — trend ne odbija ništa (samo utiče na confidence).
+ *
+ * NAPOMENA: viši timeframe NIKADA ne odbija — on je kontekst za zone i može
+ * samo da snizi confidence (vidi HIGHER_TREND_AGAINST_CONFIDENCE_PENALTY).
+ */
+export type TrendMode = 'strict' | 'soft' | 'off';
+export const DEFAULT_TREND_MODE: TrendMode = 'soft';
+
+/** Koliko confidence-a node oduzima kada je VIŠI TF protiv smera (nikad reject). */
+const HIGHER_TREND_AGAINST_CONFIDENCE_PENALTY = 10;
+
 /** Podaci koje node već ima na mestu odluke (bez LLM-a). */
 export interface NodeFunnelInput {
   /** Smer koji node bira (iz zone / matchedZone-a). LLM ga ne bira. */
@@ -77,6 +95,10 @@ export interface NodeFunnelInput {
   /** Market context (za SL/TP strukturalnu analizu). */
   marketCtx?: {
     candles: { high: number; low: number; close: number; open: number }[];
+    ema20?: number;
+    ema50?: number;
+    rsi14?: number;
+    trend?: string;
     supportLevels?: number[];
     resistanceLevels?: number[];
     supplyZones?: { min: number; max: number }[];
@@ -96,6 +118,32 @@ export interface NodeFunnelInput {
    * GRAY ZONE garantujemo da pending stavke UVIJEK stignu do LLM-a.
    */
   pendingChecklistCount?: number;
+  /** Ako true → odbij ako actualRR < targetRR (strogi minimum RR iz strategije). */
+  enforceTargetRR?: boolean;
+  /**
+   * Koliko strogo se primenjuje trend-following (per-strategy).
+   * 'strict' | 'soft' | 'off' — vidi `TrendMode`. Default: `soft`.
+   *
+   * Zadržan i legacy `trendFollowingOnly` (boolean) radi kompatibilnosti sa
+   * postojećim zapisima: `true` bez `trendMode` = 'soft' (novi default),
+   * `false`/undefined = 'off'.
+   */
+  trendMode?: TrendMode;
+  /**
+   * @deprecated Koristi `trendMode`. Ostaje radi kompatibilnosti sa starim zonama:
+   * `true` → 'soft' (ako `trendMode` nije eksplicitno zadat), `false` → 'off'.
+   */
+  trendFollowingOnly?: boolean;
+  /** Ako true → zahtevaj confirmation candle (curr close u smeru, beyond prev close). */
+  requireConfirmationCandle?: boolean;
+  /** Prethodna zatvorena sveća (za confirmation-candle proveru). */
+  prevCandle?: { high: number; low: number; open: number; close: number };
+  /**
+   * Ako true → odbij ulaz kada tržište rangira / je choppy.
+   * FAIL-CLOSED: prolazi samo eksplicitno 'trending' režim; 'ranging' i 'unknown'
+   * (nedostatak EMA/candle konteksta ili neubedljiva separacija) se odbijaju.
+   */
+  avoidRangingMarket?: boolean;
 }
 
 /** Rezultat node funnel klasifikacije. */
@@ -107,6 +155,11 @@ export interface NodeFunnelResult {
    */
   reason: string;
   /**
+   * Mašinski čitljiva kategorija odbijanja — za dijagnostiku (koliko čega odbija).
+   * 'none' = node nije odbio. Vidi `NodeRejectCategory`.
+   */
+  rejectCategory: NodeRejectCategory;
+  /**
    * Procena pouzdanosti od strane node-a (0-100), BEZ LLM-a.
    * Koristi se kao neutralna confidence u gray_zone kao ulazna informacija
    * (a LLM je taj koji daje finalnu confidence pri 'approve').
@@ -117,6 +170,24 @@ export interface NodeFunnelResult {
   /** Izračunati SL/TP (node ih uvek bira — LLM ih NIKADA ne vraća). */
   sltp: SLTPResult;
 }
+
+/**
+ * Kategorija node odbijanja — koristi se za dijagnostiku (dnevni rezime u UI).
+ * Svaka vrednost odgovara tačno jednom hard filteru u funnel-u.
+ */
+export type NodeRejectCategory =
+  | 'none'
+  | 'sl_out_of_bounds'
+  | 'rr_below_min'
+  | 'primary_trend_against'     // trading-timeframe trend protiv smera
+  | 'trend_not_confirmed'       // trendMode 'strict': neutral/unknown ne prolazi
+  | 'rr_below_target'           // enforceTargetRR: actualRR < strategijin target
+  | 'confirmation_candle'
+  | 'ranging_market'
+  // Kategorije koje postavlja ENGINE (ne node) radi jedinstvenog rezimea:
+  | 'llm_rejected'              // LLM je odbio setup kao filter
+  | 'ranging_gate'              // engine-side blokade (market/spread/session)
+  | 'no_setup';
 
 // ================================================
 // POMOĆNE FUNKCIJE
@@ -136,6 +207,35 @@ function isTrendAgainst(trend: string | undefined | null, direction: 'BUY' | 'SE
   if (t === 'unknown' || t === 'neutral' || t === '') return false;
   if (direction === 'BUY') return t === 'bearish';
   return t === 'bullish';
+}
+
+/**
+ * Da li je trend EKSPLICITNO potvrđeno usklađen sa smerom?
+ * Razlika od isTrendAligned: 'neutral'/'unknown'/prazno ovde NIJE usklađen
+ * (trend-follower treba potvrdu da je trend SA njim, a ne samo "nije protiv").
+ */
+function isTrendConfirmedAligned(trend: string | undefined | null, direction: 'BUY' | 'SELL'): boolean {
+  const t = (trend || '').toLowerCase();
+  if (direction === 'BUY') return t === 'bullish';
+  return t === 'bearish';
+}
+
+/**
+ * Razreši režim trenda iz input-a, uz kompatibilnost sa starim zapisima:
+ *   1. eksplicitni `trendMode` ('strict' | 'soft' | 'off') ima prioritet;
+ *   2. legacy `trendFollowingOnly: true` (bez trendMode) → 'soft'
+ *      (novi default; ranije je značilo 'strict' — vidljivo u logs kao "legacy");
+ *   3. inače → `DEFAULT_TREND_MODE` ('soft').
+ *
+ * NAPOMENA: strategije bez ijednog polja sada dobijaju 'soft' (neutral prolazi),
+ * što je namerna promena — cilj je da primarni timeframe odlučuje, a ne da
+ * 'neutral' blokira ulaze.
+ */
+function resolveTrendMode(input: NodeFunnelInput): TrendMode {
+  const mode = (input.trendMode || '').toLowerCase();
+  if (mode === 'strict' || mode === 'soft' || mode === 'off') return mode as TrendMode;
+  if (input.trendFollowingOnly === false) return 'off';
+  return DEFAULT_TREND_MODE;
 }
 
 /**
@@ -160,6 +260,86 @@ function assessWick(
   if (rejectionRatio >= 0.4) return 75;   // dobra reakcija
   if (rejectionRatio >= 0.25) return 60;  // prosečna
   return 40;                              // slaba / bez jasne reakcije
+}
+
+/**
+ * Generička mera "odbijanja" (rejection) — gde se CLOSE nalazi unutar opsega sveće,
+ * u smeru trejda:
+ *   - SELL: 1.0 = close na low (potpuno odbijeno odozgo), 0.0 = close na high.
+ *   - BUY:  1.0 = close na high (potpuno odbijeno odozdo), 0.0 = close na low.
+ *
+ * Ovo je UNIVERZALNA definicija "rejection sveće" — NE hardkoduje konkretan pattern
+ * (pinbar / engulfing / doji su samo nazivi za isti koncept: sveća se zatvorila na
+ * strani odbijanja). Koristi se SAMO kada je requireConfirmationCandle uključeno,
+ * pa ne utiče na strategije koje ne traže potvrdu.
+ */
+function assessClosePosition(
+  candle: { high: number; low: number; open: number; close: number } | undefined,
+  direction: 'BUY' | 'SELL'
+): number {
+  if (!candle || candle.high - candle.low <= 0) return 0.5;
+  const range = candle.high - candle.low;
+  return direction === 'BUY'
+    ? (candle.close - candle.low) / range
+    : (candle.high - candle.close) / range;
+}
+
+/**
+ * Deterministička procena režima tržišta iz dostupnih indikatora (bez LLM-a).
+ *
+ * 'ranging' = EMA20 i EMA50 su blizu (flat, nema trenda) ILI dolazi do čestih
+ * promena smera (choppy/whipsaw) uz slabu separaciju EMA. 'trending' = EMA jasno
+ * razdvojene i bez whipsaw-a. 'unknown' = nedovoljno podataka (ne blokira).
+ */
+function assessMarketRegime(
+  ctx: NodeFunnelInput['marketCtx'] | undefined,
+  price: number
+): { regime: 'trending' | 'ranging' | 'unknown'; reason: string } {
+  const ema20 = ctx?.ema20;
+  const ema50 = ctx?.ema50;
+  const emaSepPct =
+    ema20 && ema50 && price > 0 ? (Math.abs(ema20 - ema50) / price) * 100 : null;
+
+  // Choppiness: udeo promena smera među uzastopnim zatvaranjima.
+  const closes = (ctx?.candles || [])
+    .map((c) => c.close)
+    .filter((n) => Number.isFinite(n));
+  let chopRatio: number | null = null;
+  if (closes.length >= 6) {
+    const win = closes.slice(-15);
+    let flips = 0;
+    for (let i = 2; i < win.length; i++) {
+      const d1 = win[i - 1] - win[i - 2];
+      const d2 = win[i] - win[i - 1];
+      if (d1 !== 0 && d2 !== 0 && Math.sign(d1) !== Math.sign(d2)) flips++;
+    }
+    chopRatio = flips / (win.length - 2);
+  }
+
+  const trend = (ctx?.trend || '').toLowerCase();
+
+  // Jasno trending: EMA dobro razdvojene i bez izraženog whipsaw-a.
+  if (emaSepPct !== null && emaSepPct >= 0.25 && (chopRatio === null || chopRatio < 0.55)) {
+    return {
+      regime: 'trending',
+      reason: `EMA20/50 separated ${emaSepPct.toFixed(3)}% of price, no whipsaw`,
+    };
+  }
+
+  const flatEma = emaSepPct !== null && emaSepPct < 0.10;
+  const choppy =
+    chopRatio !== null && chopRatio >= 0.55 && (emaSepPct === null || emaSepPct < 0.22);
+  const neutralFlat = trend === 'neutral' && (emaSepPct === null || emaSepPct < 0.15);
+
+  if (flatEma || choppy || neutralFlat) {
+    const bits: string[] = [];
+    if (emaSepPct !== null) bits.push(`EMA20/50 separation ${emaSepPct.toFixed(3)}%`);
+    if (chopRatio !== null) bits.push(`direction-flip ratio ${chopRatio.toFixed(2)}`);
+    if (trend) bits.push(`trend ${trend}`);
+    return { regime: 'ranging', reason: bits.join(', ') || 'flat/choppy context' };
+  }
+
+  return { regime: 'unknown', reason: 'insufficient/neutral context' };
 }
 
 // ================================================
@@ -209,6 +389,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
     return {
       classification: 'reject',
       reason: sltp.rejectReason || `SL/TP out of style "${input.tradingStyle || 'default'}" bounds — zone too far from entry.`,
+      rejectCategory: 'sl_out_of_bounds',
       confidence: 0,
       actualRR,
       sltp,
@@ -220,21 +401,135 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
     return {
       classification: 'reject',
       reason: `Actual RR 1:${actualRR.toFixed(2)} is below the hard minimum 1:1 — trade not worth the risk.`,
+      rejectCategory: 'rr_below_min',
       confidence: 0,
       actualRR,
       sltp,
     };
   }
 
-  // 3. Oba trenda (primarni i viši) PROTIV smera → odbaci.
-  if (isTrendAgainst(input.primaryTrend, direction) && isTrendAgainst(input.higherTrend, direction)) {
+  // 3. TRADING-TIMEFRAME trend PROTIV smera → odbaci (osim kada je trend režim 'off').
+  //
+  // Arhitektura: trend PRIMARNOG timeframe-a (timeframe na kom strategija trguje) je
+  // JEDINI trend koji sme da blokira ulaz. Viši timeframe je KONTEKST za definisanje
+  // zona (gde struktura/S-D zone žive) — nikada ne odbija; ako je protiv, samo snizava
+  // confidence (vidi KORAK C). Zato se ovde NE traži "oba protiv" kao ranije.
+  //
+  // `trendMode: 'off'` isključuje ovaj filter (trend tada samo utiče na confidence).
+  const trendModeForGate = resolveTrendMode(input);
+  if (trendModeForGate !== 'off' && isTrendAgainst(input.primaryTrend, direction)) {
     return {
       classification: 'reject',
-      reason: `Both primary (${input.primaryTrend}) and higher TF (${input.higherTrend}) trends are AGAINST ${direction} direction.`,
+      reason:
+        `Trading-timeframe trend (${input.primaryTrend}) is AGAINST ${direction} direction. ` +
+        `(Higher TF "${input.higherTrend || 'n/a'}" is zone context only and cannot override the trading timeframe.)`,
+      rejectCategory: 'primary_trend_against',
       confidence: 0,
       actualRR,
       sltp,
     };
+  }
+
+  // 4. RR target hard floor — per-strategy opt-in ("no exceptions" minimum RR).
+  if (input.enforceTargetRR && actualRR < targetRR - 1e-9) {
+    return {
+      classification: 'reject',
+      reason: `Actual RR 1:${actualRR.toFixed(2)} is below the strategy's required minimum 1:${targetRR.toFixed(2)} (enforce-target-RR ON).`,
+      rejectCategory: 'rr_below_target',
+      confidence: 0,
+      actualRR,
+      sltp,
+    };
+  }
+
+  // 5. Trend-following (per-strategy, `trendMode`) — primenjuje se SAMO na
+  //    TRADING timeframe (primarni trend). Viši TF se ovde NE koristi (kontekst je
+  //    za zone; ako je protiv, samo snizava confidence u KORAK C).
+  //      'off'    → ništa ne odbija
+  //      'soft'   → odbija samo ako je primarni trend PROTIV ('neutral' prolazi)  ← default
+  //      'strict' → traži da primarni trend bude EKSPLICITNO usklađen ('neutral' = fail)
+  const trendMode = resolveTrendMode(input);
+  if (trendMode !== 'off') {
+    const primaryAgainst = isTrendAgainst(input.primaryTrend, direction);
+    const primaryConfirmed = isTrendConfirmedAligned(input.primaryTrend, direction);
+
+    if (trendMode === 'soft' && primaryAgainst) {
+      return {
+        classification: 'reject',
+        reason: `Trend mode SOFT: trading-timeframe trend "${input.primaryTrend}" is against ${direction} (neutral/unknown would pass).`,
+        rejectCategory: 'primary_trend_against',
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
+    if (trendMode === 'strict' && !primaryConfirmed) {
+      return {
+        classification: 'reject',
+        reason: `Trend mode STRICT: trading-timeframe trend "${input.primaryTrend || 'unknown'}" is not confirmed aligned with ${direction} (neutral/unknown does not pass).`,
+        rejectCategory: 'trend_not_confirmed',
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
+  }
+
+  // 6. Confirmation candle — per-strategy opt-in. Require the just-closed candle to
+  // (a) close in the trade direction AND beyond the previous candle's close, and
+  // (b) close on the rejection side of its own range (near the low for SELL / near
+  //     the high for BUY) — i.e. show an actual rejection, not just a directional
+  //     close. (b) is generic (close position in range), not a hardcoded candle
+  //     pattern, so it stays strategy-agnostic.
+  if (input.requireConfirmationCandle) {
+    const curr = input.lastCandle;
+    const prev = input.prevCandle;
+    if (!curr || !prev) {
+      return {
+        classification: 'reject',
+        reason: `Confirmation candle required, but prior-candle data is unavailable.`,
+        rejectCategory: 'confirmation_candle',
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
+    const confirmed =
+      direction === 'BUY'
+        ? curr.close > curr.open && curr.close > prev.close
+        : curr.close < curr.open && curr.close < prev.close;
+    const closePosition = assessClosePosition(curr, direction);
+    if (!confirmed || closePosition < 0.5) {
+      return {
+        classification: 'reject',
+        reason: !confirmed
+          ? `Confirmation candle required: the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation).`
+          : `Confirmation candle required: the last candle closed with direction but did not reject — close is only ${(closePosition * 100).toFixed(0)}% of the way toward ${direction === 'BUY' ? 'the high' : 'the low'} (no clear rejection candle).`,
+        rejectCategory: 'confirmation_candle',
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
+  }
+
+  // 7. Avoid ranging/choppy market — per-strategy opt-in.
+  //    FAIL-CLOSED: only an explicitly TRENDING regime passes. 'ranging' is rejected as
+  //    expected, and 'unknown' is rejected as well (missing EMA/candle context or an
+  //    inconclusive separation) — a range-averse strategy must not trade blind, and
+  //    silence must never be read as "trending".
+  if (input.avoidRangingMarket) {
+    const regime = assessMarketRegime(input.marketCtx, entryPrice);
+    if (regime.regime !== 'trending') {
+      return {
+        classification: 'reject',
+        reason: `Avoid-ranging ON: market regime is not confirmed trending (${regime.regime}: ${regime.reason}). Waiting for a trending market.`,
+        rejectCategory: 'ranging_market',
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
   }
 
   // ================================================
@@ -243,6 +538,11 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   const primaryAligned = isTrendAligned(input.primaryTrend, direction);
   const higherAligned = isTrendAligned(input.higherTrend, direction);
   const fullyAligned = primaryAligned && higherAligned;
+  // Viši TF je KONTEKST (za zone), ne filter: ako je eksplicitno protiv, samo
+  // umanjujemo confidence — nikada ne odbijamo zbog njega.
+  const higherAgainst = isTrendAgainst(input.higherTrend, direction);
+  // Za trendMode 'off' trend ne sme da blokira ni ACCEPT.
+  const primaryAgainstForAccept = isTrendAgainst(input.primaryTrend, direction);
 
   const strength = input.zoneStrength || 'moderate';
   const wick = assessWick(input.lastCandle, direction);
@@ -250,6 +550,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   // Node procenjena confidence (bez LLM-a)
   let confidence = 55; // base
   if (fullyAligned) confidence += 10;
+  if (higherAgainst) confidence -= HIGHER_TREND_AGAINST_CONFIDENCE_PENALTY;
   if (strength === 'strong') confidence += 15;
   else if (strength === 'weak') confidence -= 10;
   confidence += Math.round((wick - 50) / 5); // wick doprinos
@@ -266,7 +567,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   const pendingChecklistCount = input.pendingChecklistCount || 0;
   const hasPendingChecklist = pendingChecklistCount > 0;
 
-  // IVI slučaj: RR >= target + potpuno usklađen trend + jaka zona ILI jaka price-action
+  // IVI slučaj: RR >= target + USKLAĐEN TRADING TF + jaka zona ILI jaka price-action
   // wick reakcija → ACCEPT bez LLM-a.
   // ("jaka zona/wick" iz dogovorenog dizajna znači: snažna zona ILI jasna wick reakcija.)
   // ACCEPT je moguć SAMO kada checklista nema pending stavki —
@@ -282,10 +583,15 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   //   - 'moderate' zona + pristojna wick reakcija sada NIJE automatski ubija u gray.
   // Viši TF se tretira kao neutralan kad je 'unknown'/nedostupan (već je tako kroz
   // isTrendAligned), pa nedostatak višeg TF-a ne mora da blokira ACCEPT.
+  // Trend za ACCEPT traži samo PRIMARNI (trading) timeframe da bude usklađen —
+  // viši TF je kontekst za zone i ne sme da spusti dobar setup u gray zone.
   const strongZoneOrWick = strength === 'strong' || wick >= 60;
+  // Sa `trendMode: 'off'` trend ne sme da utiče NI na ACCEPT odluku (samo na confidence),
+  // pa se tada zahteva samo da trend nije protiv.
+  const primaryOkForAccept = trendMode === 'off' ? !primaryAgainstForAccept : primaryAligned;
   const clearAccept =
     actualRR >= targetRR &&
-    fullyAligned &&
+    primaryOkForAccept &&
     strongZoneOrWick &&
     !hasPendingChecklist;
 
@@ -301,6 +607,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
     return {
       classification: 'gray_zone',
       reason: `Gray zone (pending checklist) — LLM filter needed: ${grayParts.join('; ') || 'mixed signals'}.`,
+      rejectCategory: 'none',
       confidence,
       actualRR,
       sltp,
@@ -314,6 +621,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
         `Clear setup: RR 1:${actualRR.toFixed(2)} ≥ target 1:${targetRR.toFixed(1)}, ` +
         `trend aligned (primary ${input.primaryTrend}, higher ${input.higherTrend || 'n/a'}), ` +
         `strong zone + wick ${wick}. Node accepts without LLM.`,
+      rejectCategory: 'none',
       confidence,
       actualRR,
       sltp,
@@ -330,6 +638,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   return {
     classification: 'gray_zone',
     reason: `Gray zone — LLM filter needed: ${grayParts.join('; ') || 'mixed signals'}.`,
+    rejectCategory: 'none',
     confidence,
     actualRR,
     sltp,

@@ -17,6 +17,13 @@
 // ================================================
 
 /**
+ * Koliko strogo se primenjuje trend-following (per-strategy).
+ * Namerno lokalno definisan (identičan `TrendMode`-u iz node-decision.ts) da
+ * zone-parser ostane bez zavisnosti na engine module.
+ */
+export type TrendMode = 'strict' | 'soft' | 'off';
+
+/**
  * Jedna aktivna zona za pracenje.
  * Ovo je "rasparsirana" strategija — jedna strategija može generisati više zona
  * (ako ima više pair-ova ili više entry zona u opisu).
@@ -79,6 +86,25 @@ export interface ActiveZone {
   autoTradeEnabled?: boolean;
   /** Da li je partial TP + SL-to-breakeven uključen za ovu strategiju (default true) */
   partialTpEnabled?: boolean;
+  /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
+  enforceTargetRR?: boolean;
+  /**
+   * Per-strategy: koliko strogo se primenjuje trend-following.
+   * 'strict' | 'soft' | 'off' — vidi `TrendMode` u node-decision.ts.
+   * Viši timeframe NIKADA ne odbija (kontekst je za zone) — samo snizava confidence.
+   */
+  trendMode?: TrendMode;
+  /**
+   * @deprecated Koristi `trendMode`. Zadržano radi kompatibilnosti sa postojećim
+   * strategijama: `true` (bez `trendMode`) se tumači kao 'soft'.
+   */
+  trendFollowingOnly?: boolean;
+  /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
+  requireConfirmationCandle?: boolean;
+  /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
+  avoidRangingMarket?: boolean;
+  /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
+  inactiveSessions?: string[];
 }
 
 /**
@@ -131,6 +157,32 @@ export interface StrategyRaw {
    */
   partialTpEnabled?: boolean;
   /**
+   * Per-strategy opt-in: ako je true, trejd se odbija ukoliko actual RR padne
+   * ispod `riskRewardRatio` (strogi "no exceptions" minimum RR).
+   */
+  enforceTargetRR?: boolean;
+  /**
+   * Per-strategy: koliko strogo se primenjuje trend-following (trading timeframe).
+   * 'strict' | 'soft' | 'off'. Viši timeframe ne odbija ulaz — samo snizava confidence.
+   */
+  trendMode?: TrendMode;
+  /**
+   * @deprecated Koristi `trendMode`. `true` bez `trendMode` = 'soft'.
+   */
+  trendFollowingOnly?: boolean;
+  /**
+   * Per-strategy opt-in: zahtevaj confirmation candle. Ulaz se dozvoljava samo
+   * ako se poslednja sveća zatvorila u smeru trejda i iznad/ispod prethodne.
+   */
+  requireConfirmationCandle?: boolean;
+  /**
+   * Per-strategy opt-in: odbij ulaz kada tržište rangira / je choppy
+   * (EMA20/50 blizu = flat, ili česte promene smera = whipsaw).
+   */
+  avoidRangingMarket?: boolean;
+  /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
+  inactiveSessions?: string[];
+  /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.
    */
@@ -171,9 +223,18 @@ export interface TradingPlanRaw {
 /**
  * Rezultat parsiranja — sve zone za jednog korisnika.
  */
+/**
+ * Rezultat parsiranja trading plana.
+ *
+ * `warnings` su NETERMINALNE informacije za dijagnostiku konfiguracije — najvažnije:
+ *   - strategija bez eksplicitnih zona (Price Engine je NE prati; samo Auto-Trader radi
+ *     na dinamičkim zonama), i
+ *   - strategija bez zona kod koje je zona ipak izvučena iz TEKSTA opisa (fantomska zona).
+ */
 export interface ZoneParseResult {
   zones: ActiveZone[];
   errors: string[];
+  warnings: string[];
 }
 
 /**
@@ -252,6 +313,7 @@ export function parseTradingPlan(
   const result: ZoneParseResult = {
     zones: [],
     errors: [],
+    warnings: [],
   };
 
   // Odredi userId — može biti broj ili user objekat
@@ -292,7 +354,7 @@ export function parseTradingPlan(
         globalTimeframe,
         globalRiskPercent,
         globalAutoExecute,
-      });
+      }, result.warnings);
       result.zones.push(...strategyZones);
     } catch (err: any) {
       result.errors.push(`Strategija "${strategy.title || strategy.id}": ${err.message}`);
@@ -330,7 +392,8 @@ function parseStrategy(
   strategy: StrategyRaw,
   userId: number,
   defaultEnvironment: 'demo' | 'real',
-  globalSettings?: GlobalSettings
+  globalSettings?: GlobalSettings,
+  warnings?: string[]
 ): ActiveZone[] {
   const zones: ActiveZone[] = [];
   const strategyId = strategy.id || '';
@@ -361,11 +424,19 @@ function parseStrategy(
     const parsedFromDesc = parseZoneFromDescription(strategyDescriptionRaw);
     if (parsedFromDesc) {
       rawZones = [{ min: parsedFromDesc.rawMin, max: parsedFromDesc.rawMax }];
+      warnings?.push(
+        `Strategy "${strategyName}": no explicit entry zones — the Price Engine will use the zone parsed from the DESCRIPTION ` +
+        `(${parsedFromDesc.rawMin}-${parsedFromDesc.rawMax}). Add entry zones in Plan & Rules to control this explicitly.`
+      );
     }
   }
 
   // Ako ni posle svega nemamo zone, preskoči strategiju
   if (rawZones.length === 0) {
+    warnings?.push(
+      `Strategy "${strategyName}": no entry zones → the Price Engine does NOT monitor it. ` +
+      `(Auto-Trade builds its own zones from the live market, so it can still trade this strategy.)`
+    );
     return zones;
   }
 
@@ -390,6 +461,7 @@ function parseStrategy(
 
   // Ako nema ni jednog para, preskoči
   if (pairs.length === 0) {
+    warnings?.push(`Strategy "${strategyName}": no pairs could be resolved → skipped (no zones created).`);
     return zones;
   }
 
@@ -464,6 +536,13 @@ function parseStrategy(
         active: true,
         autoTradeEnabled: strategy.autoTradeEnabled === true,
         partialTpEnabled: strategy.partialTpEnabled !== false, // default true
+        // Per-strategy trade-quality gates (opt-in)
+        enforceTargetRR: strategy.enforceTargetRR === true,
+        trendMode: strategy.trendMode,
+        trendFollowingOnly: strategy.trendFollowingOnly === true,
+        requireConfirmationCandle: strategy.requireConfirmationCandle === true,
+        avoidRangingMarket: strategy.avoidRangingMarket === true,
+        inactiveSessions: strategy.inactiveSessions,
         // Ako je korisnik postavio RR u strategiji, prosledi ga u zonu
         ...(riskRewardRatio !== undefined ? { riskRewardRatio, rrSource } : {}),
       });

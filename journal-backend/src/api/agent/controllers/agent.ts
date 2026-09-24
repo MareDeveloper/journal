@@ -408,6 +408,50 @@ export default ({ strapi }) => ({
   },
 
   /**
+   * GET /api/agent/engine-logs
+   * Server-persisted engine logs + AI reasoning for the current user.
+   * These are recorded by the engines themselves, so the history is available
+   * even when the user was logged out / not on the page.
+   */
+  async engineLogs(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      const { getEngineLogs } = await import('../../../services/engine-log-store.js');
+      const logs = await getEngineLogs(strapi, userId);
+      return { data: logs };
+    } catch (error: any) {
+      strapi.log.error('[Agent] Engine logs load failed:', error.message);
+      return ctx.internalServerError('Failed to load engine logs');
+    }
+  },
+
+  /**
+   * DELETE /api/agent/engine-logs
+   * Clear the stored engine logs + AI reasoning for the current user.
+   */
+  async clearEngineLogs(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in.');
+    }
+
+    try {
+      const userId = typeof user.id === 'number' ? user.id : parseInt(user.id, 10);
+      const { clearEngineLogs } = await import('../../../services/engine-log-store.js');
+      await clearEngineLogs(strapi, userId);
+      return { message: 'Engine logs cleared successfully' };
+    } catch (error: any) {
+      strapi.log.error('[Agent] Engine logs clear failed:', error.message);
+      return ctx.internalServerError('Failed to clear engine logs');
+    }
+  },
+
+  /**
    * DELETE /api/agent/ai-reasoning
    * Clear all AI reasoning logs for a user
    */

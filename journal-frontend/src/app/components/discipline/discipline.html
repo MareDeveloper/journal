@@ -146,6 +146,36 @@
                                 <i class="fa-solid fa-robot"></i> Auto Trade
                             </span>
                         </div>
+                        <!-- Trade-quality gates (opt-in) -->
+                        <div class="card-gates"
+                             *ngIf="strategy.enforceTargetRR || (strategy.trendMode && strategy.trendMode !== 'off') || strategy.requireConfirmationCandle || strategy.avoidRangingMarket">
+                            <span class="gate-badge" *ngIf="strategy.enforceTargetRR" title="Rejects trades below the minimum Risk:Reward">
+                                <i class="fa-solid fa-scale-balanced"></i> RR guard
+                            </span>
+                            <span class="gate-badge" *ngIf="strategy.trendMode && strategy.trendMode !== 'off'"
+                                  [title]="strategy.trendMode === 'strict' ? 'Requires an explicitly aligned trading-timeframe trend (neutral is rejected)' : 'Rejects entries against the trading-timeframe trend'">
+                                <i class="fa-solid fa-arrow-trend-up"></i>
+                                {{ strategy.trendMode === 'strict' ? 'Trend: strict' : 'Trend: soft' }}
+                            </span>
+                            <span class="gate-badge" *ngIf="strategy.requireConfirmationCandle" title="Waits for a confirmation candle">
+                                <i class="fa-solid fa-check-double"></i> Confirm
+                            </span>
+                            <span class="gate-badge" *ngIf="strategy.avoidRangingMarket" title="Skips ranging / choppy markets">
+                                <i class="fa-solid fa-water"></i> No range
+                            </span>
+                        </div>
+                        <div class="card-no-zones" *ngIf="!strategy.zones || strategy.zones.length === 0"
+                             title="The Price Engine only monitors strategies with explicit entry zones. Without zones it skips this strategy — Auto-Trade (if enabled) still builds its own zones from the live market.">
+                            <span class="no-zones-badge">
+                                <i class="fa-solid fa-triangle-exclamation"></i> No zones — Price Engine skips it
+                            </span>
+                        </div>
+                        <!-- Inactive trading session (soft gate) -->
+                        <div class="card-session" *ngIf="isStrategyInactiveBySession(strategy)">
+                            <span class="session-badge">
+                                <i class="fa-solid fa-clock"></i> Paused ({{ getActiveInactiveSession(strategy) }} session)
+                            </span>
+                        </div>
                         <div class="card-actions">
                             <button class="btn-icon-sm" (click)="openEditStrategyForm(strategy)" title="Edit">
                                 <i class="fa-solid fa-pen"></i>
@@ -161,7 +191,10 @@
                                 <span class="toggle-title">Strategy</span>
                                 <div class="toggle-control">
                                     <label class="strategy-toggle">
-                                        <input type="checkbox" [checked]="strategy.active !== false" (change)="toggleStrategyActive(i, $event)">
+                                        <input type="checkbox"
+                                               [checked]="strategy.active !== false && !isStrategyInactiveBySession(strategy)"
+                                               (change)="toggleStrategyActive(i, $event)"
+                                               [disabled]="isStrategyInactiveBySession(strategy)">
                                         <span class="toggle-slider"></span>
                                     </label>
                                     <span class="toggle-label" [class.active]="strategy.active !== false">
@@ -173,9 +206,9 @@
                                 <div class="toggle-control">
                                     <label class="auto-trade-toggle">
                                         <input type="checkbox" 
-                                               [checked]="strategy.autoTradeEnabled === true"
+                                               [checked]="strategy.autoTradeEnabled === true && !isStrategyInactiveBySession(strategy)"
                                                (change)="toggleAutoTrade(i, $event)"
-                                               [disabled]="strategy.active === false || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
+                                               [disabled]="strategy.active === false || isStrategyInactiveBySession(strategy) || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
                                         <span class="toggle-slider"></span>
                                     </label>
                                 </div>
@@ -371,6 +404,70 @@
                         When enabled, AI can automatically improve your zone boundaries based on market structure analysis.
                         Your zones will be updated when better levels are found.
                     </p>
+                </div>
+
+                <!-- Trade-quality gates (opt-in) -->
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormEnforceRR" id="enforce-rr-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Enforce minimum Risk:Reward</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, a trade is rejected unless it offers at least the Risk:Reward set above (the target is extended if the engine would otherwise pick a lower RR).
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label>Trend-following strength (trading timeframe)</label>
+                    <select [(ngModel)]="strategyFormTrendMode" id="trend-mode-select" class="select-input">
+                        <option value="soft">Soft — reject only when the trading-timeframe trend is against (neutral passes) · recommended</option>
+                        <option value="strict">Strict — require the trading-timeframe trend to be explicitly aligned (neutral is rejected)</option>
+                        <option value="off">Off — trend never rejects (affects confidence only)</option>
+                    </select>
+                    <p class="text-hint">
+                        The trend of the timeframe you trade is the only one that can block an entry.
+                        The higher timeframe is used for zone placement context and can only lower the confidence —
+                        it never blocks a trade. (RR guard, confirmation candle and range filter are separate switches below.)
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormConfirmation" id="confirmation-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Require a confirmation candle</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, entry is allowed only after a candle closes in the trade direction beyond the previous candle (signal candle → confirmation candle).
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormAvoidRange" id="avoid-range-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Avoid ranging / choppy markets</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled, no entry is taken while the market is ranging (flat EMAs) or choppy (frequent reversals / whipsaws). The system waits for a trending market.
+                    </p>
+                </div>
+
+                <div class="form-group">
+                    <label>Inactive trading sessions</label>
+                    <p class="text-hint">
+                        Pick the sessions (UTC) during which this strategy will be paused. It turns back on automatically when the session ends.
+                    </p>
+                    <div class="session-checkboxes">
+                        <label class="checkbox-label" *ngFor="let opt of sessionOptions">
+                            <input type="checkbox"
+                                   [checked]="strategyFormInactiveSessions.includes(opt.value)"
+                                   (change)="toggleInactiveSession(opt.value, $event)">
+                            <span class="checkbox-custom"></span>
+                            <span>{{ opt.label }}</span>
+                        </label>
+                    </div>
                 </div>
             </div>
 

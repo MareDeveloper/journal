@@ -188,6 +188,10 @@
       "type": "text",
       "private": false
     },
+    "engine_logs": {
+      "type": "json",
+      "private": false
+    },
     "learning_profile": {
       "type": "json",
       "private": false,

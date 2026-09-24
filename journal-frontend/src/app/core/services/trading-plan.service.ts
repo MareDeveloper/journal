@@ -91,6 +91,29 @@ export interface Strategy {
    * Samo jedna strategija može imati ovo uključeno istovremeno.
    */
   autoTradeEnabled?: boolean;
+  /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
+  enforceTargetRR?: boolean;
+  /** Per-strategy: trend-following only — odbij counter-trend ulaze. */
+  /**
+   * Koliko strogo se primenjuje trend-following (trading timeframe).
+   * 'strict' = traži eksplicitno usklađen trend (neutral pada);
+   * 'soft'   = odbija samo ako je trading-timeframe trend PROTIV (neutral prolazi) — default;
+   * 'off'    = trend ne odbija (samo utiče na confidence).
+   *
+   * Viši timeframe NIKADA ne odbija — on je kontekst za definisanje zona i može
+   * samo da snizi confidence.
+   */
+  trendMode?: 'strict' | 'soft' | 'off';
+  /**
+   * @deprecated Koristi `trendMode`. `true` bez `trendMode` = 'soft'.
+   */
+  trendFollowingOnly?: boolean;
+  /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
+  requireConfirmationCandle?: boolean;
+  /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
+  avoidRangingMarket?: boolean;
+  /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
+  inactiveSessions?: string[];
   /**
    * Rezultat AI analize zona (Phase 0) — keširan da ne pozivamo LLM opet.
    * Popunjava se nakon što LLM validira zone.

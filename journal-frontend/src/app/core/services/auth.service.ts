@@ -56,12 +56,6 @@ export class AuthService {
   );
   public autoTradeAccess$ = this.autoTradeAccessSubject.asObservable();
 
-  // BehaviorSubject za Learning Engine access status
-  private learningAccessSubject = new BehaviorSubject<boolean>(
-    localStorage.getItem('learning_access') === 'true'
-  );
-  public learningAccess$ = this.learningAccessSubject.asObservable();
-
   // ===== /user-settings/me bandwidth cache =====
   // getCurrentUser() vraća pun red korisnika iz baze i poziva se sa više mesta
   // (SocketService, Analytics, AutoTraderUi...) praktično istovremeno. Da bismo
@@ -207,7 +201,6 @@ export class AuthService {
     localStorage.removeItem('is_owner');
     localStorage.removeItem('ai_trader_access');
     localStorage.removeItem('auto_trade_access');
-    localStorage.removeItem('learning_access');
     localStorage.removeItem('mentor_trading_style');
     localStorage.removeItem('journal_theme_mode');
 
@@ -217,7 +210,6 @@ export class AuthService {
     this.isOwnerSubject.next(false);
     this.aiTraderAccessSubject.next(false);
     this.autoTradeAccessSubject.next(false);
-    this.learningAccessSubject.next(false);
 
     this.invalidateUserCache();
   }
@@ -287,12 +279,6 @@ export class AuthService {
     return this.autoTradeAccessSubject.getValue();
   }
 
-  /** Proverava da li korisnik ima pristup Learning Engine funkcijama (Backtest, Playbook, signature matching) */
-  hasLearningAccess(): boolean {
-    // Owner i ostali - svi moraju biti u ai_learning_users listi
-    return this.learningAccessSubject.getValue();
-  }
-
   /** Vraća trenutnu ulogu korisnika */
   getCurrentRole(): string {
     return this.userRoleSubject.getValue();
@@ -340,11 +326,6 @@ export class AuthService {
         if (user && user.hasAutoTradeAccess !== undefined) {
           this.autoTradeAccessSubject.next(user.hasAutoTradeAccess);
           localStorage.setItem('auto_trade_access', String(user.hasAutoTradeAccess));
-        }
-        // Store Learning Engine access
-        if (user && user.hasLearningAccess !== undefined) {
-          this.learningAccessSubject.next(user.hasLearningAccess);
-          localStorage.setItem('learning_access', String(user.hasLearningAccess));
         }
         // Popuni bandwidth cache
         this.cachedUserSubject.next(user);
@@ -439,11 +420,6 @@ export class AuthService {
   /** POST /user-settings/toggle-auto-trade-access - toggle Auto-Trade approval for a user (owner only) */
   toggleAutoTradeAccess(userId: number, allow: boolean): Observable<any> {
     return this.http.post(`${this.apiUrl}/user-settings/toggle-auto-trade-access`, { userId, allow });
-  }
-
-  /** POST /user-settings/toggle-learning-engine-access - grant/revoke Learning Engine features for a user (owner only) */
-  toggleLearningEngineAccess(userId: number, allow: boolean): Observable<any> {
-    return this.http.post(`${this.apiUrl}/user-settings/toggle-learning-engine-access`, { userId, allow });
   }
 
   private loadAccountTypeFromServer(): void {

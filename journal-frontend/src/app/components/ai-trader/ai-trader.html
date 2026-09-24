@@ -34,6 +34,31 @@
         </div>
 
         <div class="engine-log-body" *ngIf="!engineLogsCollapsed">
+          <!-- DNEVNI REZIME ODBIJANJA: koji sloj i zašto odbija setup-e -->
+          <div class="reject-summary" *ngIf="rejectionSummary.length > 0">
+            <div class="reject-summary-title">
+              <i class="fa-solid fa-filter-circle-xmark"></i>
+              Today's rejections by reason
+              <span class="reject-summary-hint" title="'node' = hard filteri pre LLM-a (trend/RR/SL/candle/range). 'llm' = LLM kao da/ne filter.">
+                (node vs LLM)
+              </span>
+            </div>
+            <div class="reject-summary-rows">
+              <div class="reject-summary-row" *ngFor="let r of rejectionSummary">
+                <span class="reject-cat">{{ r.label }}</span>
+                <span class="reject-counts">
+                  <span class="reject-chip reject-chip-node" *ngIf="r.node > 0" title="Node hard filter">
+                    node {{ r.node }}
+                  </span>
+                  <span class="reject-chip reject-chip-llm" *ngIf="r.llm > 0" title="LLM filter">
+                    LLM {{ r.llm }}
+                  </span>
+                  <span class="reject-total">{{ r.total }}×</span>
+                </span>
+              </div>
+            </div>
+          </div>
+
           <!-- AI Monitoring is OFF -- PE ne radi -->
           <div class="engine-log-empty" *ngIf="engineLogs.length === 0 && !aiMonitoringEnabled">
             <i class="fa-solid fa-circle-pause" style="color: var(--warning-color);"></i>

@@ -121,13 +121,17 @@ export class AiService {
     const url = 'https://api.deepseek.com';
 
     const requestBody: DeepSeekRequest = {
-      model: 'deepseek-chat',
+      // Keep in sync with the backend (src/services/llm-model.ts): `deepseek-flash` is
+      // DeepSeek-V4.1-Flash. `deepseek-chat` is a legacy id that is no longer in the
+      // official model list.
+      model: 'deepseek-flash',
       messages: [
         { role: 'system', content: 'You are a professional trading coach analyzing a trader\'s journal. Provide concise, actionable insights.' },
         { role: 'user', content: promptText }
       ],
-      thinking: { type: 'enabled' },
-      reasoning_effort: 'high',
+      // Thinking is ON by default at DeepSeek (effort=high). These light journal insights
+      // don't need it, and it costs latency.
+      thinking: { type: 'disabled' },
       stream: false
     };
 

@@ -20,7 +20,21 @@
  */
 
 import { getCapitalStream } from './capital-stream';
-import { checkBacktestGate } from './backtest-data';
+
+/**
+ * Normalize a Capital.com epic for comparison. The tracked position stores the
+ * short/resolved form (e.g. "GOLD", "US500", "EURUSD"), while the WebSocket tick
+ * feed emits the full epic (e.g. "CS.D.GOLD.TODAY.IP", "CS.D.US500.TODAY.IP").
+ * Without stripping the "CS.D." prefix and the ".TODAY/.SPOT/.WEEKLY/.MONTHLY"
+ * suffix the two never match, so partial-TP + BE would silently never fire.
+ * This mirrors the normalizeEpic() used in price-engine / auto-trader / market-data.
+ */
+function normalizeEpic(epic: string | undefined | null): string {
+  return (epic || '')
+    .toUpperCase()
+    .replace(/^CS\.D\./, '')
+    .replace(/\.(?:TODAY|SPOT|WEEKLY|MONTHLY)\..+$/, '');
+}
 
 interface TrackedRule {
   userId: number;
@@ -30,10 +44,30 @@ interface TrackedRule {
   direction: 'BUY' | 'SELL';
   entryLevel: number;
   stopLoss: number;
+  /** Main take-profit level (broker-managed). Used to compute trailing-SL levels. */
+  takeProfit: number;
   partialTpEnabled: boolean;
   size: number;
   /** Set true once the 1R partial has been executed for this position. */
   partialDone: boolean;
+  /**
+   * Trailing-SL stage (only meaningful once `partialDone` is true):
+   *   0 = partial not done / breakeven not yet applied
+   *   1 = SL at breakeven (entry); waiting for 50% of profit
+   *   2 = SL at 25% of profit; waiting for 75% of profit
+   *   3 = SL at 50% of profit; trailing complete
+   * Initialized to 0 by `trackPosition()` — callers need not provide it.
+   */
+  trailStage?: number;
+  /**
+   * The stop level currently live on the broker. Updated on every SUCCESSFUL
+   * move and used as the ratchet baseline — the SL is only ever moved in the
+   * favourable direction (up for BUY, down for SELL), never backwards.
+   * Initialized to `stopLoss` by `trackPosition()`.
+   */
+  currentStopLoss?: number;
+  /** Throttle for the breakeven retry (ms since epoch). Internal. */
+  lastBeAttemptAt?: number;
   /** Snapshot of the setup/zone that generated this position (for setup_snapshot). */
   setupSnapshot?: any;
 }
@@ -62,6 +96,10 @@ let removeListener: (() => void) | null = null;
 export function trackPosition(rule: TrackedRule): void {
   const key = `${rule.userId}:${rule.positionId}:${rule.epic}`;
   rule.partialDone = false;
+  rule.trailStage = 0;
+  // Ratchet baseline starts at the SL that is live right after the entry
+  // (callers must pass the RE-ANCHORED SL, i.e. relative to the real fill).
+  rule.currentStopLoss = rule.stopLoss;
   tracked.set(key, rule);
 }
 
@@ -142,16 +180,30 @@ export async function initializeTradeManager(strapi: any): Promise<void> {
 async function processTick(strapi: any, tick: { epic: string; bid: number; ask: number; timestamp: number }): Promise<void> {
   if (!enabled) return;
 
-  // Honor the backtest gate: pause partial management while a backtest data
-  // download is draining the API bucket (prevents starving live orders).
-  const gate = checkBacktestGate();
-  if (gate.busy) return;
-
   for (const [key, rule] of tracked.entries()) {
-    if (rule.partialDone) continue;
     if (!rule.partialTpEnabled) continue;
-    // Match by epic (positionId/epic are stable identities).
-    if (rule.epic.toUpperCase() !== (tick.epic || '').toUpperCase()) continue;
+    // Match by epic (positionId/epic are stable identities). Normalize both sides
+    // so the short tracked epic matches Capital.com's full tick epic format.
+    if (normalizeEpic(rule.epic) !== normalizeEpic(tick.epic)) continue;
+
+    // Once the 1R partial has fired we manage the stop. If the breakeven move has
+    // not been confirmed yet (rejected / WS hiccup), retry it BEFORE trailing —
+    // otherwise the trailing would run off a stop that was never actually moved.
+    if (rule.partialDone) {
+      if ((rule.trailStage ?? 0) < 1) {
+        // Throttle the retry so a permanently-rejected level can't hit the API
+        // on every tick (the global rate limiter is shared with live orders).
+        const now = Date.now();
+        if (!rule.lastBeAttemptAt || now - rule.lastBeAttemptAt > 5000) {
+          rule.lastBeAttemptAt = now;
+          const beMoved = await moveStopLoss(strapi, rule, rule.entryLevel);
+          if (beMoved) rule.trailStage = 1;
+        }
+      } else {
+        await trailStop(strapi, rule, tick);
+      }
+      continue;
+    }
 
     const risk = Math.abs(rule.entryLevel - rule.stopLoss);
     if (risk <= 0) continue;
@@ -169,43 +221,179 @@ async function processTick(strapi: any, tick: { epic: string; bid: number; ask: 
     rule.partialDone = true; // set before awaiting to avoid duplicate ticks firing
     log(strapi, `🎯 ${rule.direction} ${rule.epic} hit 1R (${tick.bid.toFixed(5)}). Closing 50%, moving SL to BE.`);
 
-    const halfSize = Math.max(rule.size / 2, 0.01);
-
     // Close 50% (best-effort; failure doesn't block the BE move).
     try {
-      await closeHalf(strapi, rule, halfSize);
+      await closeHalf(strapi, rule);
     } catch (err: any) {
       strapi.log.warn(`[TradeManager] Partial close failed for ${rule.positionId}: ${err.message}`);
     }
 
-    // Move SL to breakeven (entry).
-    try {
-      await moveToBreakeven(strapi, rule);
-    } catch (err: any) {
-      strapi.log.warn(`[TradeManager] SL→BE move failed for ${rule.positionId}: ${err.message}`);
+    // Move SL to breakeven (entry). Stage 1 is only set on a CONFIRMED move —
+    // if it fails, the next tick retries (see the partialDone branch above).
+    const beOk = await moveStopLoss(strapi, rule, rule.entryLevel);
+    rule.trailStage = beOk ? 1 : 0;
+    if (!beOk) {
+      strapi.log.warn(
+        `[TradeManager] SL→BE not confirmed for ${rule.positionId} — will retry before trailing.`
+      );
     }
-
-    // Position fully managed — keep tracking only for cleanup; mark done.
-    rule.partialDone = true;
   }
 }
 
-/** Close roughly half of a position via ai-trader's rate-limited wrapper. */
-async function closeHalf(strapi: any, rule: TrackedRule, size: number): Promise<void> {
-  const { closePosition, modifyPosition } = await import('../api/ai-trader/services/ai-trader.js');
-  const res = await closePosition(strapi, rule.userId, rule.environment, rule.positionId, size);
+/**
+ * Close roughly half of a position via ai-trader's rate-limited wrapper.
+ *
+ * The nominal "close 50%" is `rule.size / 2`, but that value must be a valid deal
+ * size for the instrument (a multiple of the dealing-rules increment and at least
+ * `minDealSize`), otherwise Capital.com rejects the partial close. We round the
+ * half DOWN to a valid increment and skip the partial close entirely (moving
+ * straight to SL→breakeven) when a valid partial isn't possible — e.g. a
+ * minimum-sized position that can't be split any further.
+ */
+async function closeHalf(strapi: any, rule: TrackedRule): Promise<void> {
+  const { closePosition, getDealingRules, adjustSizeForDealingRules } =
+    await import('../api/ai-trader/services/ai-trader.js');
+
+  const rules = await getDealingRules(strapi, rule.userId, rule.environment, rule.epic);
+  const half = rule.size / 2;
+  const { adjustedSize, belowMinimum } = adjustSizeForDealingRules(half, rules.minDealSize, rules.increment);
+
+  // A valid partial must be > 0, strictly less than the full position, and leave a
+  // remainder that is itself >= minDealSize (Capital.com rejects otherwise).
+  const remaining = rule.size - adjustedSize;
+  if (belowMinimum || adjustedSize <= 0 || adjustedSize >= rule.size || remaining < rules.minDealSize) {
+    strapi.log.warn(
+      `[TradeManager] Skipping partial close for ${rule.positionId}: half ${half} is not a valid deal size ` +
+        `(min=${rules.minDealSize}, inc=${rules.increment}). Moving SL to BE only.`
+    );
+    return;
+  }
+
+  const res = await closePosition(strapi, rule.userId, rule.environment, rule.positionId, adjustedSize);
   if (res.status !== 'CLOSED') {
     strapi.log.warn(`[TradeManager] closePosition returned ${res.status}: ${res.reason}.`);
   }
 }
 
-/** Move SL to breakeven via ai-trader's rate-limited wrapper. */
-async function moveToBreakeven(strapi: any, rule: TrackedRule): Promise<void> {
+/**
+ * Move the stop loss to a specific level via ai-trader's rate-limited wrapper.
+ *
+ * SAFETY — this is the ratchet that prevents the "breakeven that isn't" bug:
+ *   - the new level must be strictly BETTER than the level currently live
+ *     (higher for BUY, lower for SELL). A worse/equal level is refused, so a bad
+ *     computation can never widen risk.
+ *   - once the trade has moved into profit (partial fired), the SL is never
+ *     allowed to sit below the entry (BUY) / above the entry (SELL) — a
+ *     "breakeven" move that would actually lock in a loss is refused.
+ *   - `currentStopLoss` is only updated when Capital.com confirms MODIFIED, so a
+ *     REJECTED move leaves the baseline intact and will be retried on the next tick.
+ *
+ * @returns true only when the broker confirmed the move.
+ */
+async function moveStopLoss(strapi: any, rule: TrackedRule, level: number): Promise<boolean> {
+  const isBuy = rule.direction === 'BUY';
+  const current = rule.currentStopLoss ?? rule.stopLoss;
+
+  // Ratchet: only ever tighten.
+  if (isBuy && level <= current) return true; // already at/above — nothing to do
+  if (!isBuy && level >= current) return true;
+
+  // Profit floor: never place the stop on the losing side of the entry once the
+  // position is being managed (this is what turned "breakeven" into a real loss).
+  if (isBuy && level < rule.entryLevel) {
+    strapi.log.warn(
+      `[TradeManager] ⛔ Refusing SL ${level} for BUY ${rule.positionId}: below entry ${rule.entryLevel} (would lock a loss). Keeping ${current}.`
+    );
+    return false;
+  }
+  if (!isBuy && level > rule.entryLevel) {
+    strapi.log.warn(
+      `[TradeManager] ⛔ Refusing SL ${level} for SELL ${rule.positionId}: above entry ${rule.entryLevel} (would lock a loss). Keeping ${current}.`
+    );
+    return false;
+  }
+
   const { modifyPosition } = await import('../api/ai-trader/services/ai-trader.js');
-  // Breakeven = SL moved to entry (small buffer to avoid instant stop-out gap).
-  const be = rule.entryLevel;
-  const res = await modifyPosition(strapi, rule.userId, rule.environment, rule.positionId, { stopLoss: be });
+  const res = await modifyPosition(strapi, rule.userId, rule.environment, rule.positionId, { stopLoss: level });
   if (res.status !== 'MODIFIED') {
-    strapi.log.warn(`[TradeManager] modifyPosition returned ${res.status}: ${res.reason}.`);
+    // Do NOT advance state — the next tick will retry this exact level.
+    strapi.log.warn(
+      `[TradeManager] modifyPosition returned ${res.status}${res.reason ? `: ${res.reason}` : ''}. ` +
+        `SL stays ${current} (will retry).`
+    );
+    return false;
+  }
+  rule.currentStopLoss = level;
+  // Reflect the live stop on the in-memory snapshot AND on the OPEN journal trade,
+  // so the trade detail page shows the stop that is ACTUALLY live (BE / trailed)
+  // instead of the value captured when the position was opened.
+  if (rule.setupSnapshot) rule.setupSnapshot.stopLoss = level;
+  await persistStopToJournal(strapi, rule, level);
+  return true;
+}
+
+/**
+ * Best-effort: write the live stop onto the OPEN journal trade for this position
+ * (matched by `external_id` = Capital positionId). Never throws and never blocks
+ * trading — a failed journal write must not affect the position.
+ */
+async function persistStopToJournal(strapi: any, rule: TrackedRule, level: number): Promise<void> {
+  try {
+    const q = strapi?.db?.query?.('api::trade.trade');
+    if (!q?.updateMany) return;
+    await q.updateMany({
+      where: { external_id: rule.positionId, status_type: 'open' },
+      data: { stop_loss: level },
+    });
+  } catch {
+    // best-effort only
+  }
+}
+
+/**
+ * Trailing stop after the 1R partial has fired. "Profit" is the full entry→TP
+ * distance. As price climbs deeper into profit we ratchet the SL up to lock in a
+ * growing fraction of it:
+ *
+ *   at 50% of profit → SL to 25% of profit
+ *   at 75% of profit → SL to 50% of profit
+ *
+ * Each step is guarded by `trailStage` so it fires at most once and never moves the
+ * SL backwards. If the price pulls back and touches the SL, the locked profit is kept.
+ */
+async function trailStop(strapi: any, rule: TrackedRule, tick: { bid: number }): Promise<void> {
+  // Not ready to trail yet (partial/breakeven still in flight).
+  const stage = rule.trailStage ?? 0;
+  if (stage < 1) return;
+
+  const tp = rule.takeProfit;
+  if (!tp || tp <= 0) return;
+  const profit = Math.abs(tp - rule.entryLevel);
+  if (profit <= 0) return;
+
+  const isBuy = rule.direction === 'BUY';
+  // Level N% into profit (positive offset from entry toward TP).
+  const profitLevel = (pct: number) =>
+    isBuy ? rule.entryLevel + profit * pct : rule.entryLevel - profit * pct;
+
+  // Stage 1 → 2: 50% profit → SL to 25% profit.
+  if (stage <= 1) {
+    const hit = isBuy ? tick.bid >= profitLevel(0.5) : tick.bid <= profitLevel(0.5);
+    if (hit) {
+      const sl = profitLevel(0.25);
+      log(strapi, `📈 ${rule.direction} ${rule.epic} at 50% profit → SL to 25% (${sl.toFixed(5)}).`);
+      // Only advance when the broker confirms — otherwise retry next tick.
+      if (await moveStopLoss(strapi, rule, sl)) rule.trailStage = 2;
+    }
+  }
+
+  // Stage 2 → 3: 75% profit → SL to 50% profit.
+  if (stage <= 2) {
+    const hit = isBuy ? tick.bid >= profitLevel(0.75) : tick.bid <= profitLevel(0.75);
+    if (hit) {
+      const sl = profitLevel(0.5);
+      log(strapi, `📈 ${rule.direction} ${rule.epic} at 75% profit → SL to 50% (${sl.toFixed(5)}).`);
+      if (await moveStopLoss(strapi, rule, sl)) rule.trailStage = 3;
+    }
   }
 }

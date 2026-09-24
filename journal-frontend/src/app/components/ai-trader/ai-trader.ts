@@ -163,6 +163,51 @@ export class AiTrader implements OnInit, OnDestroy {
   engineLogs: PriceEngineLogEvent[] = [];
   engineLogsCollapsed: boolean = false;
   private readonly MAX_ENGINE_LOGS = 500;
+
+  /**
+   * Dnevni rezime odbijanja po kategoriji (od lokalnog ponoća).
+   * Služi da se vidi KOJI sloj i ZAŠTO odbija setup-e najčešće
+   * (node hard filteri vs LLM kao da/ne filter).
+   */
+  readonly REJECT_CATEGORY_LABELS: Record<string, string> = {
+    primary_trend_against: 'Trend (trading TF) against',
+    trend_not_confirmed: 'Trend not confirmed (strict)',
+    rr_below_min: 'RR below 1:1',
+    rr_below_target: 'RR below strategy target',
+    sl_out_of_bounds: 'SL out of style bounds',
+    confirmation_candle: 'No confirmation candle',
+    ranging_market: 'Ranging / choppy market',
+    llm_rejected: 'LLM filter rejected',
+    no_setup: 'No setup',
+  };
+
+  get rejectionSummary(): Array<{ category: string; label: string; node: number; llm: number; total: number }> {
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const since = todayStart.getTime();
+
+    const byCategory = new Map<string, { node: number; llm: number }>();
+    for (const log of this.engineLogs) {
+      if ((log?.timestamp ?? 0) < since) continue;
+      const category = log?.rejectCategory;
+      if (!category || category === 'none') continue;
+      const entry = byCategory.get(category) || { node: 0, llm: 0 };
+      if (log.rejectSource === 'node') entry.node++;
+      else if (log.rejectSource === 'llm') entry.llm++;
+      else entry.node++; // legacy log bez rejectSource
+      byCategory.set(category, entry);
+    }
+
+    return Array.from(byCategory.entries())
+      .map(([category, counts]) => ({
+        category,
+        label: this.REJECT_CATEGORY_LABELS[category] || category,
+        node: counts.node,
+        llm: counts.llm,
+        total: counts.node + counts.llm,
+      }))
+      .sort((a, b) => b.total - a.total);
+  }
   /** localStorage key so engine logs survive page changes / refresh / logout. */
   private readonly ENGINE_LOG_STORAGE_KEY = 'ai_trader_engine_logs';
   private engineLogSub: Subscription | null = null;
@@ -223,6 +268,8 @@ export class AiTrader implements OnInit, OnDestroy {
     this.isOwner = this.authService.isOwner();
     // Restore persisted engine logs (survive page change / refresh / logout).
     this.loadEngineLogs();
+    // Merge the server-persisted history (recorded while logged out / away).
+    this.loadServerEngineLogs();
 
     // Check if user has AI Trader access (owner always has access)
     if (!this.authService.hasAiTraderAccess()) {
@@ -627,7 +674,7 @@ export class AiTrader implements OnInit, OnDestroy {
       const riskAmount = balance * riskDec;
       const priceRisk = Math.abs(entryPrice - sl);
       calculatedSize = priceRisk > 0 
-        ? Math.round((riskAmount / priceRisk) * 100) / 100 
+        ? Math.floor((riskAmount / priceRisk) * 100) / 100 
         : 0;
       actualRiskAmount = calculatedSize * priceRisk;
       actualRiskPercent = riskBasisBalance > 0 ? (actualRiskAmount / riskBasisBalance) * 100 : 0;
@@ -734,7 +781,7 @@ export class AiTrader implements OnInit, OnDestroy {
       const riskAmount = balance * riskPercent;
       const priceRisk = Math.abs(entryPrice - sl);
       finalSize = priceRisk > 0 
-        ? Math.round((riskAmount / priceRisk) * 100) / 100 
+        ? Math.floor((riskAmount / priceRisk) * 100) / 100 
         : 0;
 
       finalSize = capSizeByNotional(finalSize, entryPrice, balance);
@@ -777,7 +824,7 @@ export class AiTrader implements OnInit, OnDestroy {
     const riskPercent = this.settings.riskPercent / 100;
     const riskAmount = balance * riskPercent;
     const calculatedSize = priceRisk > 0 
-      ? Math.round((riskAmount / priceRisk) * 100) / 100 
+      ? Math.floor((riskAmount / priceRisk) * 100) / 100 
       : 0;
 
     const finalSize = capSizeByNotional(calculatedSize, entryPrice, balance);
@@ -1102,12 +1149,13 @@ export class AiTrader implements OnInit, OnDestroy {
    */
   getEngineLogStatusIcon(log: PriceEngineLogEvent): string {
     const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed', 'node_accepted'];
-    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject'];
+    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject', 'loss_history_blocked', 'news_blocked'];
 
     if (successStatuses.includes(log.status)) return 'fa-circle-check';
     if (failStatuses.includes(log.status)) return 'fa-circle-xmark';
     if (log.status === 'llm_calling') return 'fa-spinner fa-spin';
     if (log.status === 'node_gray_zone') return 'fa-arrows-turn-to-dots';
+    if (log.status === 'loss_history_similar') return 'fa-triangle-exclamation';
     if (log.status === 'activated') return 'fa-triangle-exclamation';
     if (log.status === 'spread_warning') return 'fa-triangle-exclamation';
     if (log.status === 'reset') return 'fa-circle-check';
@@ -1120,13 +1168,14 @@ export class AiTrader implements OnInit, OnDestroy {
    */
   getEngineLogStatusClass(log: PriceEngineLogEvent): string {
     const successStatuses = ['price_in_zone', 'passed', 'candle_in_zone', 'active', 'llm_confirmed', 'trade_executed', 'node_accepted'];
-    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject'];
+    const failStatuses = ['failed', 'candle_outside_zone', 'inactive', 'llm_rejected', 'execution_failed', 'node_rejected', 'node_override_reject', 'loss_history_blocked', 'news_blocked'];
 
     if (successStatuses.includes(log.status)) return 'log-success';
     if (failStatuses.includes(log.status)) return 'log-fail';
     if (log.status === 'llm_calling') return 'log-pending';
     if (log.status === 'node_gray_zone') return 'log-pending';
     if (log.status === 'active' && log.phase === 'cooldown') return 'log-warning';
+    if (log.status === 'loss_history_similar') return 'log-warning';
     if (log.status === 'activated' || log.status === 'spread_warning') return 'log-warning';
     if (log.status === 'reset') return 'log-success';
     if (log.status === 'skipped_spread') return 'log-fail';
@@ -1159,7 +1208,7 @@ export class AiTrader implements OnInit, OnDestroy {
     // Calculate position size based on risk %
     const priceRisk = Math.abs(entryMid - sl);
     const riskAmount = balance * (this.settings.riskPercent / 100);
-    let calculatedSize = priceRisk > 0 ? Math.round((riskAmount / priceRisk) * 100) / 100 : 0;
+    let calculatedSize = priceRisk > 0 ? Math.floor((riskAmount / priceRisk) * 100) / 100 : 0;
     calculatedSize = capSizeByNotional(calculatedSize, entryMid, balance);
     const actualRiskAmount = calculatedSize * priceRisk;
     const actualRiskPercent = balance > 0 ? (actualRiskAmount / balance) * 100 : 0;
@@ -1214,6 +1263,42 @@ export class AiTrader implements OnInit, OnDestroy {
     }
   }
 
+  /**
+   * Merge the SERVER-persisted engine logs + AI reasoning into the local lists.
+   * These are recorded by the backend engines themselves, so anything that
+   * happened while the user was logged out / away is visible on return.
+   * Live entries that arrived after the server snapshot are kept on top.
+   */
+  private loadServerEngineLogs(): void {
+    this.aiTraderService.getEngineLogs().subscribe({
+      next: (res) => {
+        const bundle: any = res?.data;
+        if (!bundle) return;
+
+        // Engine logs
+        const newestServerEngine = bundle.engine?.[0]?.timestamp ?? 0;
+        const liveEngine = this.engineLogs.filter(l => (l?.timestamp ?? 0) > newestServerEngine);
+        const mergedEngine = [...liveEngine, ...(bundle.engine || [])].slice(0, this.MAX_ENGINE_LOGS);
+        if (mergedEngine.length > 0) this.engineLogs = mergedEngine;
+
+        // AI reasoning
+        const newestServerReasoning = bundle.reasoning?.[0]?.timestamp ?? 0;
+        const liveReasoning = this.aiReasoningLogs.filter(l => (l?.timestamp ?? 0) > newestServerReasoning);
+        const mergedReasoning = [
+          ...liveReasoning,
+          ...(bundle.reasoning || []).map((l: any) => ({ ...l, expanded: false })),
+        ].slice(0, this.MAX_AI_REASONING_LOGS);
+        if (mergedReasoning.length > 0) this.aiReasoningLogs = mergedReasoning;
+
+        this.persistEngineLogs();
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        // best-effort — the live socket stream still works
+      },
+    });
+  }
+
   clearEngineLogs() {
     this.engineLogs = [];
     this.priceLevelLogsSeen.clear();
@@ -1222,6 +1307,8 @@ export class AiTrader implements OnInit, OnDestroy {
     } catch {
       // best-effort
     }
+    // Also clear the server-persisted history so it doesn't come back on reload.
+    this.aiTraderService.clearEngineLogs().subscribe({ next: () => {}, error: () => {} });
     this.cdr.detectChanges();
   }
 

@@ -16,8 +16,12 @@
 import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-breaker';
 import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
 import type { MarketContext } from '../api/agent/services/market-data';
-import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_CANDLE_COUNT, DEFAULT_STYLE_CANDLE_COUNT } from './sl-tp-calculator';
+import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
 import { nodeDecisionFunnel } from './node-decision';
+import type { TrendMode } from './node-decision';
+import { isStrategyInactiveBySession } from './trading-sessions';
+import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
+import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
 // ================================================
@@ -39,6 +43,24 @@ export interface AutoTradeConfig {
   riskRewardRatio?: number;   // Iz strategije
   /** Da li je partial TP + SL-to-BE uključen za ovu strategiju (default true) */
   partialTpEnabled?: boolean;
+  /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
+  enforceTargetRR?: boolean;
+  /** Per-strategy: trend-following only — odbij counter-trend ulaze. */
+  /**
+   * Koliko strogo se primenjuje trend-following (trading timeframe).
+   * 'strict' | 'soft' | 'off' — vidi `TrendMode` u node-decision.ts.
+   */
+  trendMode?: TrendMode;
+  /**
+   * @deprecated Koristi `trendMode`. `true` bez `trendMode` = 'soft'.
+   */
+  trendFollowingOnly?: boolean;
+  /** Per-strategy: zahtevaj confirmation candle pre ulaska. */
+  requireConfirmationCandle?: boolean;
+  /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
+  avoidRangingMarket?: boolean;
+  /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
+  inactiveSessions?: string[];
   /** Da li auto-trader sme da trguje za ovog korisnika i kada je izlogovan (nema aktivnu sesiju) */
   runsWhenLoggedOut: boolean;
 }
@@ -85,12 +107,10 @@ interface AutoTradeState {
 // Ove vrednosti kontrolišu koliko sveća se prosleđuje LLM-u za analizu.
 // Veći broj = više konteksta, ali i više tokena.
 // Style dolazi iz strategije koju je korisnik selektovao (ne hardkodovano).
-// Broj sveća po stilu je CENTRALNO definisan u sl-tp-calculator.ts
-// (STYLE_CANDLE_COUNT) i koristi se JEDINSTVENO i za LLM i za node zone.
-// Uklonjena je stara lokalna tabela (scalping=8, day=20, swing=30) koja se
-// razlikovala od stvarnog broja sveća koje zone koriste — to je bio uzrok
-// što su S/D zone (iz 96 sveća) bile prevelike u odnosu na LLM kontekst (8).
-// Sada i LLM i zone koriste isti STYLE_CANDLE_COUNT (scalping=20 i sl.).
+// Broj sveća po stilu je CENTRALNO definisan u sl-tp-calculator.ts, sada
+// RAZDVOJENO: STYLE_ZONE_LOOKBACK (S/D zone + support/resistance) i
+// STYLE_LLM_CANDLE_COUNT (LLM kontekst). Zone koriste kraći (svež) prozor,
+// a LLM duži kontekst.
 
 // ================================================
 // AUTO TRADER KLASA
@@ -199,7 +219,7 @@ export class AutoTrader {
    */
   private getStyleCandleCount(style?: string): number {
     const key = (style || '').trim().toLowerCase();
-    return STYLE_CANDLE_COUNT[key] || DEFAULT_STYLE_CANDLE_COUNT;
+    return STYLE_ZONE_LOOKBACK[key] || DEFAULT_ZONE_LOOKBACK;
   }
 
   // ================================================
@@ -373,6 +393,12 @@ export class AutoTrader {
 
       const state = this.states.get(key);
       if (!state || !state.active) continue;
+
+      // Trading session soft gate: preskoči config ako je strategija trenutno u
+      // neaktivnoj sesiji (runtime provera — čim sesija prođe, ponovo radi).
+      if (isStrategyInactiveBySession(config.inactiveSessions)) {
+        continue;
+      }
 
       // ================================================
       // SESSION GATING — auto-trader i sesija korisnika
@@ -885,6 +911,14 @@ export class AutoTrader {
     // node ih ne ume deterministički oproveriti (semantičke su).
     const pendingChecklist = await this.getPendingChecklistCount(config);
 
+    // Previous closed candle (for the confirmation-candle gate). If the market
+    // context already includes the just-closed candle, take the one before it.
+    const ctxCandles = marketCtx?.candles || [];
+    const lastCtx = ctxCandles[ctxCandles.length - 1];
+    const prevCandle = (lastCtx && lastCandle && lastCtx.close === lastCandle.close && ctxCandles.length >= 2)
+      ? ctxCandles[ctxCandles.length - 2]
+      : lastCtx;
+
     const nodeFunnel = nodeDecisionFunnel({
       direction: matchedZone.direction as 'BUY' | 'SELL',
       entryPrice: nodeEntryPrice,
@@ -897,6 +931,13 @@ export class AutoTrader {
       tradingStyle: config.style,
       marketCtx: marketCtx || undefined,
       pendingChecklistCount: pendingChecklist,
+      // Per-strategy trade-quality gates (opt-in)
+      enforceTargetRR: config.enforceTargetRR === true,
+      trendMode: config.trendMode,
+      trendFollowingOnly: config.trendFollowingOnly === true,
+      requireConfirmationCandle: config.requireConfirmationCandle === true,
+      avoidRangingMarket: config.avoidRangingMarket === true,
+      prevCandle,
     });
 
     this.strapi.log.info(
@@ -912,6 +953,9 @@ export class AutoTrader {
       status:
         nodeFunnel.classification === 'reject' ? 'node_rejected' :
         nodeFunnel.classification === 'accept' ? 'node_accepted' : 'node_gray_zone',
+      // Dijagnostika: mašinski čitljiva kategorija (dnevni rezime u UI)
+      rejectCategory: nodeFunnel.rejectCategory,
+      rejectSource: nodeFunnel.classification === 'reject' ? 'node' : null,
       pair: config.pair,
       timeframe: config.timeframe,
       message: `[Auto] Node ${nodeFunnel.classification === 'reject' ? 'rejected' : nodeFunnel.classification === 'accept' ? 'accepted' : 'gray zone'} \
@@ -941,6 +985,8 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         direction: matchedZone.direction,
         confidence: 0,
         reasoning: `[Node decision] ${nodeFunnel.reason}`,
+        rejectCategory: nodeFunnel.rejectCategory,
+        rejectSource: 'node',
         timestamp: Date.now(),
       });
       return;
@@ -982,39 +1028,15 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       llmResult = await this.callLLMForConfirmation(config, lastCandle, zones, marketCtx, state);
       llmCalled = true;
 
-      // Node PONOVO proverava hard filtere posle LLM-a — LLM-ov approve je samo dozvola.
-      // Ako je LLM rekao setupValid=false → odbaci (LLM je filter).
-      const nodeRecheck = nodeDecisionFunnel({
-        direction: matchedZone.direction as 'BUY' | 'SELL',
-        entryPrice: nodeEntryPrice,
-        atr: nodeAtr,
-        zoneStrength: (matchedZone as any).strength || 'moderate',
-        primaryTrend: marketCtx?.trend,
-        higherTrend: marketCtx?.higherTimeframeTrend?.trend,
-        targetRR: config.riskRewardRatio || 2.0,
-        lastCandle,
-        tradingStyle: config.style,
-        marketCtx: marketCtx || undefined,
-        pendingChecklistCount: pendingChecklist,
-      });
-      // Ako je setup posle LLM-a pao na hard filterima (npr. SL van stil-capa),
-      // ignorišemo LLM-ov approve — node je poslednja reč.
-      if (llmResult.setupValid && nodeRecheck.classification === 'reject') {
-        this.strapi.log.warn(
-          `[AutoTrader] 🔍 Node re-check after LLM REJECTED ${config.pair}: ${nodeRecheck.reason} — overriding LLM approve.`
-        );
-        // Emituj node override frontendu — trejder vidi da je node presudio posle LLM-a.
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'node_override_reject',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] Node override after LLM: ${nodeRecheck.reason}`,
-          timestamp: Date.now(),
-        });
-        llmResult = { ...llmResult, setupValid: false, reasoning: `[Node override] ${nodeRecheck.reason}` };
-      }
+      // NEMA node re-check-a posle LLM-a (uklonjen namerno).
+      //
+      // Node funnel se izvršava JEDNOM, PRE LLM-a, i tada su provereni SVI hard filteri
+      // (SL cap, RR, trend, confirmation candle, ranging). Posle LLM-a se ulazi ne
+      // menjaju (LLM se poziva unutar istog candle-a), pa je deterministički re-check
+      // davao isti rezultat — samo je pravio zabunu i ``node_override_reject`` šum.
+      // SL/TP i sizing se ionako ponovo izračunavaju u executeTrade(), a pre ordera i
+      // dalje stoje dnevni limit, otvorena pozicija, spread breaker, market hours i balans.
+
       // Sve što je node odlučio (smer, cene) NIKAD ne dolazi od LLM-a:
       // smer uvek preuzimamo od matchedZone (LLM ga ne bira), a SL/TP node
       // ponovo izračunava u executeTrade.
@@ -1048,12 +1070,138 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         direction: llmResult.direction,
         confidence: llmResult.confidence,
         reasoning: llmResult.reasoning,
+        // Dijagnostika: LLM je bio poslednji filter (kategorija 'llm')
+        rejectSource: 'llm',
+        rejectCategory: 'llm_rejected',
         timestamp: Date.now(),
       });
       return;
     }
 
-    // Emituj engine log: LLM confirmed (ili Node accepted bez LLM-a)
+    // ================================================
+    // NEWS GUARD — pre izvršenja trejda
+    // ================================================
+    // Node je (i LLM u sivoj zoni) već prihvatio setup. Ako je visoko-imaktan
+    // ekonomski događaj blizu ulaza, ne ulazimo u trejd.
+    let newsBlocked = false;
+    let newsReason = '';
+    try {
+      // News Guard — proveri high-impact news oko entry-a. Automatski preskače
+      // kada korisnik nije uključio News Guard ili nema Finnhub ključ.
+      const { getNewsGuardVerdict } = await import('./news-filter.js');
+      const verdict = await getNewsGuardVerdict(this.strapi, config.userId, config.pair);
+      if (verdict.hasHighImpact) {
+        const events = verdict.blockingEvents.map((e: any) => `${e.country} ${e.event}`).join(', ');
+        newsBlocked = true;
+        newsReason = `High-impact news near entry: ${events}`;
+        this.strapi.log.warn(`[AutoTrader] 🗞️ News Guard: ${newsReason}`);
+      }
+    } catch {
+      // news-filter nije dostupan — nastavi bez news-guard-a (soft-degrade).
+    }
+
+    // News Guard — high-impact news near entry → do not enter.
+    if (newsBlocked) {
+      this.strapi.log.warn(`[AutoTrader] 🗞️ News Guard block ${config.pair}: ${newsReason}`);
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'news_blocked',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message: `[Auto] 🗞️ Blocked: ${newsReason}`,
+        timestamp: Date.now(),
+      });
+      state.lastAnalyzedCandleKey = currentCandleKey;
+      return;
+    }
+
+    // ============================================
+    // LOST-SETUP MEMORY — avoid repeating a losing setup
+    // --------------------------------------------
+    // Silent, losses-only learning. If this EXACT setup (same signature key)
+    // was already closed at a loss, skip the entry to prevent a repeat loss.
+    // A merely SIMILAR setup is NOT skipped — it only trims confidence. This
+    // never hard-blocks the system; it just avoids repeating a known mistake.
+    // ============================================
+    let lostBlocked = false;
+    try {
+      const { checkLostTradeMemory } = await import('./learning-engine.js');
+      const { buildSetupSignature, signatureKey } = await import('./setup-signature.js');
+
+      // Build a live entry signature from the already-fetched market context.
+      const liveCtx = marketCtx?.candles || [];
+      const liveSig = buildSetupSignature(liveCtx, {
+        strategy: config.strategyName,
+        pair: config.pair,
+        timeframe: config.timeframe,
+        direction: (matchedZone.direction as 'BUY' | 'SELL') || 'BUY',
+        entry: 0,
+        stopLoss: 0,
+        fallbackRR: 0,
+      });
+
+      const lost = await checkLostTradeMemory(this.strapi, config.userId, liveSig);
+
+      if (lost.matched && lost.exact) {
+        // Identical setup already lost before → skip this entry.
+        lostBlocked = true;
+        const reason = `Trade rejected: an identical setup was lost before — avoiding a repeat loss.`;
+        this.strapi.log.warn(`[AutoTrader] 🛑 ${config.pair}: ${reason} (matched "${lost.title}")`);
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'loss_history_blocked',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] 🛑 ${reason}`,
+          signatureKey: signatureKey(liveSig),
+          timestamp: Date.now(),
+        });
+        // AI REASONING polje mora prikazati ODBIJANJE, a ne "approved" — jer je
+        // Node tiho odbio trejd zbog istorije gubitka.
+        this.emitSocketEvent('price-engine:ai-reasoning', {
+          userId: config.userId,
+          phase: 'phase3',
+          type: 'llm_rejected',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          strategyName: config.strategyName,
+          direction: matchedZone.direction,
+          confidence: 0,
+          reasoning: reason,
+          timestamp: Date.now(),
+        });
+      } else if (lost.matched) {
+        // Similar (not identical) past loss → keep the trade but size conservatively.
+        const original = llmResult.confidence || 0;
+        llmResult.confidence = Math.max(0, original - 10);
+        this.strapi.log.warn(
+          `[AutoTrader] ⚠️ Similar to a past loss "${lost.title}": confidence ${original}% -> ${llmResult.confidence}%. Not blocking — sizing conservatively.`
+        );
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'loss_history_similar',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] ⚠️ Similar to a past losing setup — confidence reduced. Not blocking.`,
+          timestamp: Date.now(),
+        });
+      }
+
+      if (lostBlocked) {
+        state.lastAnalyzedCandleKey = currentCandleKey;
+        return;
+      }
+    } catch (sigErr: any) {
+      // Loss-history check must never break normal operation — soft-degrade.
+      this.strapi.log.warn(`[AutoTrader] ⚠️ Loss-history check skipped: ${sigErr.message}`);
+    }
+
+    // Emituj engine log: LLM confirmed (ili Node accepted bez LLM-a) — TEK SADA,
+    // NAKON što su prošli svi tihi odbijački filteri (news guard + loss-history),
+    // da front-end nikad ne prikaže "approved" za trejd koji je zapravo odbijen.
     this.emitSocketEvent('price-engine:log', {
       userId: config.userId,
       phase: 'phase3',
@@ -1079,188 +1227,6 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       entryZoneMax: matchedZone.max,
       timestamp: Date.now(),
     });
-
-    // ================================================
-    // LEARNING ENGINE MEMORY CHECK — pre izvršenja trejda
-    // ================================================
-    // Node je (i LLM u sivoj zoni) već prihvatio setup. Ovde primenjujemo
-    // "memory" — šta je korisnik ranije naučio (Playbook-winning setups,
-    // anti-patterns, news-guard, streak). Hard-blocking anti-pattern ili
-    // high-impact news → ne ulazimo u trejd.
-    let newsBlocked = false;
-    let newsReason = '';
-    try {
-      // News Guard — proveri high-impact news oko entry-a. Automatski preskače
-      // kada korisnik nije uključio News Guard ili nema Finnhub ključ.
-      const { getNewsGuardVerdict } = await import('./news-filter.js');
-      const verdict = await getNewsGuardVerdict(this.strapi, config.userId, config.pair);
-      if (verdict.hasHighImpact) {
-        const events = verdict.blockingEvents.map((e: any) => `${e.country} ${e.event}`).join(', ');
-        newsBlocked = true;
-        newsReason = `High-impact news near entry: ${events}`;
-        this.strapi.log.warn(`[AutoTrader] 🗞️ News Guard: ${newsReason}`);
-      }
-    } catch {
-      // news-filter nije dostupan — nastavi bez news-guard-a (soft-degrade).
-    }
-
-    try {
-      const { getPreTradeMemoryCheck } = await import('./learning-engine.js');
-      const memory = await getPreTradeMemoryCheck(this.strapi, config.userId, {
-        pair: config.pair,
-        timeframe: config.timeframe,
-        direction: (matchedZone.direction as 'BUY' | 'SELL') || undefined,
-        strategyName: config.strategyName,
-        style: config.style,
-        atr: nodeAtr,
-      });
-      if (newsBlocked) {
-        this.strapi.log.warn(`[AutoTrader] 🧠 News Guard block ${config.pair}: ${newsReason}`);
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'news_blocked',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] 🗞️ Blocked: ${newsReason}`,
-          timestamp: Date.now(),
-        });
-        state.lastAnalyzedCandleKey = currentCandleKey;
-        return;
-      }
-
-      if (memory.blocked || memory.verdict === 'matches_block_anti' || memory.verdict === 'news_high_impact') {
-        this.strapi.log.warn(
-          `[AutoTrader] 🧠 Memory BLOCK ${config.pair}: ${memory.suggested || memory.verdict} (${memory.reasons.join('; ')})`
-        );
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'memory_blocked',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] 🧠 Blocked by learning memory: ${memory.suggested || memory.verdict}`,
-          timestamp: Date.now(),
-        });
-        state.lastAnalyzedCandleKey = currentCandleKey;
-        return;
-      }
-
-      // Winning setup → mali confidence boost (samo ako je već inače prošao sve).
-      if (memory.verdict === 'matches_winning' && memory.boost) {
-        llmResult.confidence = Math.min(99, Math.round((llmResult.confidence || 0) + memory.boost * 100));
-        this.strapi.log.info(
-          `[AutoTrader] 🧠 Memory boost: recognized winning setup "${memory.matchedPattern?.title}" → confidence ${llmResult.confidence}%`
-        );
-      }
-      if (memory.verdict === 'streak_warning') {
-        this.strapi.log.warn(`[AutoTrader] 🧠 Memory streak warning: ${memory.suggested}`);
-      }
-    } catch (memoryErr: any) {
-      // Memory check ne sme da blokira normalan rad — soft-degrade.
-      this.strapi.log.warn(`[AutoTrader] ⚠️ Memory check skipped: ${memoryErr.message}`);
-    }
-
-    // ============================================
-    // C5 — APPROVED SIGNATURE MATCHER (Auto-Trader)
-    // --------------------------------------------
-    // Same gating as Price Engine: compare the candidate against approved
-    // winning / anti patterns by entry signature.
-    //   • approved anti match         → BLOCK (don't enter)
-    //   • approved winner match       → boost confidence + proceed
-    //   • validated-entry mode + no winner match → BLOCK (strict)
-    // ============================================
-    let sigBlocked = false;
-    let sigBlockReason = '';
-    try {
-      const { matchApprovedSignatures, getValidatedEntryMode } = await import('./learning-engine.js');
-      const { buildSetupSignature } = await import('./setup-signature.js');
-
-      // Build a live entry signature from the already-fetched market context
-      // candle window (mirrors what backtest uses: a real pre-entry window).
-      const liveCtx = marketCtx?.candles || [];
-      const liveSig = buildSetupSignature(liveCtx, {
-        strategy: config.strategyName,
-        pair: config.pair,
-        timeframe: config.timeframe,
-        direction: (matchedZone.direction as 'BUY' | 'SELL') || 'BUY',
-        entry: 0,
-        stopLoss: 0,
-        fallbackRR: 0,
-      });
-
-      const match = await matchApprovedSignatures(this.strapi, config.userId, liveSig);
-
-      // Approved anti-pattern/blocking match → no entry.
-      if (match.anti) {
-        sigBlocked = true;
-        sigBlockReason = `Matches approved losing/anti-pattern "${match.anti.title}". Not entering.`;
-        this.strapi.log.warn(`[AutoTrader] 🚫 Signature block ${config.pair}: ${sigBlockReason}`);
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'signature_blocked',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] 🚫 Signature block: ${sigBlockReason}`,
-          timestamp: Date.now(),
-        });
-      } else {
-        // Approved winner match → boost confidence.
-        if (match.winner) {
-          llmResult.confidence = Math.min(99, Math.round((llmResult.confidence || 0) + 5));
-          this.strapi.log.info(
-            `[AutoTrader] 🧠 Approved-signature WINNER match "${match.winner.title}" → confidence ${llmResult.confidence}%`
-          );
-        } else {
-          // Validated-entry "strict" mode.
-          const mode = await getValidatedEntryMode(this.strapi, config.userId);
-          if (mode.enabled && mode.hasApprovedWinner) {
-            sigBlocked = true;
-            sigBlockReason = `Validated-entry mode ON: candidate does not match any approved winning setup. Not entering.`;
-            this.strapi.log.warn(`[AutoTrader] 🚫 ${sigBlockReason}`);
-            this.emitSocketEvent('price-engine:log', {
-              userId: config.userId,
-              phase: 'phase3',
-              status: 'validated_no_match',
-              pair: config.pair,
-              timeframe: config.timeframe,
-              message: `[Auto] 🚫 ${sigBlockReason}`,
-              timestamp: Date.now(),
-            });
-          }
-        }
-      }
-
-      // Approved warning-anti (severity 'warning', e.g. an auto-ingested recurring
-      // loser). NOT a hard block — the design is "explore & learn". Apply a
-      // confidence nudge so sizing is conservative on a setup seen lose repeatedly,
-      // and log it for auditing.
-      if (!sigBlocked && match.warningAnti) {
-        const original = llmResult.confidence || 0;
-        llmResult.confidence = Math.max(0, original - 10);
-        this.strapi.log.warn(
-          `[AutoTrader] RECURRING-LOSER caution "${match.warningAnti.title}": confidence ${original}% -> ${llmResult.confidence}%. Not blocking — sizing conservatively.`
-        );
-        this.emitSocketEvent('price-engine:log', {
-          userId: config.userId,
-          phase: 'phase3',
-          status: 'signature_warning',
-          pair: config.pair,
-          timeframe: config.timeframe,
-          message: `[Auto] Recurring-loser caution: "${match.warningAnti.title}" (confidence -10). Not blocking.`,
-          timestamp: Date.now(),
-        });
-      }
-
-      if (sigBlocked) {
-        state.lastAnalyzedCandleKey = currentCandleKey;
-        return;
-      }
-    } catch (sigErr: any) {
-      // Approve matcher ne sme da blokira normalan rad — soft-degrade.
-      this.strapi.log.warn(`[AutoTrader] ⚠️ Signature matcher skipped: ${sigErr.message}`);
-    }
 
     // Proveri daily limit PRE izvršenja trejda (dodatna sigurnosna provera).
     // Po korisniku (svi parovi), identično price-engine-u.
@@ -1317,7 +1283,7 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
     // Style iz strategije koju je korisnik selektovao (ne hardkodovano)
     // Određuje koliko sveća se koristi za fallback zone kalkulaciju
     const userStyle = (config.style || 'day_trading').toLowerCase();
-    const candleCount = STYLE_CANDLE_COUNT[userStyle] || DEFAULT_STYLE_CANDLE_COUNT;
+    const candleCount = STYLE_ZONE_LOOKBACK[userStyle] || DEFAULT_ZONE_LOOKBACK;
     const relevantCandles = candles.slice(-Math.min(candleCount, candles.length));
 
     // 1. Supply/Demand zone iz market context-a
@@ -1480,7 +1446,7 @@ EMA50: ${ctx.ema50?.toFixed(4) || 'N/A'}
 RSI: ${ctx.rsi14?.toFixed(1) || 'N/A'}
 Support: ${ctx.supportLevels?.map((s: number) => s.toFixed(4)).join(', ') || 'N/A'}
 Resistance: ${ctx.resistanceLevels?.map((r: number) => r.toFixed(4)).join(', ') || 'N/A'}
-${ctx.higherTimeframeTrend ? `Higher TF (${ctx.higherTimeframeTrend.timeframe}): ${ctx.higherTimeframeTrend.trend} | EMA20: ${ctx.higherTimeframeTrend.ema20?.toFixed(4) || 'N/A'} EMA50: ${ctx.higherTimeframeTrend.ema50?.toFixed(4) || 'N/A'}` : ''}`;
+${ctx.higherTimeframeTrend ? `Higher TF (${ctx.higherTimeframeTrend.timeframe}): ${ctx.higherTimeframeTrend.trend} | EMA20: ${ctx.higherTimeframeTrend.ema20?.toFixed(4) || 'N/A'} EMA50: ${ctx.higherTimeframeTrend.ema50?.toFixed(4) || 'N/A'} | Supply: ${ctx.higherTimeframeTrend.supplyZones?.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ') || 'N/A'} | Demand: ${ctx.higherTimeframeTrend.demandZones?.map((z: any) => `${z.min.toFixed(4)}-${z.max.toFixed(4)} (${z.strength})`).join(', ') || 'N/A'}` : ''}`;
 
         // Izračunaj grubi SL/TP preview da LLM vidi risk:reward
         // Ovo je ISTI kalkulator koji će se koristiti u executeTrade
@@ -1586,12 +1552,10 @@ IMPORTANT — YOUR ROLE:
 - You do NOT set prices, you do NOT set SL/TP, and you do NOT pick direction.
 - You ONLY decide: APPROVE or REJECT this setup. Your "approve" is the system's permission, never a final decision.
 
-1. ✅ / ❌ TREND ALIGNMENT — HARD REQUIREMENT
-   - Is the primary timeframe trend aligned with the direction shown below?
-   - Is the higher timeframe trend aligned? (If higher TF data is available)
-   - REJECT if BOTH primary AND higher TF are against the direction below.
-   - If primary is aligned but higher TF is neutral → APPROVE (neutral is not against).
-   - If primary is aligned and higher TF is also aligned → STRONG APPROVE.
+1. ✅ / ❌ TREND — RESOLVED BY THE SYSTEM, NOT BY YOU
+   - The trend for the trading timeframe has ALREADY been validated. You must not re-evaluate it.
+   - Do NOT reject a setup for trend reasons (see the TREND section below for the given values).
+   - The higher timeframe trend is context for zone placement only and must never block an entry.
 
 2. ✅ / ❌ RISK:REWARD — HARD REQUIREMENT
    - Reject if projected RR < 1:1
@@ -1604,11 +1568,36 @@ ${config.strategyDescription ? `Strategy description: ${config.strategyDescripti
 Trading style: ${config.style || 'Not specified'}
 Target Risk:Reward Ratio: 1:${config.riskRewardRatio || 2.0} ${config.riskRewardRatio ? '(from strategy)' : '(default 1:2)'}
 
+## HARD REJECTION FILTER — STRATEGY DESCRIPTION & CHECKLIST
+The strategy description above AND the pre-trade checklist in the setup data are HARD REJECTION CRITERIA, not suggestions.
+- Go through EVERY requirement in the strategy description and EVERY checklist item.
+- If the setup fails even ONE listed requirement (e.g. wrong candle pattern, missing confirmation candle, RR below the stated minimum, wrong trend context), you MUST set setupValid=false.
+- Do NOT approve a setup that fails a listed rule just because the zone or trend looks good. One failed item = REJECT.
+- In "reasoning", explicitly name which requirements PASSED and which FAILED.
+- ⚠️ USE ONLY THE ITEMS YOU WERE GIVEN. Do NOT invent, infer or extrapolate additional rules from the
+  strategy description (for example, do NOT add a "do not trade against the trend" rule). If a
+  requirement is not literally written in the strategy description or the checklist items, it does
+  not exist and must not be used to reject.
+
+## TREND — DECIDED BY THE SYSTEM (DO NOT RE-EVALUATE, DO NOT REJECT ON TREND)
+The system has ALREADY resolved the trend for the TRADING timeframe (${config.timeframe}):
+- Trading timeframe trend: ${(marketCtx?.trend || 'unknown').toUpperCase()}   ← the ONLY trend that matters
+- Higher timeframe trend (${marketCtx?.higherTimeframeTrend?.timeframe || 'n/a'}): ${(marketCtx?.higherTimeframeTrend?.trend || 'n/a').toUpperCase()}   ← zone/context information ONLY
+You must NOT recompute the trend, must NOT reinterpret it from EMA numbers, and must NOT reject a
+setup because of trend direction. The higher timeframe trend must NEVER override the trading
+timeframe — it exists only so you can judge WHERE zones live.
+${config.avoidRangingMarket ? `
+## MARKET REGIME — AVOID RANGING/CHOPPY (this strategy's rule)
+This strategy is set to AVOID ranging/choppy markets. If the price action looks
+ranging (flat, oscillating between levels, no directional structure) or choppy
+(frequent reversals/whipsaws, no follow-through), you MUST set setupValid=false
+regardless of how good the zone looks.` : ''}
+
 Respond with this EXACT JSON structure:
 {
   "setupValid": true/false,
   "confidence": 0-100,
-  "reasoning": "First state trend alignment (primary + higher TF), then RR assessment, then checklist evaluation. Do NOT propose a direction or prices. Example: 'Primary 15m bullish, 1H neutral → trend OK. RR 1:2.0 within strategy target 1:2 → OK. Trader checklist: PA candle pending → rejected.'"
+  "reasoning": "State the trend you were GIVEN (do not re-evaluate it), then RR assessment, then checklist evaluation. Do NOT propose a direction or prices. Example: 'Trend (given): 15m bullish → OK. RR 1:2.0 within strategy target 1:2 → OK. Trader checklist: PA candle pending → rejected.'"
 }`;
 
     let userPrompt = `## MARKET DATA
@@ -1635,22 +1624,35 @@ ${checklistStr}
 `;
 
     try {
-      // Pre-LLM learning-memory hint so the user's historical patterns weigh in.
+      // Pre-LLM loss-memory hint: if this setup resembles a PAST LOSS, hand the
+      // recorded `mistakes` to the LLM so it can weigh avoiding the same error.
       let memoryHint = '';
       try {
-        const { getPreTradeMemoryCheck } = await import('./learning-engine.js');
-        const preMemory = await getPreTradeMemoryCheck(this.strapi, config.userId, {
-          pair: config.pair, timeframe: config.timeframe,
-          direction: (zones?.[0]?.direction as 'BUY' | 'SELL') || undefined,
-          strategyName: config.strategyName, style: config.style,
+        const { checkLostTradeMemory } = await import('./learning-engine.js');
+        const { buildSetupSignature } = await import('./setup-signature.js');
+        const liveCtx = marketCtx?.candles?.length
+          ? marketCtx.candles
+          : (lastCandle ? [lastCandle] : []);
+        const liveSig = buildSetupSignature(liveCtx, {
+          strategy: config.strategyName,
+          pair: config.pair,
+          timeframe: config.timeframe,
+          direction: (zones?.[0]?.direction as 'BUY' | 'SELL') || 'BUY',
+          entry: 0,
+          stopLoss: 0,
+          fallbackRR: 0,
         });
-        if (preMemory.verdict === 'matches_warning_anti') {
-          memoryHint = 'WARNING: flagged as a setup you have historically struggled with.\n' + (preMemory.suggested || '') + '\nReasons: ' + (preMemory.reasons || []).join(' ') + '\nIf not clearly strong, lean REJECT.';
-        } else if (preMemory.verdict === 'matches_winning' && preMemory.matchedPattern) {
-          memoryHint = 'HINT: matches a winning setup you profit from ("' + preMemory.matchedPattern.title + '"). Mild positive, still apply filters.';
+        const lost = await checkLostTradeMemory(this.strapi, config.userId, liveSig);
+        if (lost.matched) {
+          memoryHint =
+            'PAST LOSS ON A VERY SIMILAR SETUP' +
+            (lost.title ? ` ("${lost.title}")` : '') +
+            '. You previously lost on this setup. Recorded mistakes were: ' +
+            (lost.mistakes || 'not recorded') +
+            '. If this setup is not clearly stronger than before, lean REJECT.';
         }
       } catch (memErr) { /* non-blocking soft-degrade */ }
-      if (memoryHint) userPrompt += '\n\n## LEARNING MEMORY\n' + memoryHint;
+      if (memoryHint) userPrompt += '\n\n## PAST LOSS MEMORY\n' + memoryHint;
 
       const rawResponse = await callLLM(aiConfig, systemPrompt, userPrompt);
       const cleaned = rawResponse.replace(/```json\n?/gi, '').replace(/```\n?/g, '').trim();
@@ -1842,27 +1844,6 @@ ${checklistStr}
     // KRAJ SPREAD CIRCUIT BREAKER
     // ================================================
 
-    // ================================================
-    // BACKTEST GATE — ne izvršavaj trejd dok se skida istorijski data
-    // ================================================
-    // Kada backtest engine vuče 90 dana istorije kroz globalni rate limiter,
-    // privremeno preskačemo live egzekuciju da ne bi iscrpili budžet zahteva.
-    try {
-      const { checkBacktestGate } = await import('./backtest-data.js');
-      const gate = checkBacktestGate();
-      if (gate.busy) {
-        this.strapi.log.warn(
-          `[AutoTrader] ⏭️ Skipping execution for ${config.pair}: backtest data download in progress (${gate.details}). Live trade deferred.`
-        );
-        return;
-      }
-    } catch {
-      // backtest-data nije dostupan — nastavi bez gate-a (soft-degrade).
-    }
-    // ================================================
-    // KRAJ BACKTEST GATE
-    // ================================================
-
     this.strapi.log.info(
       `[AutoTrader] ⚡ Executing auto-trade: ${config.pair} ${llmResult.direction} | Confidence: ${llmResult.confidence}%`
     );
@@ -1946,6 +1927,17 @@ ${checklistStr}
       this.strapi.log.info(`[AutoTrader] 📐 Using AI-dynamic RR: 1:${rrMultiplier} (confidence: ${llmResult.confidence}%)`);
     }
 
+    // Per-strategy opt-in: force the executed RR to meet the strategy's minimum.
+    if (config.enforceTargetRR) {
+      const minRR = config.riskRewardRatio && config.riskRewardRatio > 0 ? config.riskRewardRatio : 2.0;
+      if (rrMultiplier < minRR) {
+        this.strapi.log.info(
+          `[AutoTrader] 📐 RR floored to strategy minimum 1:${minRR.toFixed(2)} (enforce-target-RR ON; computed 1:${rrMultiplier.toFixed(2)}).`
+        );
+        rrMultiplier = minRR;
+      }
+    }
+
     const sltpResult = calculateSLTP({
       direction: llmResult.direction,
       entryPrice,
@@ -1993,7 +1985,20 @@ ${checklistStr}
       `ATR: ${atr.toFixed(5)} SL:${slMethod} TP:${tpMethod} RR:1:${rrMultiplier}(${rrSource}) | Risk: ${priceRisk.toFixed(5)}`
     );
 
-    const riskAmount = accountBalance * (config.riskPercent / 100);
+    // Risk % — resolved LIVE from Trading Settings, not from the value baked into
+    // `config` by loadConfigs(). Configs are only rebuilt on start()/refresh() (plan
+    // save, "run while logged out" toggle), so a user who changed the risk % kept
+    // being traded at the OLD (usually higher) percentage until a restart.
+    // See services/risk-settings.ts.
+    const configRiskPercent = normalizeRiskPercent(config.riskPercent) ?? DEFAULT_RISK_PERCENT;
+    const riskPercent = await resolveUserRiskPercent(this.strapi, config.userId, configRiskPercent);
+    if (riskPercent !== configRiskPercent) {
+      this.strapi.log.info(
+        `[AutoTrader] ⚖️ Risk % refreshed from Trading Settings: using ${riskPercent}% ` +
+        `instead of ${configRiskPercent}% cached in config for ${config.pair} (strategy "${config.strategyName}")`
+      );
+    }
+    const riskAmount = accountBalance * (riskPercent / 100);
     // ================================================
     // Izračunaj tačan lot size koristeći pip value sa Capital.com
     // ================================================
@@ -2029,16 +2034,27 @@ ${checklistStr}
       // money = size × priceRisk sa faktorom TAČNO 1.0 → direktna formula je ispravna.
       const calculatedSize = riskAmount > 0 && priceRisk > 0 ? riskAmount / priceRisk : 0;
 
+      // Guard against a pathologically tight SL producing an absurd notional
+      // size (tight SL → huge risk-based size). Parity with Price Engine:
+      // cap so `size × price ≤ balance × MAX_POSITION_LEVERAGE`.
+      const { size: cappedSize, capped } = capSizeByNotional(calculatedSize, entryPrice, accountBalance);
+      if (capped) {
+        this.strapi.log.warn(
+          `[AutoTrader] ⚠️ Size capped by notional ceiling (${MAX_POSITION_LEVERAGE}× balance): ` +
+          `${calculatedSize.toFixed(4)} → ${cappedSize.toFixed(4)} (${config.pair} @ ${entryPrice})`
+        );
+      }
+
       // Prilagodi dealing rules (minDealSize, increment) — zaokružuje NADOLE,
       // nikad nagore, da rizik ne pređe korisnikov podešeni risk %.
-      const { adjustedSize, belowMinimum } = adjustSizeForDealingRules(calculatedSize, rules.minDealSize, rules.increment);
+      const { adjustedSize, belowMinimum } = adjustSizeForDealingRules(cappedSize, rules.minDealSize, rules.increment);
 
       // 🔴 Ako je rizikom-definisana veličina ispod minimuma brokera, PRESKOČI trejd.
       // Upsizing na minDealSize bi riskirao VIŠE od korisnikovog risk %.
       if (belowMinimum) {
         this.strapi.log.warn(
           `[AutoTrader] 🔴 Skipping ${config.pair}: risk-based size ${calculatedSize.toFixed(4)} ` +
-          `is below minDealSize ${rules.minDealSize} (risk=${config.riskPercent}%). ` +
+          `is below minDealSize ${rules.minDealSize} (risk=${riskPercent}%). ` +
           `Trading the broker minimum would exceed the configured risk %.`
         );
         this.emitSocketEvent('price-engine:log', {
@@ -2049,7 +2065,7 @@ ${checklistStr}
           timeframe: config.timeframe,
           direction: llmResult.direction,
           confidence: llmResult.confidence,
-          message: `🔴 Auto-Trader skipped ${config.pair}: position too small (below min ${rules.minDealSize}) — would exceed ${config.riskPercent}% risk.`,
+          message: `🔴 Auto-Trader skipped ${config.pair}: position too small (below min ${rules.minDealSize}) — would exceed ${riskPercent}% risk.`,
           timestamp: Date.now(),
         });
         return;
@@ -2059,7 +2075,7 @@ ${checklistStr}
       
       this.strapi.log.info(
         `[AutoTrader] 📐 Position size: balance=$${accountBalance.toFixed(2)}, ` +
-        `risk=${config.riskPercent}% ($${riskAmount.toFixed(2)}), ` +
+        `risk=${riskPercent}% ($${riskAmount.toFixed(2)}), ` +
         `SL=$${priceRisk.toFixed(5)} (direct risk/priceRisk), ` +
         `dealSize=${calculatedSize.toFixed(4)} → size=${finalSize.toFixed(4)} lots ` +
         `(min=${rules.minDealSize}, inc=${rules.increment}, pipValue=$${rules.pipValue.toFixed(2)})`
@@ -2067,8 +2083,12 @@ ${checklistStr}
     } catch (err: any) {
       // Fallback ako ne možemo dohvatiti dealing rules
       this.strapi.log.warn(`[AutoTrader] ⚠️ Could not fetch dealing rules, using safe fallback: ${err.message}`);
-      const safeSize = riskAmount > 0 && priceRisk > 0 ? riskAmount / (priceRisk * 10000) : 0.01;
-      finalSize = Math.max(0.01, Math.min(safeSize, 10));
+      // Risk-based fallback (floor — NEVER upsize): finalSize must not risk more
+      // than riskAmount. Without dealing rules we don't know the increment, so we
+      // just floor to 2dp and clamp by the notional ceiling. (The old fallback
+      // divided by 10000 AND forced a 0.01 minimum, both of which broke risk.)
+      const safeRaw = riskAmount > 0 && priceRisk > 0 ? riskAmount / priceRisk : 0;
+      finalSize = capSizeByNotional(Math.floor(safeRaw * 100) / 100, entryPrice, accountBalance).size;
     }
 
     // Kreiraj alert u bazi
@@ -2089,7 +2109,7 @@ ${checklistStr}
         suggestedSize: finalSize,
         riskAmount: Math.round(riskAmount * 100) / 100,
         accountBalance,
-        riskPercent: config.riskPercent,
+        riskPercent: riskPercent,
         isAutoExecuted: true,
         publishedAt: new Date(),
       };
@@ -2172,6 +2192,12 @@ ${checklistStr}
         if (result.status === 'ACCEPTED' && result.positionId) {
           try {
             const { trackPosition } = await import('./trade-manager-monitor.js');
+            // Track the REAL fill (and the SL/TP actually live on the broker), not
+            // the pre-fill estimate — a wrong baseline makes the 1R / breakeven /
+            // trailing levels land on the losing side of the real entry.
+            const trackedEntry = result.fillPrice ?? entryPrice;
+            const trackedSl = result.stopLoss ?? stopLoss;
+            const trackedTp = result.takeProfit ?? takeProfit;
             // Capture the entry signature from the live candle window so C4 can
             // ingest a rich, comparable signature for this outcome at close.
             let entrySignature: any = null;
@@ -2197,8 +2223,9 @@ ${checklistStr}
               epic: config.epic,
               positionId: result.positionId,
               direction: llmResult.direction as 'BUY' | 'SELL',
-              entryLevel: entryPrice,
-              stopLoss,
+              entryLevel: trackedEntry,
+              stopLoss: trackedSl,
+              takeProfit: trackedTp,
               partialTpEnabled: config.partialTpEnabled !== false,
               size: result.actualSize || finalSize,
               partialDone: false,
@@ -2208,9 +2235,9 @@ ${checklistStr}
                 pair: config.pair,
                 timeframe: config.timeframe,
                 direction: llmResult.direction,
-                entryPrice,
-                stopLoss,
-                takeProfit,
+                entryPrice: trackedEntry,
+                stopLoss: trackedSl,
+                takeProfit: trackedTp,
                 confidence: llmResult.confidence,
                 rationale: llmResult.reasoning,
                 signature: entrySignature,
@@ -2316,6 +2343,12 @@ ${checklistStr}
             maxDailyTrades: maxDailyTrades > 0 ? maxDailyTrades : Infinity,
             riskRewardRatio: activeStrategy.riskRewardRatio || undefined,
             partialTpEnabled: activeStrategy.partialTpEnabled !== false, // default true
+            enforceTargetRR: activeStrategy.enforceTargetRR === true,
+            trendMode: activeStrategy.trendMode,
+            trendFollowingOnly: activeStrategy.trendFollowingOnly === true,
+            requireConfirmationCandle: activeStrategy.requireConfirmationCandle === true,
+            avoidRangingMarket: activeStrategy.avoidRangingMarket === true,
+            inactiveSessions: activeStrategy.inactiveSessions,
             runsWhenLoggedOut,
           };
 
@@ -2431,6 +2464,19 @@ ${checklistStr}
    */
   private emitSocketEvent(eventName: string, data: any): void {
     try {
+      // Persist server-side FIRST (best-effort) so the log history survives even
+      // when nobody is connected to receive the socket event.
+      try {
+        const { recordEngineLog, recordReasoning } = require('./engine-log-store');
+        if (eventName === 'price-engine:ai-reasoning') {
+          recordReasoning(data?.userId, data);
+        } else if (eventName === 'price-engine:log') {
+          recordEngineLog(data?.userId, data);
+        }
+      } catch {
+        // store not available — never block emitting
+      }
+
       const io = (this.strapi as any).io;
       if (!io) return;
 
@@ -2601,7 +2647,7 @@ async function getMarketContextSafe(strapi: any, config: AutoTradeConfig): Promi
       config.timeframe as any,
       config.environment,
       undefined,
-      (config as any).style ? STYLE_CANDLE_COUNT[((config as any).style || '').toLowerCase()] || DEFAULT_STYLE_CANDLE_COUNT : undefined
+      (config as any).style ? STYLE_ZONE_LOOKBACK[((config as any).style || '').toLowerCase()] || DEFAULT_ZONE_LOOKBACK : undefined
     );
   } catch {
     return null;

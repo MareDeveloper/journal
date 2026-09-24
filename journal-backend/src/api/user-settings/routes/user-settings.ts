@@ -58,16 +58,6 @@ export default {
         middlewares: ['global::rate-limiter'],
       },
     },
-    // Owner-only: Toggle Learning Engine access for a user
-    {
-      method: 'POST',
-      path: '/user-settings/toggle-learning-engine-access',
-      handler: 'user-settings.toggleLearningEngineAccess',
-      config: {
-        policies: [],
-        middlewares: ['global::rate-limiter'],
-      },
-    },
   ],
 };
 
