@@ -87,36 +87,6 @@ To build the admin panel for production:
 npm run build
 ```
 
-## Resetting the Strapi admin password
-
-If you are locked out of `/admin` on a server (and the normal "forgot password"
-email flow is not usable), use the reset script. Run it on the machine that owns
-the database, with `journal-backend` as the working directory:
-
-```bash
-# 1) See which admin accounts exist
-node scripts/reset-admin-password.js --list
-
-# 2) Reset by email
-node scripts/reset-admin-password.js --email you@example.com --password 'NewStrongPass123!'
-
-# 3) Or reset by numeric id
-node scripts/reset-admin-password.js --id 1 --password 'NewStrongPass123!'
-```
-
-The script hashes the password with Strapi's own `admin::auth` service (bcrypt),
-clears `resetPasswordToken` and sets `isActive=true` / `blocked=false`, then
-re-validates the new password against the stored hash and prints `PASS`/`FAIL`.
-
-> **Important:** the script boots Strapi from the **compiled `dist/`** output
-> (this project's configs are TypeScript, compiled to `dist/config/*.js`).
-> If you have changed anything under `config/` or `src/`, run `npm run build`
-> first, or the script will fail with
-> `Cannot destructure property 'client' of 'db.config.connection'`.
-
-> Stop the running app (`pm2 stop strapi`) or make sure it is up-to-date before
-> resetting, and change the password again once you are back in.
-
 ## Deployment
 
 For deployment, you can use `strapi deploy`.
