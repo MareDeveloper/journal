@@ -1,0 +1,71 @@
+{
+  "kind": "collectionType",
+  "collectionName": "zone_scout_drafts",
+  "info": {
+    "singularName": "zone-scout-draft",
+    "pluralName": "zone-scout-drafts",
+    "displayName": "Zone Scout Draft",
+    "description": "AI Zone Scout drafts + shadow-mode measurement (accept rate, zone retest outcome). Nothing here is written to the trading plan while in shadow mode."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "user": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user",
+      "required": true
+    },
+    "pair": { "type": "string", "required": true },
+    "timeframe": { "type": "string", "default": "15m" },
+    "bias": {
+      "type": "enumeration",
+      "enum": ["BUY", "SELL", "NO_SETUP"],
+      "required": true
+    },
+    "title": { "type": "string", "default": "" },
+    "description": { "type": "text", "default": "" },
+    "descriptionSource": {
+      "type": "enumeration",
+      "enum": ["inherited", "generated"],
+      "default": "inherited"
+    },
+    "summary": { "type": "text", "default": "" },
+    "confidence": { "type": "integer", "default": 50 },
+    "riskRewardRatio": { "type": "float" },
+    "style": { "type": "string", "default": "day_trading" },
+    "trendMode": {
+      "type": "enumeration",
+      "enum": ["strict", "soft", "off"],
+      "default": "soft"
+    },
+    "avoidRangingMarket": { "type": "boolean", "default": false },
+    "requireConfirmationCandle": { "type": "boolean", "default": true },
+    "inactiveSessions": { "type": "json", "default": [] },
+    "invalidations": { "type": "json", "default": [] },
+    "zones": { "type": "json", "default": [] },
+    "marketSnapshot": { "type": "json", "default": {} },
+    "gates": { "type": "json", "default": {} },
+    "generatedAt": { "type": "datetime", "required": true },
+    "expiresAt": { "type": "datetime", "required": true },
+    "tradingDay": { "type": "string", "default": "" },
+    "status": {
+      "type": "enumeration",
+      "enum": ["pending", "accepted", "discarded", "expired", "rejected"],
+      "default": "pending"
+    },
+    "decidedAt": { "type": "datetime" },
+    "actualEntryPrice": { "type": "float" },
+    "retestOutcome": {
+      "type": "enumeration",
+      "enum": ["not_retested", "retested_held", "retested_failed", "pending"],
+      "default": "pending"
+    },
+    "retestCheckedAt": { "type": "datetime" },
+    "retestNotes": { "type": "text", "default": "" },
+    "validationProblems": { "type": "json", "default": [] },
+    "llmDurationMs": { "type": "integer", "default": 0 }
+  }
+}

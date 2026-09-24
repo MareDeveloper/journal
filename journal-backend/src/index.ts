@@ -353,6 +353,13 @@ export default {
         'api::ai-monitor.ai-monitor.updateAlert',
         'api::ai-monitor.ai-monitor.triggerCheck',
         'api::ai-monitor.ai-monitor.clearAllAlerts',
+        // AI Zone Scout (shadow mode: drafts are proposals, never written to the plan)
+        'api::zone-scout.zone-scout.generate',
+        'api::zone-scout.zone-scout.list',
+        'api::zone-scout.zone-scout.decide',
+        'api::zone-scout.zone-scout.status',
+        'api::zone-scout.zone-scout.stats',
+        'api::zone-scout.zone-scout.checkRetests',
         // User Settings (owner-only, but route needs permission to reach controller)
         'api::user-settings.user-settings.getAllUsers',
         'api::user-settings.user-settings.toggleAutoExecute',
