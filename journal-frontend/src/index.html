@@ -12,10 +12,11 @@
     script-src 'self' 'unsafe-inline' 'unsafe-eval' https://challenges.cloudflare.com https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/;
     style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com;
     font-src 'self' https://fonts.gstatic.com https://cdnjs.cloudflare.com;
-    connect-src 'self' http://localhost:1337 ws://localhost:1337 https://api.trading.markodjokic.com wss://api.trading.markodjokic.com https://generativelanguage.googleapis.com https://api.deepseek.com;
+    connect-src 'self' http://localhost:1337 ws://localhost:1337 https://api.trading.markodjokic.com wss://api.trading.markodjokic.com https://generativelanguage.googleapis.com https://api.deepseek.com https://challenges.cloudflare.com https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/;
     img-src 'self' data: blob: http://localhost:1337 https://api.trading.markodjokic.com;
     media-src 'self';
     object-src 'none';
+    frame-src 'self' https://challenges.cloudflare.com https://www.google.com/recaptcha/ https://recaptcha.google.com;
 ">
   <!-- Google Fonts -->
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
