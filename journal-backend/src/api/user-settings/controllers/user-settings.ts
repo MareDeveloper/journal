@@ -487,7 +487,11 @@ export default {
 
       // JSON polja mogu doci kao string (neparsirani JSON) iz baze
       const rawAccess = dbUser.ai_trader_access_users;
-      const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
+      // jsonb polje je istorijski moglo biti upisano kao {} umesto []. Ako ga prosledimo
+      // dalje kao objekat, frontend puca na .includes() — pa normalizujemo u pravi niz.
+      const accessUsers: number[] = Array.isArray(rawAccess)
+        ? rawAccess.map((v: any) => Number(v)).filter((v: number) => Number.isFinite(v))
+        : [];
 
       const targetId = Number(targetUserId);
 

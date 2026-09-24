@@ -105,7 +105,7 @@ export default {
       const result = await strapi.service('api::zone-scout.zone-scout').status(userId);
       return { data: result };
     } catch (error: any) {
-      strapi.log.error('[ZoneScout] status failed:', error.message);
+      strapi.log.error('[ZoneScout] status failed:', error?.message || String(error));
       return ctx.internalServerError('Failed to load scout status');
     }
   },
@@ -146,5 +146,72 @@ export default {
       strapi.log.error('[ZoneScout] checkRetests failed:', error.message);
       return ctx.internalServerError('Failed to check retests');
     }
+  },
+
+  /**
+   * GET /api/zone-scout/diagnose
+   * PRIVREMENA dijagnostika: prikazuje tačan korak na kom upit puca, sa punom greškom.
+   * Ukloniti čim se 500 reši.
+   */
+  async diagnose(ctx) {
+    const userId = userIdOf(ctx);
+    if (!userId) return ctx.unauthorized('You must be logged in.');
+
+    const steps: any[] = [];
+
+    const run = async (name: string, fn: () => Promise<any>) => {
+      try {
+        const result = await fn();
+        steps.push({ step: name, ok: true, result });
+      } catch (error: any) {
+        steps.push({
+          step: name,
+          ok: false,
+          errorName: error?.name,
+          errorMessage: error?.message,
+          errorKeys: Object.keys(error || {}),
+          stack: String(error?.stack || '').split('\n').slice(0, 6),
+        });
+      }
+    };
+
+    // Korak po korak — da vidimo TACNO gde puca.
+    await run('strapi.db postoji', async () => !!strapi.db);
+    await run('query content type', async () => {
+      const q = strapi.db.query('api::zone-scout.zone-scout-draft');
+      return { imaFindMany: typeof q?.findMany === 'function' };
+    });
+    await run('findMany BEZ filtera', async () => {
+      const rows = await strapi.db.query('api::zone-scout.zone-scout-draft').findMany({ limit: 1 });
+      return { count: rows.length };
+    });
+    await run('findMany where user', async () => {
+      const rows = await strapi.db.query('api::zone-scout.zone-scout-draft').findMany({
+        where: { user: userId }, limit: 1,
+      });
+      return { count: rows.length };
+    });
+    await run('findMany where tradingDay', async () => {
+      const rows = await strapi.db.query('api::zone-scout.zone-scout-draft').findMany({
+        where: { tradingDay: '1900-01-01' }, limit: 1,
+      });
+      return { count: rows.length };
+    });
+    await run('findMany sa orderBy', async () => {
+      const rows = await strapi.db.query('api::zone-scout.zone-scout-draft').findMany({
+        limit: 1, orderBy: { generatedAt: 'desc' },
+      });
+      return { count: rows.length };
+    });
+    await run('users findOne (getMonitoredPairs)', async () => {
+      const u = await strapi.db.query('plugin::users-permissions.user').findOne({ where: { id: userId } });
+      return { found: !!u, hasPlan: !!u?.trading_plan };
+    });
+    await run('servis .status()', async () => {
+      const r = await strapi.service('api::zone-scout.zone-scout').status(userId);
+      return { pairsMonitored: r.pairsMonitored, pendingCount: r.pendingCount };
+    });
+
+    return { data: steps };
   },
 };

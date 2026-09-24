@@ -111,6 +111,19 @@ export class Settings implements OnInit {
   loadingUsers: boolean = false;
   /** Error message */
   usersError: string = '';
+
+  /**
+   * JSON polja ("ai_trader_access_users", ...) su u bazi jsonb i istorijski su mogla
+   * biti upisana kao {} umesto []. `includes` nad objektom puca ("is not a function"),
+   * pa svaki dolazak iz API-ja normalizujemo u pravi niz ID-jeva.
+   */
+  private normalizeIdList(value: any): number[] {
+    if (Array.isArray(value)) {
+      return value.map(v => Number(v)).filter(v => Number.isFinite(v));
+    }
+    // {} ili null ili string → tretiraj kao prazno; nikad ne izmišljaj ID-jeve.
+    return [];
+  }
   
   // Pagination for users table
   usersPage: number = 1;
@@ -631,13 +644,13 @@ export class Settings implements OnInit {
         this.authService.getCurrentUser().subscribe({
           next: (ownerUser) => {
             if (ownerUser.ai_monitor_auto_execute_users) {
-              this.autoExecuteUserIds = ownerUser.ai_monitor_auto_execute_users;
+              this.autoExecuteUserIds = this.normalizeIdList(ownerUser.ai_monitor_auto_execute_users);
             }
             if (ownerUser.ai_trader_access_users) {
-              this.aiTraderAccessUserIds = ownerUser.ai_trader_access_users;
+              this.aiTraderAccessUserIds = this.normalizeIdList(ownerUser.ai_trader_access_users);
             }
             if (ownerUser.ai_auto_trade_users) {
-              this.autoTradeAccessUserIds = ownerUser.ai_auto_trade_users;
+              this.autoTradeAccessUserIds = this.normalizeIdList(ownerUser.ai_auto_trade_users);
             }
             this.cdr.detectChanges();
           },
@@ -655,7 +668,7 @@ export class Settings implements OnInit {
   }
 
   isAutoExecuteEnabled(user: any): boolean {
-    return this.autoExecuteUserIds.includes(user.id);
+    return this.normalizeIdList(this.autoExecuteUserIds).includes(user.id);
   }
 
   toggleUserAutoExecute(user: any, event: any) {
@@ -677,14 +690,16 @@ export class Settings implements OnInit {
   // ===== AI Trader Access Management (Owner only) =====
 
   isAiTraderAccessEnabled(user: any): boolean {
-    return this.aiTraderAccessUserIds.includes(user.id);
+    // normalizeIdList je već garancija niza, ali ostajemo defanzivni: stara vrednost
+    // iz keša (BehaviorSubject u AuthService) može biti {} iz baze.
+    return this.normalizeIdList(this.aiTraderAccessUserIds).includes(user.id);
   }
 
   toggleUserAiTraderAccess(user: any, event: any) {
     const allow = event.target.checked;
     this.authService.toggleAiTraderAccess(user.id, allow).subscribe({
       next: (response) => {
-        this.aiTraderAccessUserIds = response.accessUsers || [];
+        this.aiTraderAccessUserIds = this.normalizeIdList(response.accessUsers);
         this.cdr.detectChanges();
       },
       error: (err) => {
@@ -699,14 +714,14 @@ export class Settings implements OnInit {
   // ===== Auto-Trade Access Management (Owner only) =====
 
   isAutoTradeEnabled(user: any): boolean {
-    return this.autoTradeAccessUserIds.includes(user.id);
+    return this.normalizeIdList(this.autoTradeAccessUserIds).includes(user.id);
   }
 
   toggleUserAutoTrade(user: any, event: any) {
     const allow = event.target.checked;
     this.authService.toggleAutoTradeAccess(user.id, allow).subscribe({
       next: (response) => {
-        this.autoTradeAccessUserIds = response.autoTradeUsers || [];
+        this.autoTradeAccessUserIds = this.normalizeIdList(response.autoTradeUsers);
         this.cdr.detectChanges();
       },
       error: (err) => {

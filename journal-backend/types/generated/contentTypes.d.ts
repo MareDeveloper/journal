@@ -815,6 +815,82 @@ export interface ApiTradingPlanTradingPlan extends Struct.CollectionTypeSchema {
   };
 }
 
+export interface ApiZoneScoutZoneScoutDraft
+  extends Struct.CollectionTypeSchema {
+  collectionName: 'zone_scout_drafts';
+  info: {
+    description: 'AI Zone Scout drafts + shadow-mode measurement (accept rate, zone retest outcome). Nothing here is written to the trading plan while in shadow mode.';
+    displayName: 'Zone Scout Draft';
+    pluralName: 'zone-scout-drafts';
+    singularName: 'zone-scout-draft';
+  };
+  options: {
+    draftAndPublish: false;
+  };
+  attributes: {
+    actualEntryPrice: Schema.Attribute.Float;
+    avoidRangingMarket: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<false>;
+    bias: Schema.Attribute.Enumeration<['BUY', 'SELL', 'NO_SETUP']> &
+      Schema.Attribute.Required;
+    confidence: Schema.Attribute.Integer & Schema.Attribute.DefaultTo<50>;
+    createdAt: Schema.Attribute.DateTime;
+    createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    decidedAt: Schema.Attribute.DateTime;
+    description: Schema.Attribute.Text & Schema.Attribute.DefaultTo<''>;
+    descriptionSource: Schema.Attribute.Enumeration<
+      ['inherited', 'generated']
+    > &
+      Schema.Attribute.DefaultTo<'inherited'>;
+    expiresAt: Schema.Attribute.DateTime & Schema.Attribute.Required;
+    gates: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<{}>;
+    generatedAt: Schema.Attribute.DateTime & Schema.Attribute.Required;
+    inactiveSessions: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
+    invalidations: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
+    llmDurationMs: Schema.Attribute.Integer & Schema.Attribute.DefaultTo<0>;
+    locale: Schema.Attribute.String & Schema.Attribute.Private;
+    localizations: Schema.Attribute.Relation<
+      'oneToMany',
+      'api::zone-scout.zone-scout-draft'
+    > &
+      Schema.Attribute.Private;
+    marketSnapshot: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<{}>;
+    pair: Schema.Attribute.String & Schema.Attribute.Required;
+    publishedAt: Schema.Attribute.DateTime;
+    requireConfirmationCandle: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<true>;
+    retestCheckedAt: Schema.Attribute.DateTime;
+    retestNotes: Schema.Attribute.Text & Schema.Attribute.DefaultTo<''>;
+    retestOutcome: Schema.Attribute.Enumeration<
+      ['not_retested', 'retested_held', 'retested_failed', 'pending']
+    > &
+      Schema.Attribute.DefaultTo<'pending'>;
+    riskRewardRatio: Schema.Attribute.Float;
+    status: Schema.Attribute.Enumeration<
+      ['pending', 'accepted', 'discarded', 'expired', 'rejected']
+    > &
+      Schema.Attribute.DefaultTo<'pending'>;
+    style: Schema.Attribute.String & Schema.Attribute.DefaultTo<'day_trading'>;
+    summary: Schema.Attribute.Text & Schema.Attribute.DefaultTo<''>;
+    timeframe: Schema.Attribute.String & Schema.Attribute.DefaultTo<'15m'>;
+    title: Schema.Attribute.String & Schema.Attribute.DefaultTo<''>;
+    tradingDay: Schema.Attribute.String & Schema.Attribute.DefaultTo<''>;
+    trendMode: Schema.Attribute.Enumeration<['strict', 'soft', 'off']> &
+      Schema.Attribute.DefaultTo<'soft'>;
+    updatedAt: Schema.Attribute.DateTime;
+    updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    user: Schema.Attribute.Relation<
+      'manyToOne',
+      'plugin::users-permissions.user'
+    > &
+      Schema.Attribute.Required;
+    validationProblems: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
+    zones: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
+  };
+}
+
 export interface PluginContentReleasesRelease
   extends Struct.CollectionTypeSchema {
   collectionName: 'strapi_releases';
@@ -1417,6 +1493,7 @@ declare module '@strapi/strapi' {
       'api::tag.tag': ApiTagTag;
       'api::trade.trade': ApiTradeTrade;
       'api::trading-plan.trading-plan': ApiTradingPlanTradingPlan;
+      'api::zone-scout.zone-scout-draft': ApiZoneScoutZoneScoutDraft;
       'plugin::content-releases.release': PluginContentReleasesRelease;
       'plugin::content-releases.release-action': PluginContentReleasesReleaseAction;
       'plugin::i18n.locale': PluginI18NLocale;

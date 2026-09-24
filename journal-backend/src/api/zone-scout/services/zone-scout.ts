@@ -57,9 +57,9 @@ export default ({ strapi }: { strapi: any }) => ({
 
       // Idempotencija: ako za ovaj trading dan već postoji važeći nacrt, ne troši LLM.
       if (!options.force) {
-        const existing = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').findOne({
+        const existing = await strapi.db.query('api::zone-scout.zone-scout-draft').findOne({
           where: { user: userId, pair, tradingDay: day },
-          orderBy: { generatedAt: 'desc' },
+          orderBy: { generatedAt: "desc" },
         });
         if (existing) {
           skipped.push({ pair, reason: 'already generated for this trading day', draftId: existing.id });
@@ -89,7 +89,7 @@ export default ({ strapi }: { strapi: any }) => ({
         if (!result.ok || !result.draft) {
           // Nevalidan nacrt se ODBACUJE i BELEŽI — trader vidi "nema nacrta danas",
           // ali merenje zna da je LLM nešto predložio što nije prošlo validaciju.
-          const rejected = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').create({
+          const rejected = await strapi.db.query('api::zone-scout.zone-scout-draft').create({
             data: {
               user: userId,
               pair,
@@ -112,7 +112,7 @@ export default ({ strapi }: { strapi: any }) => ({
         }
 
         const draft = result.draft;
-        const row = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').create({
+        const row = await strapi.db.query('api::zone-scout.zone-scout-draft').create({
           data: {
             user: userId,
             pair,
@@ -174,9 +174,9 @@ export default ({ strapi }: { strapi: any }) => ({
       where.tradingDay = day;
     }
 
-    const rows = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').findMany({
+    const rows = await strapi.db.query('api::zone-scout.zone-scout-draft').findMany({
       where,
-      orderBy: { generatedAt: 'desc' },
+      orderBy: { generatedAt: "desc" },
       limit,
     });
 
@@ -193,7 +193,7 @@ export default ({ strapi }: { strapi: any }) => ({
    * (to je jedini način da izmerimo accept rate pre nego što pustimo upis).
    */
   async decide(userId: number, draftId: number, decision: 'accept' | 'discard') {
-    const row = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').findOne({
+    const row = await strapi.db.query('api::zone-scout.zone-scout-draft').findOne({
       where: { id: draftId, user: userId },
     });
 
@@ -208,14 +208,14 @@ export default ({ strapi }: { strapi: any }) => ({
     }
     if (isDraftExpired(row.generatedAt)) {
       // Stale zone se NE smeju prihvatiti kasnije — nacrt je bio za tadašnje tržište.
-      await strapi.db.query('api::zone-scout-draft.zone-scout-draft').update({
+      await strapi.db.query('api::zone-scout.zone-scout-draft').update({
         where: { id: draftId },
         data: { status: 'expired' },
       });
       throw new Error('Draft expired — zones are stale and cannot be accepted.');
     }
 
-    const updated = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').update({
+    const updated = await strapi.db.query('api::zone-scout.zone-scout-draft').update({
       where: { id: draftId },
       data: {
         status: decision === 'accept' ? 'accepted' : 'discarded',
@@ -234,14 +234,23 @@ export default ({ strapi }: { strapi: any }) => ({
   /** Da li je dugme otključano + koliko nacrta čeka odluku. */
   async status(userId: number) {
     const day = tradingDayKey();
-    const rows = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').findMany({
+    const rows = await strapi.db.query('api::zone-scout.zone-scout-draft').findMany({
       where: { user: userId, tradingDay: day },
-      orderBy: { generatedAt: 'desc' },
+      orderBy: { generatedAt: "desc" },
     });
 
     const pending = rows.filter((r: any) => r.status === 'pending' && !isDraftExpired(r.generatedAt));
     const now = new Date();
     const unlocked = now.getUTCHours() >= DAILY_UNLOCK_HOUR_UTC;
+
+    // Broj nadgledanih parova dolazi iz trading plana; ako taj deo padne, status i
+    // dalje mora da radi (dugme ne sme da bude blokirano zbog statistike).
+    let pairsMonitored = 0;
+    try {
+      pairsMonitored = (await getMonitoredPairs(strapi, userId)).length;
+    } catch (error: any) {
+      strapi.log.warn(`[ZoneScout] getMonitoredPairs failed: ${error?.message}`);
+    }
 
     return {
       tradingDay: day,
@@ -250,7 +259,7 @@ export default ({ strapi }: { strapi: any }) => ({
       hasDraftsToday: rows.length > 0,
       pendingCount: pending.length,
       expiresAt: pending.length > 0 ? pending[0].expiresAt : null,
-      pairsMonitored: (await getMonitoredPairs(strapi, userId)).length,
+      pairsMonitored,
       shadowMode: true,
     };
   },
@@ -262,9 +271,9 @@ export default ({ strapi }: { strapi: any }) => ({
   async stats(userId: number, days: number = 7) {
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
 
-    const rows = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').findMany({
+    const rows = await strapi.db.query('api::zone-scout.zone-scout-draft').findMany({
       where: { user: userId, generatedAt: { $gte: since } },
-      orderBy: { generatedAt: 'desc' },
+      orderBy: { generatedAt: "desc" },
     });
 
     const total = rows.length;
@@ -300,13 +309,13 @@ export default ({ strapi }: { strapi: any }) => ({
    */
   async checkRetests(userId: number, environment: 'demo' | 'real' = 'demo') {
     const since = new Date(Date.now() - RETEST_WINDOW_MS);
-    const rows = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').findMany({
+    const rows = await strapi.db.query('api::zone-scout.zone-scout-draft').findMany({
       where: {
         user: userId,
         status: { $in: ['accepted', 'discarded', 'expired'] },
         generatedAt: { $lte: since },
       },
-      orderBy: { generatedAt: 'desc' },
+      orderBy: { generatedAt: "desc" },
       limit: 50,
     });
 
@@ -346,7 +355,7 @@ export default ({ strapi }: { strapi: any }) => ({
           outcome = held ? 'retested_held' : 'retested_failed';
         }
 
-        const updated = await strapi.db.query('api::zone-scout-draft.zone-scout-draft').update({
+        const updated = await strapi.db.query('api::zone-scout.zone-scout-draft').update({
           where: { id: row.id },
           data: {
             retestOutcome: outcome,

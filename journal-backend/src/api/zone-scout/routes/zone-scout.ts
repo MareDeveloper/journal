@@ -54,5 +54,15 @@ export default {
         middlewares: [],
       },
     },
+    {
+      // PRIVREMENA dijagnostika za 500 — ukloniti posle debugovanja.
+      method: 'GET',
+      path: '/zone-scout/diagnose',
+      handler: 'zone-scout.diagnose',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
   ],
 };

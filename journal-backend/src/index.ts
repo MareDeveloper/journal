@@ -360,6 +360,7 @@ export default {
         'api::zone-scout.zone-scout.status',
         'api::zone-scout.zone-scout.stats',
         'api::zone-scout.zone-scout.checkRetests',
+        'api::zone-scout.zone-scout.diagnose',
         // User Settings (owner-only, but route needs permission to reach controller)
         'api::user-settings.user-settings.getAllUsers',
         'api::user-settings.user-settings.toggleAutoExecute',
