@@ -44,6 +44,9 @@ export default [
   'strapi::poweredBy',
   'strapi::query',
   'strapi::body',
+  // Protects Strapi's built-in /auth/* routes (rate limit + captcha + password policy).
+  // Must run AFTER strapi::body so the request body is parsed.
+  'global::auth-guard',
   'strapi::session',
   'strapi::favicon',
   'strapi::public',

@@ -109,6 +109,68 @@ async function initPriceEngine(strapi: any): Promise<void> {
   }
 }
 
+/**
+ * Configure users-permissions auth behaviour (idempotent, safe on every boot):
+ *   - require email confirmation before login
+ *   - point the confirmation / reset links at the FRONTEND
+ *   - brand the sender + templates with the SMTP identity
+ */
+async function configureAuthSettings(strapi: any): Promise<void> {
+  try {
+    const appUrl = (process.env.APP_URL || '').replace(/\/+$/, '');
+    const pluginStore = strapi.store({ type: 'plugin', name: 'users-permissions' });
+
+    // --- Advanced settings ---
+    const advanced = (await pluginStore.get({ key: 'advanced' })) || {};
+    await pluginStore.set({
+      key: 'advanced',
+      value: {
+        ...advanced,
+        allow_register: true,
+        unique_email: true,
+        email_confirmation: true,
+        email_confirmation_redirection: appUrl
+          ? `${appUrl}/confirm-email`
+          : advanced.email_confirmation_redirection,
+      },
+    });
+
+    // --- Email templates (branded; links point at the frontend) ---
+    if (appUrl) {
+      const email = (await pluginStore.get({ key: 'email' })) || {};
+      const senderName = process.env.SMTP_FROM_NAME || 'Trading Journal';
+      const senderEmail = process.env.SMTP_FROM_EMAIL || process.env.SMTP_USER || 'no-reply@localhost';
+      const from = { name: senderName, email: senderEmail };
+
+      if (email.email_confirmation) {
+        email.email_confirmation.options.from = from;
+        email.email_confirmation.options.object = 'Confirm your email address';
+        // NOTE: <%= URL %> is resolved by Strapi to
+        //   <server.absoluteUrl><api.rest.prefix>/auth/email-confirmation
+        // Clicking it confirms the account on the backend, which then redirects
+        // to `email_confirmation_redirection` (= ${APP_URL}/confirm-email).
+        email.email_confirmation.options.message =
+          `<p>Welcome!</p><p>Please confirm your email address to activate your account:</p>` +
+          `<p><a href="<%= URL %>?confirmation=<%= CODE %>">Confirm my email</a></p>` +
+          `<p>Or copy this link into your browser:<br><%= URL %>?confirmation=<%= CODE %></p>`;
+      }
+      if (email.reset_password) {
+        email.reset_password.options.from = from;
+        email.reset_password.options.object = 'Reset your password';
+        email.reset_password.options.message =
+          `<p>We received a request to reset your password.</p>` +
+          `<p><a href="${appUrl}/reset-password?code=<%= TOKEN %>">Reset my password</a></p>` +
+          `<p>If you didn't request this, you can safely ignore this email.</p>`;
+      }
+      await pluginStore.set({ key: 'email', value: email });
+    }
+
+    strapi.log.info('[Auth] users-permissions configured: email confirmation ON, frontend email links set.');
+  } catch (err: any) {
+    strapi.log.warn(`[Auth] Could not configure users-permissions settings: ${err.message}`);
+  }
+}
+
 export default {
   /**
    * An asynchronous register function that runs before
@@ -157,7 +219,35 @@ export default {
         if (shouldEncrypt(data.api_password)) data.api_password = encrypt(data.api_password);
         if (shouldEncrypt(data.ai_api_key)) data.ai_api_key = encrypt(data.ai_api_key);
       },
+
+      async afterCreate(event) {
+        // Welcome email right after registration — strictly best-effort.
+        //
+        // Deliberately NOT awaited: Strapi awaits lifecycle hooks inline, so an
+        // awaited send would stall the registration HTTP response for the whole
+        // SMTP round-trip (and forever if the SMTP host hangs).
+        const user = event.result as any;
+        if (!user?.email) return;
+
+        import('./services/email.js')
+          .then(({ sendWelcomeEmail }) => sendWelcomeEmail(user.email, user.username))
+          .then((res: any) => {
+            if (res?.success) {
+              strapi.log.info(`[Auth] ✅ Welcome email sent to ${user.email}`);
+            } else {
+              strapi.log.warn(`[Auth] Welcome email not sent: ${res?.message}`);
+            }
+          })
+          .catch((err: any) => {
+            strapi.log.warn(`[Auth] Welcome email failed for ${user.email}: ${err?.message}`);
+          });
+      },
     });
+
+    // ===============================================================
+    // STEP 0: Configure auth (email confirmation + branded templates)
+    // ===============================================================
+    await configureAuthSettings(strapi);
 
     // ===============================================================
     // STEP 1: Ensure 'authenticated' role (regular users) exists

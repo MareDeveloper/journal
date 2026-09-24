@@ -1,27 +1,94 @@
 
 <div class="auth-container">
-  <div class="auth-card">
+
+  <!-- ===== Registration form ===== -->
+  <div class="auth-card" *ngIf="!registered">
     <h2>Register</h2>
     <form [formGroup]="registerForm" (ngSubmit)="onSubmit()">
       <div class="form-group">
         <label for="username">Username</label>
-        <input type="text" id="username" formControlName="username" required>
+        <input type="text" id="username" formControlName="username" autocomplete="username" required>
+        <small class="field-error"
+               *ngIf="registerForm.get('username')?.touched && registerForm.get('username')?.invalid">
+          Username is required (min. 3 characters).
+        </small>
       </div>
+
       <div class="form-group">
         <label for="email">Email</label>
-        <input type="email" id="email" formControlName="email" required>
+        <input type="email" id="email" formControlName="email" autocomplete="email" required>
+        <small class="field-error"
+               *ngIf="registerForm.get('email')?.touched && registerForm.get('email')?.invalid">
+          Enter a valid email address.
+        </small>
       </div>
+
       <div class="form-group">
         <label for="password">Password</label>
-        <input type="password" id="password" formControlName="password" required>
+        <div class="input-with-toggle">
+          <input [type]="showPassword ? 'text' : 'password'" id="password" formControlName="password"
+                 autocomplete="new-password" required>
+          <button type="button" class="toggle-btn" (click)="showPassword = !showPassword"
+                  [attr.aria-label]="showPassword ? 'Hide password' : 'Show password'"
+                  [title]="showPassword ? 'Hide password' : 'Show password'">
+            {{ showPassword ? '🙈' : '👁' }}
+          </button>
+        </div>
+
+        <div class="strength" *ngIf="passwordValue">
+          <div class="strength-bar">
+            <div class="strength-fill" [class]="strengthClass" [style.width.%]="strengthPercent"></div>
+          </div>
+          <span class="strength-label" [class]="strengthClass">{{ strengthLabel }}</span>
+        </div>
       </div>
+
+      <div class="form-group">
+        <label for="passwordConfirmation">Confirm password</label>
+        <div class="input-with-toggle">
+          <input [type]="showPassword ? 'text' : 'password'" id="passwordConfirmation"
+                 formControlName="passwordConfirmation" autocomplete="new-password" required>
+        </div>
+      </div>
+
+      <small class="field-error" *ngIf="passwordError">{{ passwordError }}</small>
+
+      <label class="checkbox terms-row">
+        <input type="checkbox" formControlName="terms">
+        <span>I agree to the Terms of Service and Privacy Policy</span>
+      </label>
+
+      <app-captcha (tokenChange)="captchaToken = $event"></app-captcha>
+
       <div *ngIf="errorMessage" class="error-message">
         {{ errorMessage }}
       </div>
-      <button type="submit" [disabled]="registerForm.invalid">Register</button>
+
+      <button type="submit" [disabled]="registerForm.invalid || isSubmitting">
+        {{ isSubmitting ? 'Creating account…' : 'Register' }}
+      </button>
     </form>
+
     <div class="switch-link">
       <p>Already have an account? <a routerLink="/login">Login</a></p>
     </div>
   </div>
+
+  <!-- ===== Check your email ===== -->
+  <div class="auth-card check-email" *ngIf="registered">
+    <div class="check-email-icon">✉️</div>
+    <h2>Check your email</h2>
+    <p class="check-email-text">
+      We sent a confirmation link to
+      <strong>{{ registeredEmail }}</strong>.
+      Click the link to activate your account, then sign in.
+    </p>
+    <p class="check-email-hint">
+      Didn't get it? Check your spam folder, or
+      <a routerLink="/login">resend the confirmation email</a>.
+    </p>
+    <a class="btn-primary" routerLink="/login">Go to login</a>
+  </div>
+
 </div>
+

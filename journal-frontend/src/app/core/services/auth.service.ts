@@ -1,7 +1,7 @@
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable, BehaviorSubject, of } from 'rxjs';
-import { tap } from 'rxjs/operators';
+import { tap, switchMap, map, catchError } from 'rxjs/operators';
 import { Router } from '@angular/router';
 import { environment } from '../../../environments/environment';
 // import { environment } from '../../../environments/environment.prod';
@@ -68,25 +68,134 @@ export class AuthService {
   constructor(private http: HttpClient, private router: Router) {
     // Pokrećemo async potvrdu sa servera, ali localStorage već drži poslednju vrednost
     this.loadInitialAccountType();
+
+    // Multi-tab sync: if the user logs out in another tab, reflect it here.
+    window.addEventListener('storage', (e) => {
+      if (e.key === 'jwt_token' && !e.newValue) {
+        this.clearSession();
+        if (!this.router.url.startsWith('/login')) this.router.navigate(['/login']);
+      }
+    });
   }
 
   register(userData: any): Observable<any> {
     return this.http.post(`${this.apiUrl}/auth/local/register`, userData);
   }
 
-  login(credentials: any): Observable<any> {
+  /** POST /auth/forgot-password — Strapi emails a reset link with a `code`. */
+  forgotPassword(payload: any): Observable<any> {
+    return this.http.post(`${this.apiUrl}/auth/forgot-password`, payload);
+  }
+
+  /** POST /auth/reset-password — completes the reset using the emailed `code`. */
+  resetPassword(payload: any): Observable<any> {
+    return this.http.post(`${this.apiUrl}/auth/reset-password`, payload);
+  }
+
+  /** GET /auth/email-confirmation — confirms the address using the emailed token. */
+  confirmEmail(confirmation: string): Observable<any> {
+    return this.http.get(`${this.apiUrl}/auth/email-confirmation`, {
+      params: { confirmation }
+    });
+  }
+
+  /** POST /auth/send-email-confirmation — resends the confirmation link. */
+  resendConfirmation(email: string, captchaToken?: string): Observable<any> {
+    const payload: any = { email };
+    if (captchaToken) payload.captchaToken = captchaToken;
+    return this.http.post(`${this.apiUrl}/auth/send-email-confirmation`, payload);
+  }
+
+  /**
+   * Log in. When `rememberMe` is true, also requests a long-lived refresh token
+   * so the session survives up to REFRESH_TOKEN_EXPIRES_IN days (server-side).
+   */
+  login(credentials: any, rememberMe: boolean = false): Observable<any> {
     return this.http.post(`${this.apiUrl}/auth/local`, credentials).pipe(
-      tap((response: any) => {
+      switchMap((response: any) => {
         this.storeToken(response.jwt);
         // Posle logovanja, učitaj account_type sa servera
         this.loadAccountTypeFromServer();
+
+        if (!rememberMe) {
+          this.clearRefreshToken();
+          return of(response);
+        }
+
+        // Remember me: a failure here must NOT block the login itself.
+        return this.http.post<any>(`${this.apiUrl}/auth-ext/remember`, {}).pipe(
+          tap((res: any) => this.storeRefreshToken(res?.data?.refreshToken, res?.data?.expiresAt)),
+          map(() => response),
+          catchError(() => of(response))
+        );
       })
     );
   }
 
+  /**
+   * Restore a session from the stored refresh token (rolling 1-day access token).
+   * Emits true on success.
+   */
+  refreshSession(): Observable<boolean> {
+    const token = this.getRefreshToken();
+    if (!token) return of(false);
+
+    return this.http.post<any>(`${this.apiUrl}/auth-ext/refresh`, { refreshToken: token }).pipe(
+      tap((res: any) => {
+        const jwt = res?.data?.jwt;
+        if (jwt) this.storeToken(jwt);
+        this.storeRefreshToken(res?.data?.refreshToken, res?.data?.expiresAt);
+        this.loadAccountTypeFromServer();
+      }),
+      map(() => true),
+      catchError(() => {
+        this.clearRefreshToken();
+        return of(false);
+      })
+    );
+  }
+
+  /**
+   * Ensures a usable access token. Returns an observable that emits true when the
+   * session is usable — restoring it from the refresh token when necessary.
+   */
+  ensureSession(): Observable<boolean> {
+    const token = this.getToken();
+    if (token && !this.isTokenExpired(token)) return of(true);
+    if (this.hasRefreshToken()) return this.refreshSession();
+    return of(false);
+  }
+
   logout(): void {
+    const refreshToken = this.getRefreshToken();
+
+    // Best-effort server-side revocation of the refresh token — never block the
+    // local logout on the network.
+    if (refreshToken) {
+      this.http.post(`${this.apiUrl}/auth-ext/logout`, { refreshToken })
+        .subscribe({ error: () => {} });
+    }
+
+    this.clearSession();
+    this.router.navigate(['/login']);
+  }
+
+  /** Invalidates every session/device for this user (bumps token_version). */
+  signOutAll(): Observable<any> {
+    return this.http.post(`${this.apiUrl}/auth-ext/sign-out-all`, {}).pipe(
+      tap(() => {
+        this.clearSession();
+        this.router.navigate(['/login']);
+      })
+    );
+  }
+
+  /** Clears all local session state and resets the shared subjects. */
+  clearSession(): void {
     // Clear ALL app-related localStorage items
     localStorage.removeItem('jwt_token');
+    localStorage.removeItem('refresh_token');
+    localStorage.removeItem('refresh_token_expires_at');
     localStorage.removeItem('account_type');
     localStorage.removeItem('user_role');
     localStorage.removeItem('is_owner');
@@ -103,7 +212,6 @@ export class AuthService {
     this.autoTradeAccessSubject.next(false);
 
     this.invalidateUserCache();
-    this.router.navigate(['/login']);
   }
 
   /** Prazni bandwidth keš user-a (poziva se na logout). */
@@ -117,7 +225,36 @@ export class AuthService {
   }
 
   isLoggedIn(): boolean {
-    return !!this.getToken();
+    const token = this.getToken();
+    return !!token && !this.isTokenExpired(token);
+  }
+
+  getRefreshToken(): string | null {
+    return localStorage.getItem('refresh_token');
+  }
+
+  /** True when a usable (non-expired) refresh token is stored — enables "Remember me". */
+  hasRefreshToken(): boolean {
+    const token = this.getRefreshToken();
+    if (!token) return false;
+    const expiresAt = localStorage.getItem('refresh_token_expires_at');
+    if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) {
+      this.clearRefreshToken();
+      return false;
+    }
+    return true;
+  }
+
+  /** Decodes the JWT payload and reports whether it is past its `exp`. */
+  private isTokenExpired(token: string): boolean {
+    try {
+      const payload = JSON.parse(
+        atob((token.split('.')[1] || '').replace(/-/g, '+').replace(/_/g, '/'))
+      );
+      return typeof payload?.exp === 'number' ? payload.exp * 1000 <= Date.now() : false;
+    } catch {
+      return true;
+    }
   }
 
   /** Proverava da li je korisnik Super Admin */
@@ -305,5 +442,15 @@ export class AuthService {
 
   private storeToken(token: string): void {
     localStorage.setItem('jwt_token', token);
+  }
+
+  private storeRefreshToken(token?: string, expiresAt?: string): void {
+    if (token) localStorage.setItem('refresh_token', token);
+    if (expiresAt) localStorage.setItem('refresh_token_expires_at', expiresAt);
+  }
+
+  private clearRefreshToken(): void {
+    localStorage.removeItem('refresh_token');
+    localStorage.removeItem('refresh_token_expires_at');
   }
 }

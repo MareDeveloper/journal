@@ -1,22 +1,53 @@
 <div class="auth-container">
   <div class="auth-card">
     <h2>Login</h2>
+
+    <div *ngIf="infoMessage" class="info-message">{{ infoMessage }}</div>
+
     <form [formGroup]="loginForm" (ngSubmit)="onSubmit()">
       <div class="form-group">
         <label for="identifier">Email</label>
-        <input type="email" id="identifier" formControlName="identifier" required>
+        <input type="email" id="identifier" formControlName="identifier" autocomplete="email" required>
+        <small class="field-error" *ngIf="loginForm.get('identifier')?.touched && loginForm.get('identifier')?.invalid">
+          Enter a valid email address.
+        </small>
       </div>
+
       <div class="form-group">
         <label for="password">Password</label>
-        <input type="password" id="password" formControlName="password" required>
+        <div class="input-with-toggle">
+          <input [type]="showPassword ? 'text' : 'password'" id="password" formControlName="password"
+                 autocomplete="current-password" required>
+          <button type="button" class="toggle-btn" (click)="showPassword = !showPassword"
+                  [attr.aria-label]="showPassword ? 'Hide password' : 'Show password'"
+                  [title]="showPassword ? 'Hide password' : 'Show password'">
+            {{ showPassword ? '🙈' : '👁' }}
+          </button>
+        </div>
       </div>
+
+      <div class="row-between">
+        <label class="checkbox">
+          <input type="checkbox" formControlName="rememberMe">
+          <span>Remember me</span>
+        </label>
+        <a class="inline-link" routerLink="/forgot-password">Forgot password?</a>
+      </div>
+
+      <app-captcha (tokenChange)="captchaToken = $event"></app-captcha>
+
       <div *ngIf="errorMessage" class="error-message">
         {{ errorMessage }}
       </div>
-      <button type="submit" [disabled]="loginForm.invalid">Login</button>
+
+      <button type="submit" [disabled]="loginForm.invalid || isSubmitting">
+        {{ isSubmitting ? 'Signing in…' : 'Login' }}
+      </button>
     </form>
+
     <div class="switch-link">
       <p>Don't have an account? <a routerLink="/register">Register</a></p>
     </div>
   </div>
 </div>
+

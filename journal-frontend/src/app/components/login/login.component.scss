@@ -113,3 +113,201 @@
     }
   }
 
+  /* ===== Auth form extras (password toggle, remember me, CAPTCHA) ===== */
+
+  .input-with-toggle {
+    position: relative;
+    display: flex;
+    align-items: center;
+
+    input {
+      width: 100%;
+      padding-right: 2.75rem;
+    }
+  }
+
+  .toggle-btn {
+    position: absolute;
+    right: 0.35rem;
+    width: auto;
+    margin: 0;
+    padding: 0.35rem 0.5rem;
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 1rem;
+    line-height: 1;
+    cursor: pointer;
+    border-radius: 6px;
+
+    &:hover:not(:disabled) {
+      background: transparent;
+      color: var(--text-primary);
+    }
+  }
+
+  .row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin: 0.25rem 0 0.75rem;
+    flex-wrap: wrap;
+  }
+
+  .checkbox {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: 0.875rem;
+    font-weight: 500;
+    cursor: pointer;
+
+    input[type='checkbox'] {
+      width: auto;
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+  }
+
+  a.inline-link {
+    color: var(--accent);
+    font-size: 0.875rem;
+    font-weight: 500;
+    text-decoration: none;
+
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+
+  .info-message {
+    color: var(--text-primary);
+    background: rgba(var(--accent-rgb), 0.12);
+    border: 1px solid rgba(var(--accent-rgb), 0.35);
+    border-radius: 6px;
+    padding: 0.5rem;
+    margin-bottom: 1rem;
+    text-align: center;
+    font-size: 0.875rem;
+  }
+
+  .field-error {
+    display: block;
+    margin-top: 0.35rem;
+    color: var(--red);
+    font-size: 0.8rem;
+  }
+
+  /* ===== Shared auth-screen extras (used by register / reset / forgot / confirm) ===== */
+
+  .subtitle {
+    color: var(--text-secondary);
+    font-size: 0.875rem;
+    line-height: 1.5;
+    text-align: center;
+    margin: -0.75rem 0 1.25rem;
+  }
+
+  /* Password strength meter */
+  .strength {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: 0.5rem;
+
+    .strength-bar {
+      flex: 1;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--border-color);
+      overflow: hidden;
+    }
+
+    .strength-fill {
+      height: 100%;
+      width: 0;
+      border-radius: 999px;
+      transition: width 0.2s ease, background-color 0.2s ease;
+
+      &.strength-weak { background: #dc2626; }
+      &.strength-fair { background: #f59e0b; }
+      &.strength-good { background: #3b82f6; }
+      &.strength-strong { background: #16a34a; }
+    }
+
+    .strength-label {
+      font-size: 0.75rem;
+      font-weight: 600;
+      min-width: 3rem;
+      text-align: right;
+
+      &.strength-weak { color: #dc2626; }
+      &.strength-fair { color: #f59e0b; }
+      &.strength-good { color: #3b82f6; }
+      &.strength-strong { color: #16a34a; }
+    }
+  }
+
+  .terms-row {
+    margin: 0.75rem 0 0.25rem;
+    align-items: flex-start;
+
+    span { line-height: 1.35; }
+  }
+
+  /* "Check your email" / status screen */
+  .check-email {
+    text-align: center;
+
+    .check-email-icon {
+      font-size: 2.5rem;
+      line-height: 1;
+      margin-bottom: 0.75rem;
+    }
+
+    .check-email-text {
+      color: var(--text-secondary);
+      font-size: 0.9375rem;
+      line-height: 1.5;
+      margin-bottom: 1rem;
+
+      strong { color: var(--text-primary); }
+    }
+
+    .check-email-hint {
+      color: var(--text-secondary);
+      font-size: 0.8125rem;
+      line-height: 1.5;
+      margin-bottom: 1.5rem;
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+        font-weight: 500;
+
+        &:hover { text-decoration: underline; }
+      }
+    }
+
+    a.btn-primary {
+      display: inline-block;
+      width: auto;
+      padding: 0.7rem 1.5rem;
+      background: var(--accent);
+      color: #fff;
+      border-radius: 8px;
+      font-size: 0.9375rem;
+      font-weight: 600;
+      text-decoration: none;
+      margin-top: 0.25rem;
+
+      &:hover { background: var(--accent-hover); }
+    }
+  }
+
+
+
