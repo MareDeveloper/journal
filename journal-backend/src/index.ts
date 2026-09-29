@@ -325,6 +325,11 @@ export default {
         // Without these grants the routes answer 403 (see the note above).
         'api::trade.trade-chat.getThread',
         'api::trade.trade-chat.postMessage',
+        // Trade Rules — user-authored rules shown on the Discipline page.
+        'api::trade-rules.trade-rules.list',
+        'api::trade-rules.trade-rules.createFromTrade',
+        'api::trade-rules.trade-rules.update',
+        'api::trade-rules.trade-rules.remove',
         // Tag API
         'api::tag.tag.create',
         'api::tag.tag.find',

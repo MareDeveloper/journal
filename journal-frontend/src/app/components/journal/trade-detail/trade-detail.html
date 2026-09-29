@@ -135,6 +135,19 @@
 
               <div *ngIf="aiReviewResult && !analyzing" class="ai-review-result">{{ aiReviewResult }}</div>
 
+              <!-- Trade rule: "don't approve this setup again" (enforced at entry) -->
+              <div class="rule-create" *ngIf="canCreateSetupRule">
+                  <button class="rule-create-btn" (click)="createRuleFromThisTrade()" [disabled]="ruleSaving">
+                      <i class="fa-solid fa-ban"></i>
+                      <span *ngIf="!ruleSaving">Don't approve this setup again</span>
+                      <span *ngIf="ruleSaving">Creating rule…</span>
+                  </button>
+                  <p class="rule-hint">
+                      Blocks future entries with this same setup. You can turn it off on the Discipline page.
+                  </p>
+                  <p class="rule-msg" [class.error]="ruleMessageIsError" *ngIf="ruleMessage">{{ ruleMessage }}</p>
+              </div>
+
               <!-- Per-trade AI chat: the thread sits directly under the review text. -->
               <div class="trade-chat">
                   <div class="chat-header">

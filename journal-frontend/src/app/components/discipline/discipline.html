@@ -231,6 +231,64 @@
                 </button>
             </div>
 
+            <!-- ========== TRADING RULES ========== -->
+            <div class="rules-section">
+                <div class="rules-header">
+                    <h3>Trading Rules</h3>
+                    <button class="btn-sm" (click)="loadRules()" [disabled]="rulesLoading">
+                        <i class="fa-solid fa-rotate"></i> Refresh
+                    </button>
+                </div>
+                <p class="rules-intro">
+                    Rules you created from your trades — e.g. "never take this setup again".
+                    They are enforced when the engines consider a new entry, and apply to future
+                    trades only.
+                </p>
+
+                <div class="rules-loading" *ngIf="rulesLoading">
+                    <span class="spinner-sm"></span> Loading rules…
+                </div>
+
+                <div class="rules-empty" *ngIf="!rulesLoading && rules.length === 0">
+                    <p>
+                        No rules yet. Open a trade in the Journal and click
+                        <strong>"Don't approve this setup again"</strong> to add one.
+                    </p>
+                </div>
+
+                <div class="rules-list" *ngIf="!rulesLoading && rules.length > 0">
+                    <div class="rule-item" *ngFor="let rule of rules" [class.disabled]="!rule.enabled">
+                        <div class="rule-main">
+                            <div class="rule-title">
+                                <span class="rule-severity" [class.block]="rule.severity === 'block'">
+                                    {{ rule.severity === 'block' ? 'BLOCKS' : 'WARNS' }}
+                                </span>
+                                {{ rule.title }}
+                            </div>
+                            <div class="rule-meta">
+                                <span class="rule-scope">{{ rule.scopeLabel }}</span>
+                                <span class="rule-state" [class.off]="!rule.enabled">
+                                    {{ rule.enabled ? 'Active' : 'Off' }}
+                                </span>
+                                <span class="rule-triggered" *ngIf="rule.lastTriggeredAt">
+                                    Last fired: {{ rule.lastTriggeredAt | date:'short' }}
+                                </span>
+                            </div>
+                        </div>
+                        <div class="rule-actions">
+                            <button class="btn-sm" (click)="toggleRule(rule)" [disabled]="ruleBusyId === rule.id">
+                                {{ rule.enabled ? 'Turn off' : 'Turn on' }}
+                            </button>
+                            <button class="btn-sm danger" (click)="confirmDeleteRule(rule)" [disabled]="ruleBusyId === rule.id">
+                                <i class="fa-solid fa-trash"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <p class="rules-msg" *ngIf="rulesMessage">{{ rulesMessage }}</p>
+            </div>
+
             <!-- ========== AI BUTTONS ========== -->
             <div class="ai-buttons-row">
                 <button class="btn-verify" (click)="analyzePlan()" [disabled]="isAnalyzing || !canAnalyze">

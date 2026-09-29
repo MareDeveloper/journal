@@ -4,6 +4,7 @@ import { RouterModule, ActivatedRoute } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { TradeService } from '../../../core/services/trade.service';
 import { AgentService } from '../../../core/services/agent.service';
+import { TradeRulesService } from '../../../core/services/trade-rules.service';
 import { Navbar } from '../../navbar/navbar';
 import { Trade } from '../../../core/models/trade.model';
 import { TitleizePipe } from '../../../core/pipes/titleize.pipe';
@@ -90,6 +91,11 @@ export class TradeDetail implements OnInit, OnDestroy {
   approvingThesis: { approvedBy?: string; confidence?: number | null; reasoning?: string | null } | null = null;
   loadingChat: boolean = false;
 
+  // ── Trade Rules ("don't approve this setup again") ─────────────────────
+  ruleSaving: boolean = false;
+  ruleMessage: string = '';
+  ruleMessageIsError: boolean = false;
+
   preTradeEmotions = [
     "FOMO", "Fear of Loss (Hesitation)", "Calm", "Anxious", 
     "Excited", "Greed", "Impatience", "Overconfidence", "Boredom", "Desperation"
@@ -107,6 +113,7 @@ export class TradeDetail implements OnInit, OnDestroy {
     private route: ActivatedRoute,
     public tradeService: TradeService,
     private agentService: AgentService,
+    private tradeRulesService: TradeRulesService,
     private cdr: ChangeDetectorRef
   ) {}
 
@@ -467,6 +474,54 @@ export class TradeDetail implements OnInit, OnDestroy {
       error: (err) => console.error('Greška pri čuvanju emocije:', err)
     });
   }
+
+  // ============================================================
+  // TRADE RULES
+  // ============================================================
+
+  /**
+   * Create a "never take this setup again" rule from THIS trade.
+   *
+   * Only offered when the trade carries a setup signature — without one the backend
+   * cannot build a matchable rule, so the button is hidden rather than offering an
+   * action that would fail.
+   */
+  createRuleFromThisTrade() {
+    const id = this.documentId || this.tradeId;
+    if (!id || this.ruleSaving) return;
+
+    this.ruleSaving = true;
+    this.ruleMessage = '';
+    this.ruleMessageIsError = false;
+
+    this.tradeRulesService
+      .createFromTrade({ tradeId: id, scope: 'setup', severity: 'block' })
+      .subscribe({
+        next: (res) => {
+          this.ruleSaving = false;
+          this.ruleMessageIsError = false;
+          this.ruleMessage =
+            `Rule created: "${res?.data?.title || 'rule'}". ` +
+            `Future entries matching this setup will be blocked. Manage it on the Discipline page.`;
+          this.cdr.detectChanges();
+        },
+        error: (err) => {
+          this.ruleSaving = false;
+          this.ruleMessageIsError = true;
+          const msg =
+            err?.error?.error?.message || err?.error?.message || err?.message || '';
+          this.ruleMessage = msg || 'Could not create the rule. Please try again.';
+          this.cdr.detectChanges();
+        },
+      });
+  }
+
+  /** True when this trade has enough recorded context for a setup rule. */
+  get canCreateSetupRule(): boolean {
+    const snap = this.tradeService.getTradeData(this.tradeData, 'setup_snapshot');
+    return !!(snap && typeof snap === 'object' && snap.signature);
+  }
+
 
   // ============================================================
   // PER-TRADE AI CHAT

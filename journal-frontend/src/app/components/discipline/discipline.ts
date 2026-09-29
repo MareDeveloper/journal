@@ -7,6 +7,7 @@ import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnal
 import { AuthService } from '../../core/services/auth.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
 import { ToastService } from '../../core/services/toast.service';
+import { TradeRulesService, TradeRule } from '../../core/services/trade-rules.service';
 import { ConfirmDialog } from '../confirm-dialog/confirm-dialog';
 import { ToastContainer } from '../toast-container/toast-container';
 
@@ -103,6 +104,12 @@ export class Discipline implements OnInit {
   // Save state
   isSaving: boolean = false;
 
+  // Trading Rules (user-authored, enforced by the engines at entry)
+  rules: TradeRule[] = [];
+  rulesLoading: boolean = false;
+  rulesMessage: string = '';
+  ruleBusyId: number | string | null = null;
+
   // AI Analysis
   isAnalyzing: boolean = false;
   analysisResult: PlanAnalysis | null = null;
@@ -133,6 +140,7 @@ export class Discipline implements OnInit {
     private authService: AuthService,
     private aiMonitorService: AiMonitorService,
     private toastService: ToastService,
+    private tradeRulesService: TradeRulesService,
     private cdr: ChangeDetectorRef,
     private route: ActivatedRoute,
     private router: Router
@@ -153,6 +161,70 @@ export class Discipline implements OnInit {
     });
 
     this.loadPlan();
+    this.loadRules();
+  }
+
+  // ============================================================
+  // TRADING RULES
+  // ============================================================
+
+  /** Load the user's rules. Failures are non-blocking — the page still works. */
+  loadRules() {
+    this.rulesLoading = true;
+    this.tradeRulesService.list().subscribe({
+      next: (res) => {
+        this.rules = res?.data || [];
+        this.rulesLoading = false;
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        this.rulesLoading = false;
+        this.rulesMessage = 'Could not load your rules.';
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /** Enable / disable a rule. */
+  toggleRule(rule: TradeRule) {
+    if (this.ruleBusyId === rule.id) return;
+    this.ruleBusyId = rule.id;
+    this.rulesMessage = '';
+
+    const next = !rule.enabled;
+    this.tradeRulesService.setEnabled(rule.id, next).subscribe({
+      next: () => {
+        rule.enabled = next;
+        this.ruleBusyId = null;
+        this.toastService.success(next ? 'Rule enabled.' : 'Rule turned off.');
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.ruleBusyId = null;
+        this.rulesMessage = err?.error?.error?.message || 'Could not update the rule.';
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /** Delete a rule after an explicit confirmation. */
+  confirmDeleteRule(rule: TradeRule) {
+    if (this.ruleBusyId === rule.id) return;
+    this.ruleBusyId = rule.id;
+
+    this.tradeRulesService.remove(rule.id).subscribe({
+      next: () => {
+        this.rules = this.rules.filter((r) => r.id !== rule.id);
+        this.ruleBusyId = null;
+        this.toastService.success('Rule deleted.');
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.ruleBusyId = null;
+        this.rulesMessage = err?.error?.error?.message || 'Could not delete the rule.';
+        this.cdr.detectChanges();
+      },
+    });
   }
 
   // ============================================================

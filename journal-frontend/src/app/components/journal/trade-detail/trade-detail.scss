@@ -282,6 +282,52 @@
     line-height: 1.6;
 }
 
+/* ── "Don't approve this setup again" (creates a Trade Rule) ───────────── */
+.rule-create {
+    margin-top: 12px;
+
+    .rule-create-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 9px 14px;
+        font-size: 0.8rem;
+        font-weight: 700;
+        color: #fca5a5;
+        background: rgba(239, 68, 68, 0.1);
+        border: 1px solid rgba(239, 68, 68, 0.35);
+        border-radius: 8px;
+        cursor: pointer;
+        transition: opacity 0.15s ease;
+
+        &:hover:not(:disabled) {
+            opacity: 0.85;
+        }
+
+        &:disabled {
+            opacity: 0.55;
+            cursor: not-allowed;
+        }
+    }
+
+    .rule-hint {
+        margin: 6px 0 0;
+        font-size: 0.72rem;
+        color: var(--text-secondary);
+        opacity: 0.85;
+    }
+
+    .rule-msg {
+        margin: 8px 0 0;
+        font-size: 0.76rem;
+        color: #34d399;
+
+        &.error {
+            color: #ef4444;
+        }
+    }
+}
+
 /* ── AI review provenance ─────────────────────────────────────────────── */
 .review-provenance {
     display: flex;
