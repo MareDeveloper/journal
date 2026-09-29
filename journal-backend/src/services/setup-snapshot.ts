@@ -48,6 +48,16 @@ export interface SetupSnapshotInput {
   decisionTrigger?: string | null;
   /** Model/provider that produced the approval, for provenance in the UI. */
   model?: string | null;
+  /**
+   * The pre-entry setup signature (see `setup-signature.ts`).
+   *
+   * STORED ON THE TRADE AT ENTRY — this is what makes setup-scoped rules and the
+   * loss memory work at all. Previously the signature only lived in the Trade
+   * Manager's in-memory map and was copied onto the trade at CLOSE, so a restart
+   * between entry and close lost it forever (`learned_patterns` was empty and no
+   * trade carried a snapshot).
+   */
+  signature?: Record<string, unknown> | null;
   /** Free-form extras (pattern ids, matched conditions, ...). */
   extra?: Record<string, unknown> | null;
 }
@@ -93,6 +103,11 @@ export function buildSetupSnapshot(input: SetupSnapshotInput): Record<string, un
   put('riskPercent', input.riskPercent);
   put('riskAmount', input.riskAmount);
   put('accountBalance', input.accountBalance);
+
+  // The setup signature (the math rules and the loss memory match against).
+  if (input.signature && Object.keys(input.signature).length > 0) {
+    put('signature', input.signature);
+  }
 
   if (input.marketContext && Object.keys(input.marketContext).length > 0) {
     put('marketContext', input.marketContext);

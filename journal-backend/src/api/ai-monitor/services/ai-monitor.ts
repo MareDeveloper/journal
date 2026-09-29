@@ -269,6 +269,10 @@ function scheduleAutoExecute(
       // journal rows ended up showing "entry above stop" on a BUY). So: re-check the LIVE
       // price against the alert's levels and refuse to fire when they no longer describe
       // the market. If the price cannot be fetched, we do NOT trade blind.
+      // Candles from the live price gate below are reused to build the entry signature,
+      // so we do not pay for a second market-data round trip at execution time.
+      let entryCandles: any[] = [];
+
       try {
         const { getMarketContext } = await import('../../agent/services/market-data.js');
         const liveCtx = await getMarketContext(
@@ -278,6 +282,7 @@ function scheduleAutoExecute(
           (alert.timeframe as any) || '15m',
           traderEnvironment,
         );
+        entryCandles = (liveCtx as any)?.candles || [];
         const bid = liveCtx?.price?.bid;
         const ask = liveCtx?.price?.ask;
         const mid = liveCtx?.price?.mid;
@@ -348,6 +353,29 @@ function scheduleAutoExecute(
           // Freeze the approving AI's decision on the trade. The post-trade review and
           // the per-trade AI chat both read this, so they can judge the ORIGINAL thesis
           // instead of re-deriving it from the outcome.
+          //
+          // The setup SIGNATURE is included so it is persisted AT ENTRY. It used to live
+          // only in the Trade Manager's in-memory map until close, so a restart lost it —
+          // which is why the loss memory and any setup-scoped rule had nothing to match.
+          let entrySignature: any = null;
+          try {
+            const { buildSetupSignature } = await import('../../../services/setup-signature.js');
+            if (entryCandles.length > 0) {
+              entrySignature = buildSetupSignature(entryCandles, {
+                strategy: alert.type || 'ai-monitor',
+                pair,
+                timeframe: alert.timeframe || '15m',
+                direction: (direction as 'BUY' | 'SELL') || 'BUY',
+                entry: entryPrice,
+                stopLoss: parsedSL > 0 ? parsedSL : entryPrice,
+                takeProfit: parsedTP > 0 ? parsedTP : undefined,
+                fallbackRR: 0,
+              });
+            }
+          } catch (sigErr: any) {
+            strapi.log.warn(`[AI Monitor] Could not build entry signature: ${sigErr.message}`);
+          }
+
           const setupSnapshot = buildSetupSnapshot({
             source: 'ai-monitor',
             reasoning,
@@ -364,6 +392,7 @@ function scheduleAutoExecute(
             timeframe: alert.timeframe || null,
             direction,
             decisionTrigger: `AI Monitor alert #${alertId} (${alert.type || 'Market Analysis'}) auto-executed after ${AUTO_EXECUTE_DELAY_MS / 1000}s with no user response`,
+            signature: entrySignature,
             extra: { alertId },
           });
 
