@@ -300,8 +300,14 @@
             </svg>
           </div>
           <div class="stat-info">
-            <span class="stat-label">Consecutive Wins</span>
+            <span class="stat-label">Consecutive Wins (Current)</span>
             <span class="stat-value">{{ consecutiveWins }}<span class="stat-limit"> trades</span></span>
+            <!-- Current streak is 0 whenever the latest closed trade was a loss or
+                 breakeven — that is correct, not a bug. Show the best run so the
+                 number is interpretable instead of looking broken. -->
+            <span class="stat-sub" *ngIf="consecutiveWins === 0 && bestConsecutiveWins > 0">
+              Best run: {{ bestConsecutiveWins }} trades
+            </span>
           </div>
           <div class="stat-track">
             <div class="stat-fill" [style.width.%]="Math.min((consecutiveWins / 10) * 100, 100)" style="background: linear-gradient(90deg, var(--green), #34d399)"></div>
