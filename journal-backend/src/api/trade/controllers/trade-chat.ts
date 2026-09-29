@@ -34,13 +34,20 @@ async function resolveCallerId(user: any): Promise<number | undefined> {
  * Load a trade by numeric id or documentId, scoped to the requesting user, and attach
  * the numeric owner id. Returns null when not found or not owned — never leak another
  * user's trade.
+ *
+ * NOTE: `populate: ['owner']` is REQUIRED. Without it `trade.owner` is `undefined`
+ * (the relation is a separate pivot row), so the ownership check below rejected every
+ * request and the endpoint answered 404 "Trade not found" for perfectly valid trades.
  */
 async function findOwnedTrade(rawId: string, user: any) {
   const where = /^\d+$/.test(String(rawId))
     ? { id: parseInt(String(rawId), 10) }
     : { documentId: String(rawId) };
 
-  const trade = await strapi.db.query('api::trade.trade').findOne({ where });
+  const trade = await strapi.db.query('api::trade.trade').findOne({
+    where,
+    populate: ['owner'],
+  });
   if (!trade) return null;
 
   const ownerId = trade.owner && typeof trade.owner === 'object' ? trade.owner.id : trade.owner;
