@@ -1857,10 +1857,34 @@ ${checklistStr}
       accountBalance = accountInfo?.balance || 0;
       if (accountBalance <= 0) {
         this.strapi.log.error(`[AutoTrader] ❌ Cannot trade: balance is 0 for user ${config.userId}`);
+        // Surface it in the UI log stream too. Previously this only hit the server
+        // log, so the user saw "trade approved" with nothing placed and no reason.
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase4',
+          status: 'balance_blocked',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message:
+            `[Auto] ⛔ Trade NOT placed for ${config.pair}: account balance is $0.00 ` +
+            `(deposit ${accountInfo?.deposit ?? 0}). Fund the ${config.environment} account to resume trading.`,
+          timestamp: Date.now(),
+        });
         return;
       }
     } catch (err: any) {
       this.strapi.log.error(`[AutoTrader] ❌ Cannot trade: failed to get balance: ${err.message}`);
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase4',
+        status: 'balance_blocked',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message:
+          `[Auto] ⛔ Trade NOT placed for ${config.pair}: could not read the account balance ` +
+          `(${err.message}).`,
+        timestamp: Date.now(),
+      });
       return;
     }
 

@@ -146,6 +146,14 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       return;
     }
 
+    // Kick the account/positions fetches off immediately instead of chaining them
+    // behind loadUserSettings(). `settings.environment` defaults to 'demo', so the
+    // first paint has a usable environment; loadUserSettings() re-fetches if the
+    // server says otherwise. Chaining them meant the balance card stayed empty
+    // until an unrelated HTTP round-trip finished (and stayed 0 if it failed).
+    this.loadAccountInfo();
+    this.loadOpenPositions();
+
     this.loadUserSettings();
     this.loadMonitorPairs();
     this.loadMarketData();
@@ -221,19 +229,25 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     this.authService.getCurrentUser().subscribe({
       next: (user) => {
         // Osiguraj da environment bude validan string, čak i ako je null iz baze
-        if (user.ai_trader_environment === 'real') {
-          this.settings.environment = 'real';
-        } else {
-          this.settings.environment = 'demo'; // fallback
-        }
+        const nextEnv: 'demo' | 'real' =
+          user.ai_trader_environment === 'real' ? 'real' : 'demo';
+        const envChanged = nextEnv !== this.settings.environment;
+        this.settings.environment = nextEnv;
         if (user.ai_trader_risk_percent !== undefined) this.settings.riskPercent = user.ai_trader_risk_percent;
         if (user.ai_trader_max_daily_trades !== undefined) this.settings.maxDailyTrades = user.ai_trader_max_daily_trades;
-        this.loadAccountInfo();
-        this.loadOpenPositions();
+
+        // Only refetch when the environment actually differs — ngOnInit() already
+        // requested account/positions for the default environment, so an
+        // unconditional refetch here would double every call on page load.
+        if (envChanged) {
+          this.loadAccountInfo();
+          this.loadOpenPositions();
+        }
+        this.cdr.detectChanges();
       },
       error: () => {
-        this.loadAccountInfo();
-        this.loadOpenPositions();
+        // Keep whatever ngOnInit() already loaded; nothing to recover here.
+        this.cdr.detectChanges();
       }
     });
   }
@@ -264,10 +278,30 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.loadingAccount = false;
-        this.accountError = 'Could not fetch account info.';
+        // Surface the real reason (e.g. missing credentials, broker error) instead
+        // of a generic message — that string was the only clue the user got.
+        const backendMsg =
+          err?.error?.error?.message || err?.error?.message || err?.message || '';
+        this.accountError = backendMsg
+          ? `Could not fetch account info: ${backendMsg}`
+          : 'Could not fetch account info.';
         this.cdr.detectChanges();
       },
     });
+  }
+
+  /**
+   * True when the broker reports no usable funds.
+   *
+   * Capital.com returns `balance: 0` / `available: 0` for a funded account whose
+   * funds have been fully lost, while `deposit` still shows the original amount.
+   * Both engines refuse to size a trade against a zero balance, which is why
+   * trades were "approved" but never placed.
+   */
+  isAccountDepleted(): boolean {
+    const info = this.accountInfo;
+    if (!info) return false;
+    return !(info.balance > 0) || !(info.available > 0);
   }
 
   loadMarketData() {
