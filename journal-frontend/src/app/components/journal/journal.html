@@ -171,13 +171,13 @@
         </div>
       </div>
       <!-- Calendar View -->
-      <div class="calendar-loading" *ngIf="viewMode === 'calendar' && loadingCalendarTrades">
+      <div class="calendar-loading" *ngIf="viewMode === 'calendar' && loadingAllTrades">
         <div class="spinner"></div>
         <span>Loading trade history…</span>
       </div>
       <app-calendar
-        *ngIf="viewMode === 'calendar' && !loadingCalendarTrades"
-        [trades]="calendarTrades">
+        *ngIf="viewMode === 'calendar' && !loadingAllTrades"
+        [trades]="allTrades">
       </app-calendar>
   
 
