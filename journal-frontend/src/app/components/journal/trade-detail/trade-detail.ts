@@ -78,6 +78,18 @@ export class TradeDetail implements OnInit, OnDestroy {
   aiReviewResult: string | null = null;
   analyzing: boolean = false;
 
+  // ── Per-trade AI chat ──────────────────────────────────────────────────
+  // The thread renders UNDER the review text inside the AI Review section, so the
+  // conversation always sits next to the analysis it is about.
+  chatMessages: { role: 'user' | 'assistant'; content: string; at: string }[] = [];
+  chatInput: string = '';
+  chatSending: boolean = false;
+  chatError: string = '';
+  /** Who approved this trade + which AI wrote the review (provenance line). */
+  reviewContext: { approvedBy?: string; reviewedBy?: string; model?: string } | null = null;
+  approvingThesis: { approvedBy?: string; confidence?: number | null; reasoning?: string | null } | null = null;
+  loadingChat: boolean = false;
+
   preTradeEmotions = [
     "FOMO", "Fear of Loss (Hesitation)", "Calm", "Anxious", 
     "Excited", "Greed", "Impatience", "Overconfidence", "Boredom", "Desperation"
@@ -182,6 +194,12 @@ export class TradeDetail implements OnInit, OnDestroy {
       this.aiReviewResult = aiReviewRaw ? stripHtmlToText(aiReviewRaw) : null;
       this.currency = this.tradeService.getTradeData(data, 'currency') || 'CNA';
       this.profit = this.tradeService.getTradeData(data, 'profit_loss') ?? null;
+
+      // Provenance + existing conversation (best-effort: an older trade simply has none).
+      const ctx = this.tradeService.getTradeData(data, 'review_context');
+      this.reviewContext = ctx && typeof ctx === 'object' ? ctx : null;
+
+      this.loadChatThread();
       
       this.screenshots = this.extractScreenshots(data);
       this.currentSlideIndex = 0;
@@ -449,6 +467,102 @@ export class TradeDetail implements OnInit, OnDestroy {
       error: (err) => console.error('Greška pri čuvanju emocije:', err)
     });
   }
+
+  // ============================================================
+  // PER-TRADE AI CHAT
+  // ============================================================
+
+  /** Load the stored conversation + provenance for this trade. */
+  private loadChatThread() {
+    const id = this.documentId || this.tradeId;
+    if (!id) return;
+
+    this.loadingChat = true;
+    this.tradeService.getTradeChat(id).subscribe({
+      next: (res) => {
+        const data = res?.data || {};
+        this.chatMessages = Array.isArray(data.messages) ? data.messages : [];
+        this.approvingThesis = data.approvingThesis || null;
+        if (data.reviewContext) this.reviewContext = data.reviewContext;
+        this.loadingChat = false;
+        this.cdr.detectChanges();
+        this.scrollChatToBottom();
+      },
+      error: () => {
+        // A missing thread is normal for older trades — not an error worth showing.
+        this.loadingChat = false;
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /** Send the typed message and append the reply. */
+  sendChatMessage() {
+    const message = this.chatInput.trim();
+    if (!message || this.chatSending) return;
+
+    const id = this.documentId || this.tradeId;
+    if (!id) {
+      this.chatError = 'Cannot send: this trade has no id yet.';
+      return;
+    }
+
+    this.chatError = '';
+    this.chatSending = true;
+    this.chatInput = '';
+
+    // Optimistically show the user's message so the send feels instant.
+    this.chatMessages = [
+      ...this.chatMessages,
+      { role: 'user' as const, content: message, at: new Date().toISOString() },
+    ];
+    this.cdr.detectChanges();
+    this.scrollChatToBottom();
+
+    this.tradeService.sendTradeChatMessage(id, message).subscribe({
+      next: (res) => {
+        const data = res?.data || {};
+        // Prefer the server's canonical thread (it enforces the storage cap).
+        this.chatMessages = Array.isArray(data.messages) ? data.messages : this.chatMessages;
+        this.chatSending = false;
+        if (data.error) this.chatError = data.error;
+        this.persistChatLocally();
+        this.cdr.detectChanges();
+        this.scrollChatToBottom();
+      },
+      error: (err) => {
+        this.chatSending = false;
+        this.chatError =
+          err?.error?.error?.message ||
+          err?.error?.message ||
+          'Could not reach the AI. Please try again.';
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /** Enter sends; Shift+Enter inserts a newline. */
+  onChatKeydown(event: KeyboardEvent) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      this.sendChatMessage();
+    }
+  }
+
+  private scrollChatToBottom() {
+    setTimeout(() => {
+      const el = document.querySelector('.chat-thread') as HTMLElement | null;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }
+
+  /** Keep the in-memory trade copy in sync so navigating away/back is consistent. */
+  private persistChatLocally() {
+    if (this.tradeData) {
+      this.tradeData = { ...this.tradeData, chat_messages: this.chatMessages };
+    }
+  }
+
 
   onNotesBlur(field: 'lessons_learned' | 'mistakes', value: string) {
     const docId = this.documentId;

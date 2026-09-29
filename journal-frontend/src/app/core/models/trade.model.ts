@@ -39,3 +39,37 @@ export interface TradeResponse {
     };
   };
 }
+
+/** One turn in the per-trade AI conversation. */
+export interface TradeChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  at: string;
+}
+
+/** Response shape of GET/POST /trades/:id/chat. */
+export interface TradeChatThread {
+  messages: TradeChatMessage[];
+  /** Present only on POST: the assistant's reply for this turn (null when it failed). */
+  reply?: string | null;
+  /** Present only on POST: a human-readable reason when no reply was produced. */
+  error?: string;
+  /** The stored review text (GET only). */
+  review?: string | null;
+  /** Who approved the trade / which model wrote the review (GET only). */
+  reviewContext?: {
+    approvedBy?: string;
+    reviewedBy?: string;
+    model?: string;
+    reviewedAt?: string;
+    hasApprovingThesis?: boolean;
+  } | null;
+  /** Compact summary of the approving AI's thesis (GET only). */
+  approvingThesis?: {
+    approvedBy?: string;
+    confidence?: number | null;
+    reasoning?: string | null;
+    strategy?: string | null;
+    capturedAt?: string | null;
+  } | null;
+}

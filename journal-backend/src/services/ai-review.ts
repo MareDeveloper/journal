@@ -23,6 +23,7 @@ import 'dotenv/config';
 // - Auth cache with 8-hour TTL
 // - Automatic 401 retry with session refresh
 import { executeWithRetry, getBaseUrl } from '../api/agent/services/capital-auth';
+import { describeSetupSource } from './setup-snapshot';
 
 const CAPITAL_API_BASE_URL = process.env.CAPITAL_API_BASE_URL + 'api/v1';
 const CAPITAL_API_DEMO_URL = process.env.CAPITAL_DEMO_URL + 'api/v1';
@@ -189,6 +190,75 @@ function buildTradeSummary(trade: any): string {
 }
 
 /**
+ * Render the approving AI's decision (from `setup_snapshot`) as a prompt section.
+ *
+ * Returns '' when there is no snapshot — legacy trades have `setup_snapshot: null`,
+ * and inventing a thesis would be worse than omitting the section.
+ */
+function buildApprovingThesisSection(trade: any): string {
+  const snapshot = trade?.setup_snapshot;
+  if (!snapshot || typeof snapshot !== 'object') return '';
+
+  const lines: string[] = [];
+  const add = (label: string, value: unknown, suffix = '') => {
+    if (value === null || value === undefined || value === '') return;
+    lines.push(`- **${label}:** ${value}${suffix}`);
+  };
+
+  const sourceLabel =
+    snapshot.source === 'ai-monitor'
+      ? 'AI Monitor'
+      : snapshot.source === 'auto-trader'
+        ? 'Auto-Trader'
+        : snapshot.source === 'price-engine'
+          ? 'Price Engine'
+          : 'an automated engine';
+
+  lines.push(`- **Approved by:** ${sourceLabel}`);
+  add('Confidence at approval', snapshot.confidence, '%');
+  add('Decision trigger', snapshot.decisionTrigger);
+  add('Strategy', snapshot.strategy);
+  add('Entry zone', snapshot.entryZone);
+  add('Planned Risk:Reward', snapshot.riskReward, snapshot.riskReward ? ' (1:N)' : '');
+  add('Risk at approval', snapshot.riskPercent, snapshot.riskPercent ? '% of balance' : '');
+  add('Model', snapshot.model);
+
+  // Market context (ATR / trend / regime ...) — printed compactly when present.
+  if (snapshot.marketContext && typeof snapshot.marketContext === 'object') {
+    for (const [k, v] of Object.entries(snapshot.marketContext)) {
+      if (v === null || v === undefined || v === '') continue;
+      lines.push(`- **Context — ${k}:** ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    }
+  }
+
+  const reasoning =
+    typeof snapshot.reasoning === 'string' && snapshot.reasoning.trim()
+      ? snapshot.reasoning.trim()
+      : '';
+
+  // Nothing beyond the source label means there is no real thesis to share.
+  if (lines.length <= 1 && !reasoning) return '';
+
+  let section = `
+## THE APPROVING AI'S ORIGINAL THESIS
+This trade was opened by an automated engine. Below is the reasoning it recorded at
+entry. Judge THIS DECISION — not just the outcome — and say explicitly whether the
+original thesis was sound and whether the market behaviour validated or invalidated it.
+
+${lines.join('\n')}
+`;
+
+  if (reasoning) {
+    section += `
+**Reasoning recorded at approval:**
+${reasoning}
+`;
+  }
+
+  return section;
+}
+
+/**
  * Build the LLM prompt for post-trade review.
  */
 function buildReviewPrompt(
@@ -208,7 +278,18 @@ Your task is to review this trade and provide:
 3. **AI Review Summary** — A brief 1-2 sentence summary evaluating overall execution quality.
 
 ${tradeSummary}
+`;
 
+  // The thesis of the AI that APPROVED this trade (captured in setup_snapshot at
+  // entry). Without it the review can only guess why the trade was taken — it saw
+  // the outcome, never the reasoning. This is what makes the review an assessment
+  // of that decision rather than a fresh, uninformed opinion.
+  const approvingThesis = buildApprovingThesisSection(trade);
+  if (approvingThesis) {
+    prompt += approvingThesis;
+  }
+
+  prompt += `
 ## TRADE LEVELS (SL/TP) — IMPORTANT
 The Stop Loss (SL) and Take Profit (TP) fields above may read "Not provided". That
 means the level is simply UNKNOWN to you — it does NOT mean the trade had no stop
@@ -486,6 +567,18 @@ export async function reviewClosedTrade(
     if (review.aiReviewSummary) {
       updateData.ai_review = review.aiReviewSummary;
     }
+
+    // Record provenance: WHICH AI produced this review, and what approved the trade.
+    // The UI shows it next to the review so "reviewed by a different AI than the one
+    // that approved" is visible rather than implied.
+    const { describeReviewModel } = await import('./llm-model.js');
+    updateData.review_context = {
+      approvedBy: describeSetupSource(trade.setup_snapshot),
+      reviewedBy: aiConfig.provider || 'AI',
+      model: describeReviewModel(aiConfig.provider),
+      reviewedAt: new Date().toISOString(),
+      hasApprovingThesis: !!(trade.setup_snapshot && typeof trade.setup_snapshot === 'object'),
+    };
 
     if (Object.keys(updateData).length > 0) {
       await strapi.db.query('api::trade.trade').update({

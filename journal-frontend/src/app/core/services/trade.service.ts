@@ -4,7 +4,7 @@ import { Observable } from 'rxjs';
 import { map, switchMap } from 'rxjs/operators';
 import { environment } from '../../../environments/environment';
 import { AuthService } from './auth.service';
-import { TradeResponse, Trade } from '../models/trade.model';
+import { TradeResponse, Trade, TradeChatThread } from '../models/trade.model';
 import { catchError, throwError, tap } from 'rxjs';
 
 @Injectable({
@@ -27,6 +27,22 @@ export class TradeService {
     }
 
     return this.http.get<TradeResponse>(url);
+  }
+
+  // ============================================================
+  // PER-TRADE AI CHAT
+  // ============================================================
+
+  /** Fetch the stored AI conversation for one trade (plus provenance). */
+  getTradeChat(id: string): Observable<{ data: TradeChatThread }> {
+    return this.http.get<{ data: TradeChatThread }>(`${this.apiUrl}/trades/${id}/chat`);
+  }
+
+  /** Send a message to the trade's AI and receive its reply. */
+  sendTradeChatMessage(id: string, message: string): Observable<{ data: TradeChatThread }> {
+    return this.http.post<{ data: TradeChatThread }>(`${this.apiUrl}/trades/${id}/chat`, {
+      message,
+    });
   }
 
   getTradeById(id: string): Observable<Trade> {
