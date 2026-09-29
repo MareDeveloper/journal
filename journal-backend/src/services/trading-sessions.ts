@@ -51,9 +51,94 @@ export function isStrategyInactiveBySession(
   now: Date = new Date()
 ): boolean {
   if (!inactiveSessions || inactiveSessions.length === 0) return false;
+  return isInAnyInactiveSession(inactiveSessions, now);
+}
+
+/**
+ * Same check as {@link isStrategyInactiveBySession}, but for a single session id list.
+ * Exposed separately so callers that already normalised the list can reuse it.
+ */
+export function isInAnyInactiveSession(
+  inactiveSessions: string[],
+  now: Date = new Date()
+): boolean {
+  if (inactiveSessions.length === 0) return false;
   const nowUtcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
   return inactiveSessions.some((id) => {
     const session = getTradingSession(id);
     return session ? isTimeInSession(session, nowUtcMinutes) : false;
   });
+}
+
+/**
+ * Normalise a raw `inactiveSessions` value coming from the DB (JSON column) or a
+ * request body into a clean list of KNOWN session ids.
+ *
+ * The trading plan is stored as a raw `json` column, so it is entirely possible for
+ * it to hold a non-array (legacy data) or ids that no longer exist (a session got
+ * renamed/removed). Both would previously reach `.some()` on a non-array and throw,
+ * or silently never match. Returning a filtered array keeps the gate well-defined.
+ *
+ * @param value raw value (array, string, null, ...) from storage or the client
+ */
+export function normalizeInactiveSessions(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    if (typeof raw !== 'string') continue;
+    const id = raw.trim().toLowerCase();
+    if (!id || seen.has(id)) continue;
+    if (!getTradingSession(id)) continue; // drop unknown ids
+    seen.add(id);
+  }
+  return Array.from(seen);
+}
+
+/**
+ * Resolve a strategy's CURRENT `inactiveSessions` straight from the user's stored
+ * trading plan, then test it against the clock.
+ *
+ * WHY THIS EXISTS
+ * ---------------
+ * `AutoTrader.loadConfigs()` bakes `inactiveSessions` into the in-memory
+ * `AutoTradeConfig`. Configs are only rebuilt on `start()` / `refresh()` (a plan
+ * save or a "run while logged out" toggle), and `loadConfigs()` picks only the ONE
+ * strategy with `autoTradeEnabled === true`.
+ *
+ * That made the session gate fragile in practice: a strategy edited while the
+ * server was up kept the OLD session list until the next refresh, and any change
+ * that did not trigger `refresh()` (or a failed fire-and-forget refresh) left the
+ * gate stale — so the auto-trader kept trading straight through a session the user
+ * had just marked as inactive.
+ *
+ * Reading the value at decision time makes the gate authoritative, exactly like
+ * `risk-settings.ts` does for `ai_trader_risk_percent`.
+ *
+ * @returns the normalised session ids for the user's active auto-trade strategy,
+ *          or `[]` when there is no such strategy / the lookup fails.
+ */
+export async function resolveActiveStrategyInactiveSessions(
+  strapi: any,
+  userId: number
+): Promise<string[]> {
+  try {
+    const user = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userId },
+    });
+    const strategies = user?.trading_plan?.strategies;
+    if (!Array.isArray(strategies)) return [];
+
+    // Mirror loadConfigs(): the single strategy that owns auto-trading.
+    const active = strategies.find(
+      (s: any) => s?.autoTradeEnabled === true && s?.active !== false && s?.title
+    );
+    if (!active) return [];
+
+    return normalizeInactiveSessions(active.inactiveSessions);
+  } catch (err: any) {
+    strapi?.log?.warn(
+      `[TradingSessions] Could not read inactiveSessions for user ${userId}: ${err.message}`
+    );
+    return [];
+  }
 }

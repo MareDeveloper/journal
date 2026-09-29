@@ -349,6 +349,15 @@ export class Discipline implements OnInit {
     this.strategyFormPairs = [];
     this.strategyFormPairInput = '';
     this.strategyFormAutoUpdate = false;
+    // Reset EVERY per-strategy toggle. Missing any of these leaks the previously
+    // edited strategy's settings into the new one — e.g. editing a strategy with
+    // `inactiveSessions: ['asia']` and then adding a new strategy used to carry
+    // ['asia'] over, so the new strategy was silently session-gated.
+    this.strategyFormEnforceRR = false;
+    this.strategyFormTrendMode = 'soft';
+    this.strategyFormConfirmation = false;
+    this.strategyFormAvoidRange = false;
+    this.strategyFormInactiveSessions = [];
     this.uploadError = null;
     this.showStrategyForm = true;
     this.loadAvailablePairs();
@@ -485,12 +494,15 @@ export class Discipline implements OnInit {
 
   toggleInactiveSession(sessionId: string, event: any) {
     const checked = event.target.checked;
+    // Always assign a NEW array (never mutate) so Angular's change detection sees
+    // the change and the parent `*ngFor` re-evaluates the checkbox bindings.
     if (checked) {
       if (!this.strategyFormInactiveSessions.includes(sessionId)) {
-        this.strategyFormInactiveSessions.push(sessionId);
+        this.strategyFormInactiveSessions = [...this.strategyFormInactiveSessions, sessionId];
       }
     } else {
-      this.strategyFormInactiveSessions = this.strategyFormInactiveSessions.filter(s => s !== sessionId);
+      this.strategyFormInactiveSessions =
+        this.strategyFormInactiveSessions.filter(s => s !== sessionId);
     }
   }
 

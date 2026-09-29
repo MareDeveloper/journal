@@ -19,7 +19,7 @@ import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
 import { nodeDecisionFunnel } from './node-decision';
 import type { TrendMode } from './node-decision';
-import { isStrategyInactiveBySession } from './trading-sessions';
+import { isInAnyInactiveSession, resolveActiveStrategyInactiveSessions } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
@@ -396,7 +396,16 @@ export class AutoTrader {
 
       // Trading session soft gate: preskoči config ako je strategija trenutno u
       // neaktivnoj sesiji (runtime provera — čim sesija prođe, ponovo radi).
-      if (isStrategyInactiveBySession(config.inactiveSessions)) {
+      //
+      // The list is resolved LIVE from the stored plan instead of `config.inactiveSessions`
+      // (which is only as fresh as the last loadConfigs()/refresh()). A strategy edited
+      // while the server is up used to keep trading through a session the user had just
+      // marked inactive. `risk-settings.ts` does the same for the risk %.
+      const liveInactiveSessions = await resolveActiveStrategyInactiveSessions(
+        this.strapi,
+        config.userId
+      );
+      if (isInAnyInactiveSession(liveInactiveSessions)) {
         continue;
       }
 

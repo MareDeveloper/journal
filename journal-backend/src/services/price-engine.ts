@@ -31,7 +31,7 @@ import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-c
 import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK, STYLE_LLM_CANDLE_COUNT, DEFAULT_LLM_CANDLE_COUNT } from './sl-tp-calculator';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
-import { isStrategyInactiveBySession } from './trading-sessions';
+import { isInAnyInactiveSession, resolveActiveStrategyInactiveSessions } from './trading-sessions';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 
 /**
@@ -172,6 +172,17 @@ export class PriceEngine {
   /** Sve aktivne zone (iz trading plan-ova svih korisnika) */
   private activeZones: Map<string, ActiveZone[]> = new Map();
   /** Key: epic (npr. "EURUSD"), Value: niz zona za taj epic */
+
+  /**
+   * Cache of each user's LIVE `inactiveSessions`, with a short TTL.
+   *
+   * Zones bake `inactiveSessions` in at parse time, so an edit made while the
+   * server runs would not reach the gate until the next re-parse. We re-read the
+   * value from the DB instead — but the tick loop fires many times per second per
+   * epic, so a per-user TTL keeps that to at most one query every `TTL` ms.
+   */
+  private inactiveSessionsCache: Map<number, { ids: string[]; at: number }> = new Map();
+  private static readonly INACTIVE_SESSIONS_TTL_MS = 30_000;
 
   /** Zadnje poznate cene po epic-u */
   private lastPrices: Map<string, PriceTick> = new Map();
@@ -904,7 +915,18 @@ export class PriceEngine {
     // Soft gate: preskoči zone čija je strategija trenutno u neaktivnoj trading
     // sesiji (korisnik je označio session kada strategija ne radi). Ovo je runtime
     // provera — čim sesija prođe, zona ponovo postaje aktivna bez re-parse.
-    const zones = allZones.filter(z => !isStrategyInactiveBySession(z.inactiveSessions));
+    //
+    // Zones cache `inactiveSessions` from parse time, so a strategy edited while the
+    // server is up would keep its OLD list until a re-parse. Resolve the CURRENT list
+    // per user (cached for a short TTL — a tick loop runs many times per second and a
+    // DB hit per tick per zone would be wasteful).
+    const sessionGateByUser = new Map<number, string[]>();
+    for (const zoneUserId of new Set(allZones.map(z => z.userId))) {
+      sessionGateByUser.set(zoneUserId, await this.getLiveInactiveSessions(zoneUserId));
+    }
+    const zones = allZones.filter(
+      z => !isInAnyInactiveSession(sessionGateByUser.get(z.userId) || [])
+    );
     if (zones.length === 0) return;
 
     // ============================================
@@ -3653,6 +3675,26 @@ requirements that are literally listed in the strategy description or the checkl
    * Limit se čuva u user polju `ai_trader_max_daily_trades` (Trading Settings).
    * Ako limit nije postavljen ili je 0, smatra se da nema ograničenja.
    */
+  /**
+   * Read a user's CURRENT `inactiveSessions` for the strategy that owns auto-trading,
+   * with a short TTL cache (see `inactiveSessionsCache`).
+   *
+   * Zones store `inactiveSessions` from parse time, so relying on the zone copy meant
+   * an edit made while the server was running would not take effect until the next
+   * re-parse — the strategy kept trading through a session the user had just paused.
+   */
+  private async getLiveInactiveSessions(userId: number): Promise<string[]> {
+    const now = Date.now();
+    const cached = this.inactiveSessionsCache.get(userId);
+    if (cached && now - cached.at < PriceEngine.INACTIVE_SESSIONS_TTL_MS) {
+      return cached.ids;
+    }
+
+    const ids = await resolveActiveStrategyInactiveSessions(this.strapi, userId);
+    this.inactiveSessionsCache.set(userId, { ids, at: now });
+    return ids;
+  }
+
   private async hasReachedDailyTradeLimit(userId: number): Promise<boolean> {
     try {
       // Dobavi korisnika i njegov dnevni limit
