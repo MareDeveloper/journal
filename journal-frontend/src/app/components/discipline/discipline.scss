@@ -279,6 +279,141 @@ textarea.add-input {
     }
 }
 
+/* ── Trading Rules (user-authored) ────────────────────────────────────── */
+.rules-section {
+    margin: 1.25rem 0 1rem;
+    padding: 0 1rem;
+
+    @media (max-width: 640px) {
+        padding: 0 12px;
+    }
+
+    .rules-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 6px;
+
+        h3 {
+            margin: 0;
+            font-size: 0.95rem;
+            font-weight: 700;
+            color: var(--text-primary);
+        }
+    }
+
+    .rules-intro {
+        font-size: 0.75rem;
+        line-height: 1.5;
+        color: var(--text-secondary);
+        margin: 0 0 12px;
+    }
+
+    .rules-loading,
+    .rules-empty {
+        font-size: 0.8rem;
+        color: var(--text-secondary);
+        padding: 10px 0;
+    }
+
+    .rules-loading .spinner-sm {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        margin-right: 6px;
+        border: 2px solid var(--border-color);
+        border-top-color: var(--accent, #6366f1);
+        border-radius: 50%;
+        animation: rules-spin 0.7s linear infinite;
+    }
+
+    .rules-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    .rule-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 8px;
+        background: var(--bg-card);
+
+        &.disabled {
+            opacity: 0.6;
+        }
+
+        .rule-main {
+            min-width: 0;
+        }
+
+        .rule-title {
+            font-size: 0.83rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+
+        .rule-severity {
+            font-size: 0.62rem;
+            font-weight: 800;
+            letter-spacing: 0.05em;
+            padding: 2px 6px;
+            border-radius: 4px;
+            background: rgba(245, 158, 11, 0.15);
+            color: #f59e0b;
+
+            &.block {
+                background: rgba(239, 68, 68, 0.14);
+                color: #ef4444;
+            }
+        }
+
+        .rule-meta {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-top: 3px;
+            font-size: 0.7rem;
+            color: var(--text-secondary);
+        }
+
+        .rule-state.off {
+            color: #f59e0b;
+        }
+
+        .rule-actions {
+            display: flex;
+            gap: 6px;
+            flex-shrink: 0;
+
+            .btn-sm.danger {
+                color: #ef4444;
+                border-color: rgba(239, 68, 68, 0.4);
+            }
+        }
+    }
+
+    .rules-msg {
+        margin-top: 8px;
+        font-size: 0.75rem;
+        color: #ef4444;
+    }
+}
+
+@keyframes rules-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
 .tags-header {
     display: flex;
     align-items: center;
