@@ -20,6 +20,20 @@ import { Calendar } from './calendar/calendar';
 export class Journal implements OnInit, OnDestroy {
   trades: Trade[] = [];
   filteredTrades: Trade[] = [];
+  /**
+   * Trades backing the CALENDAR view and the status-card metrics.
+   *
+   * Both need the COMPLETE history: the calendar so earlier months render, and the
+   * metrics (P&L / win rate / profit factor / best trade) so the numbers are not
+   * silently computed from a subset. The list view stays paginated (`pageSize`),
+   * so passing `filteredTrades` to either was wrong — it handed them one page.
+   */
+  allTrades: Trade[] = [];
+  loadingAllTrades: boolean = false;
+  private allTradesLoadedForAccountType: string | null = null;
+  /** Guards against overlapping history fetches (e.g. rapid page/metric refreshes). */
+  private allTradesRequest?: Subscription;
+
   viewMode: 'list' | 'calendar' = 'list';
   searchQuery: string = '';
   private accountTypeSub?: Subscription;
@@ -34,6 +48,86 @@ export class Journal implements OnInit, OnDestroy {
 
   toggleView() {
     this.viewMode = this.viewMode === 'list' ? 'calendar' : 'list';
+    // The calendar needs the FULL trade history, not the current list page.
+    if (this.viewMode === 'calendar') {
+      this.ensureAllTrades();
+    }
+  }
+
+  /**
+   * Load the COMPLETE trade history for the current account type (once per type).
+   *
+   * Strapi's REST layer caps `pageSize` at `rest.maxLimit` (100 in config/api.ts),
+   * so a single oversized request silently returns a subset — the bug that made
+   * earlier calendar months empty AND made the status cards wrong. We page through
+   * following the server's own `pageCount`.
+   *
+   * Both the calendar and `calculateMetrics()` read from this one fetch, so the
+   * history is downloaded once instead of on every list-page change.
+   */
+  private ensureAllTrades(onDone?: () => void): void {
+    if (this.allTradesLoadedForAccountType === this.currentAccountType) {
+      onDone?.();
+      return;
+    }
+
+    // Coalesce concurrent callers onto the in-flight download rather than
+    // firing duplicate paginated requests.
+    if (this.allTradesRequest) {
+      this.allTradesRequest.add(() => onDone?.());
+      return;
+    }
+
+    this.loadingAllTrades = true;
+    // Matches journal-backend/config/api.ts → rest.maxLimit.
+    const pageSize = 100;
+    // Hard stop so a bad/absent `pageCount` can never spin forever.
+    const maxPages = 200;
+    const collected: Trade[] = [];
+
+    // One Subscription for the whole chain, so it can be torn down in one go and
+    // so concurrent callers can attach their callbacks to the same lifetime.
+    const chain = new Subscription();
+    this.allTradesRequest = chain;
+
+    const finish = (truncated: boolean) => {
+      if (truncated) {
+        console.warn(
+          `[Journal] Trade history truncated at ${maxPages} pages (${collected.length} trades).`
+        );
+      }
+      this.allTrades = collected;
+      this.allTradesLoadedForAccountType = this.currentAccountType;
+      this.loadingAllTrades = false;
+      this.allTradesRequest = undefined;
+      this.calculateMetrics();
+      this.cdr.detectChanges();
+      chain.unsubscribe();
+    };
+
+    const fetchPage = (page: number) => {
+      const req = this.tradeService
+        .getTrades(page, pageSize, this.currentAccountType)
+        .subscribe({
+          next: (response) => {
+            const batch = response.data || [];
+            collected.push(...batch);
+
+            const pageCount = response.meta?.pagination?.pageCount ?? 1;
+            if (batch.length > 0 && page < pageCount && page < maxPages) {
+              fetchPage(page + 1);
+              return;
+            }
+            finish(page >= maxPages && page < pageCount);
+          },
+          // A failed page must not strand the spinner or discard what we already
+          // have — show the metrics for the trades collected so far.
+          error: () => finish(false),
+        });
+      chain.add(req);
+    };
+
+    fetchPage(1);
   }
 
   totalPnL: number = 0;
@@ -70,7 +164,14 @@ export class Journal implements OnInit, OnDestroy {
     // Pretplatimo se na account_type promene
     this.accountTypeSub = this.authService.accountType$.subscribe(accountType => {
       this.currentAccountType = accountType;
+      // The cached full history belongs to the previous account type.
+      this.allTradesLoadedForAccountType = null;
+      this.allTrades = [];
       this.loadTrades();
+      // Full history drives BOTH the status-card metrics and the calendar, so it
+      // must be (re)loaded for every account type — not only when the calendar is
+      // visible. This is one paginated download, cached until the type changes.
+      this.ensureAllTrades();
     });
   }
 
@@ -88,7 +189,8 @@ export class Journal implements OnInit, OnDestroy {
         this.totalPages = response.meta?.pagination?.pageCount || 1;
         this.filteredTrades = [...this.trades];
         this.totalTrades = this.totalTradesCount; // Use total count from server
-        this.calculateMetrics();
+        // NOTE: metrics are NOT computed here. They read the full history
+        // (`allTrades`), so they must not re-run — or refetch — per page change.
         this.applySearchFilter();
         this.cdr.detectChanges();
       },
@@ -99,50 +201,58 @@ export class Journal implements OnInit, OnDestroy {
   }
 
   /**
-   * Calculate status-card metrics from ALL trades (not just the current page),
-   * so they stay consistent regardless of the selected page size.
+   * Recompute the status-card metrics from the COMPLETE trade history.
+   *
+   * Previously this issued its own `getTrades(1, 500)`, which Strapi's REST layer
+   * silently caps at `rest.maxLimit` (100) — so P&L, win rate, profit factor and
+   * "best trade" were all computed from at most the 100 most recent trades. It also
+   * re-ran on every list-page change, re-downloading that subset each time.
+   *
+   * Now it reads `allTrades`, the single full-history fetch shared with the
+   * calendar (see `ensureAllTrades`), and runs whenever that set is (re)loaded.
    */
   calculateMetrics() {
-    // Fetch all trades (cap at a high page size) to compute complete stats.
-    this.tradeService.getTrades(1, 500, this.currentAccountType).subscribe({
-      next: (response) => {
-        const allTrades = response.data || [];
+    const allTrades = this.allTrades || [];
 
-        if (allTrades.length === 0) return;
+    if (allTrades.length === 0) {
+      this.totalPnL = 0;
+      this.profitFactor = 0;
+      this.winRate = 0;
+      this.theBestTrade = null;
+      this.theBestTradeInstrument = '';
+      return;
+    }
 
-        let grossProfit = 0;
-        let grossLoss = 0;
+    let grossProfit = 0;
+    let grossLoss = 0;
 
-        allTrades.forEach(t => {
-          const pnl = Number(this.tradeService.getTradeData(t, 'profit_loss') || 0);
-          if (pnl > 0) {
-            grossProfit += pnl;
-          } else {
-            grossLoss += Math.abs(pnl);
-          }
-        });
-
-        this.totalPnL = grossProfit - grossLoss;
-        this.profitFactor = grossLoss === 0 ? grossProfit : (grossProfit / grossLoss);
-
-        const winningTrades = allTrades.filter(t => Number(this.tradeService.getTradeData(t, 'profit_loss')) > 0);
-        this.winRate = allTrades.length > 0 ? (winningTrades.length / allTrades.length) * 100 : 0;
-
-        // Determine the best trade across ALL trades
-        this.theBestTrade = allTrades.reduce<Trade | null>((best, current) => {
-          const currentPnL = Number(this.tradeService.getTradeData(current, 'profit_loss') || 0);
-          const bestPnL = best ? Number(this.tradeService.getTradeData(best, 'profit_loss') || 0) : -Infinity;
-          return currentPnL > bestPnL ? current : best;
-        }, null);
-
-        if (this.theBestTrade) {
-          this.theBestTradeInstrument = this.tradeService.getTradeData(this.theBestTrade, 'instrument_name') || '';
-        }
-
-        this.cdr.detectChanges();
-      },
-      error: () => {}
+    allTrades.forEach((t) => {
+      const pnl = Number(this.tradeService.getTradeData(t, 'profit_loss') || 0);
+      if (pnl > 0) {
+        grossProfit += pnl;
+      } else {
+        grossLoss += Math.abs(pnl);
+      }
     });
+
+    this.totalPnL = grossProfit - grossLoss;
+    this.profitFactor = grossLoss === 0 ? grossProfit : grossProfit / grossLoss;
+
+    const winningTrades = allTrades.filter(
+      (t) => Number(this.tradeService.getTradeData(t, 'profit_loss')) > 0
+    );
+    this.winRate = (winningTrades.length / allTrades.length) * 100;
+
+    // Determine the best trade across ALL trades
+    this.theBestTrade = allTrades.reduce<Trade | null>((best, current) => {
+      const currentPnL = Number(this.tradeService.getTradeData(current, 'profit_loss') || 0);
+      const bestPnL = best ? Number(this.tradeService.getTradeData(best, 'profit_loss') || 0) : -Infinity;
+      return currentPnL > bestPnL ? current : best;
+    }, null);
+
+    this.theBestTradeInstrument = this.theBestTrade
+      ? this.tradeService.getTradeData(this.theBestTrade, 'instrument_name') || ''
+      : '';
   }
 
   // ---- Pagination Methods ----

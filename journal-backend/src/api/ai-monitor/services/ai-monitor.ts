@@ -7,7 +7,7 @@ import { getMarketContext } from '../../agent/services/market-data';
 import { STYLE_ZONE_LOOKBACK } from '../../../services/sl-tp-calculator';
 import { parsePriceRange } from '../../../services/level-parsing';
 import { capSizeByNotional } from '../../../services/position-sizing';
-import { isStrategyInactiveBySession } from '../../../services/trading-sessions';
+import { isInAnyInactiveSession, normalizeInactiveSessions } from '../../../services/trading-sessions';
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { getMonitorSettings } from '../controllers/ai-monitor';
@@ -143,7 +143,9 @@ function scheduleAutoExecute(
         });
         if (
           applicableGate.length > 0 &&
-          applicableGate.every((s: any) => isStrategyInactiveBySession(s.inactiveSessions))
+          applicableGate.every((s: any) =>
+            isInAnyInactiveSession(normalizeInactiveSessions(s.inactiveSessions))
+          )
         ) {
           strapi.log.info(
             `[AI Monitor] ⏸️ Auto-execute SKIPPED for alert #${alertId} (${pair}): strategy is inside an inactive trading session window.`
@@ -799,7 +801,9 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
         });
         if (
           applicableStrategies.length > 0 &&
-          applicableStrategies.every((s: any) => isStrategyInactiveBySession(s.inactiveSessions))
+          applicableStrategies.every((s: any) =>
+            isInAnyInactiveSession(normalizeInactiveSessions(s.inactiveSessions))
+          )
         ) {
           strapi.log.info(
             `[AI Monitor] ⏸️ SKIPPING ${pair} for user ${userId}: strategy is inside an inactive trading session window.`

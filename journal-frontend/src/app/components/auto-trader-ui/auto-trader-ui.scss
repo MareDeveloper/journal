@@ -1519,6 +1519,27 @@ select.settings-input {
   color: #ef4444;
 }
 
+// Prominent notice when the broker reports zero usable funds — previously this
+// state rendered as an innocent "$0.00" with no explanation.
+.account-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+
+  i {
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+}
+
 // Market
 .market-list {
   display: flex;

@@ -277,8 +277,16 @@ export class AiTrader implements OnInit, OnDestroy {
       return;
     }
 
-    // Load settings first — they contain the environment (demo/real)
-    // Account info and positions are loaded after settings are received
+    // Kick the account/positions fetches off immediately instead of chaining them
+    // behind loadUserSettings(). `settings.environment` defaults to 'demo', so the
+    // first paint has a usable environment; loadUserSettings() re-fetches only if
+    // the server reports a different one. Chaining them meant the balance card
+    // stayed empty until an unrelated HTTP round-trip finished (and stayed 0 if it
+    // failed) — and loadUserSettings() is cached, so it could resolve slower than
+    // the account call it was gating.
+    this.loadAccountInfo();
+    this.loadOpenPositions();
+
     this.loadUserSettings();
     this.loadMonitorPairs();
     this.loadMarketData();
@@ -418,15 +426,13 @@ export class AiTrader implements OnInit, OnDestroy {
   }
 
   loadUserSettings() {
-    // Load user settings first, then fetch account info with correct environment
     this.authService.getCurrentUser().subscribe({
       next: (user) => {
         // Osiguraj da environment bude validan string, čak i ako je null iz baze
-        if (user.ai_trader_environment === 'real') {
-          this.settings.environment = 'real';
-        } else {
-          this.settings.environment = 'demo'; // fallback
-        }
+        const nextEnv: 'demo' | 'real' =
+          user.ai_trader_environment === 'real' ? 'real' : 'demo';
+        const envChanged = nextEnv !== this.settings.environment;
+        this.settings.environment = nextEnv;
         if (user.ai_trader_risk_percent !== undefined) {
           this.settings.riskPercent = user.ai_trader_risk_percent;
         }
@@ -437,14 +443,18 @@ export class AiTrader implements OnInit, OnDestroy {
         if (user.ai_monitor_enabled !== undefined) {
           this.aiMonitoringEnabled = user.ai_monitor_enabled;
         }
-        // Now load account and positions with the correct environment
-        this.loadAccountInfo();
-        this.loadOpenPositions();
+        // Only refetch when the environment actually differs — ngOnInit() already
+        // requested account/positions for the default environment, so an
+        // unconditional refetch here would double every call on page load.
+        if (envChanged) {
+          this.loadAccountInfo();
+          this.loadOpenPositions();
+        }
+        this.cdr.detectChanges();
       },
       error: () => {
-        // On error, load with default (demo)
-        this.loadAccountInfo();
-        this.loadOpenPositions();
+        // Keep whatever ngOnInit() already loaded; nothing to recover here.
+        this.cdr.detectChanges();
       }
     });
   }
@@ -490,10 +500,30 @@ export class AiTrader implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.loadingAccount = false;
-        this.accountError = 'Could not fetch account info. Check your Capital.com API credentials.';
+        // Surface the real reason (missing credentials, broker error, ...) instead
+        // of a generic string — that was the only clue available on this page.
+        const backendMsg =
+          err?.error?.error?.message || err?.error?.message || err?.message || '';
+        this.accountError = backendMsg
+          ? `Could not fetch account info: ${backendMsg}`
+          : 'Could not fetch account info. Check your Capital.com API credentials.';
         this.cdr.detectChanges();
       },
     });
+  }
+
+  /**
+   * True when the broker reports no usable funds.
+   *
+   * Capital.com returns `balance: 0` / `available: 0` for a funded account whose
+   * funds have been fully lost, while `deposit` still shows the original amount.
+   * Both engines refuse to size a trade against a zero balance, which is why a
+   * trade could be "approved" and then never placed.
+   */
+  isAccountDepleted(): boolean {
+    const info = this.accountInfo;
+    if (!info) return false;
+    return !(info.balance > 0) || !(info.available > 0);
   }
 
   // =========================================

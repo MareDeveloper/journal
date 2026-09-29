@@ -1,4 +1,5 @@
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
+import { normalizeInactiveSessions } from '../../../services/trading-sessions';
 
 /**
  * Helper: validira da li strategija ima validne zone.
@@ -178,6 +179,26 @@ export default {
         }
       }
 
+      // Normalizuj `inactiveSessions` na svakoj strategiji PRE upisa:
+      //  - odbaci nepoznate id-jeve (sesija je preimenovana/uklonjena),
+      //  - deduplikuj i trim-uj,
+      //  - nepoznat/nevalidan tip pretvori u [] umesto da ostane u JSON koloni.
+      // Trading plan je `json` kolona, pa nema schema-level zaštite — bez ovoga
+      // bi nevalidna vrednost tiho stigla do runtime gate-a.
+      const sanitizedStrategies = Array.isArray(strategies)
+        ? strategies.map((s: any) => {
+            if (!s || typeof s !== 'object') return s;
+            const had = s.inactiveSessions;
+            const normalized = normalizeInactiveSessions(had);
+            if (had === undefined && normalized.length === 0) return s;
+            // Zadrži polje samo kada ima smisla (izbegavamo `inactiveSessions: []`
+            // šum u svakoj strategiji).
+            return normalized.length > 0
+              ? { ...s, inactiveSessions: normalized }
+              : (({ inactiveSessions, ...rest }: any) => rest)(s);
+          })
+        : strategies;
+
       // Get existing plan and merge
       const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
         where: { id: numericId }
@@ -192,7 +213,7 @@ export default {
       const updatedPlan = {
         checklistItems: checklistItems !== undefined ? checklistItems : existingPlan.checklistItems,
         tags: tags !== undefined ? tags : existingPlan.tags,
-        strategies: strategies !== undefined ? strategies : existingPlan.strategies,
+        strategies: sanitizedStrategies !== undefined ? sanitizedStrategies : existingPlan.strategies,
       };
 
       await strapi.db.query('plugin::users-permissions.user').update({
