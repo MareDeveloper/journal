@@ -96,6 +96,8 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   dailyTrades: number = 0;
   maxDailyTrades: number = 3;
   consecutiveWins: number = 0;
+  /** Longest winning run anywhere in the history (for context next to the current streak). */
+  bestConsecutiveWins: number = 0;
   planAdherence: number = 0;
   totalTradesCount: number = 0;
   overallWinRate: number = 0;
@@ -350,13 +352,53 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       return isNaN(num) ? NaN : num;
     };
 
-    // All trades
-    this.totalTradesCount = trades.length;
+    /**
+     * Collapse duplicate rows for the SAME position.
+     *
+     * A single Capital.com position can exist as more than one journal row (an open
+     * and a close record sharing a deal reference, or leftovers from an older sync
+     * that did not dedupe). They carry the same `external_id` and the same P&L.
+     * Counting both inflates every stat on this dashboard — win rate, P&L, plan
+     * adherence and the streak — so collapse by `external_id` first.
+     *
+     * Rows without an id are kept as-is (nothing to group them by).
+     * See journal-backend/scripts/dedupe-journal-trades.js for the data cleanup.
+     */
+    const dedupeByPosition = (rows: any[]): any[] => {
+      const byKey = new Map<string, any>();
+      const unkeyed: any[] = [];
+
+      for (const trade of rows) {
+        const key = getData(trade, 'external_id');
+        if (!key) {
+          unkeyed.push(trade);
+          continue;
+        }
+        const existing = byKey.get(String(key));
+        if (!existing) {
+          byKey.set(String(key), trade);
+          continue;
+        }
+        // Prefer the richer row: one that is closed AND carries exit data is more
+        // informative than its open/placeholder twin.
+        const score = (t: any) =>
+          (String(getData(t, 'status_type') || '').toLowerCase() === 'closed' ? 2 : 0) +
+          (getData(t, 'exit_time') ? 1 : 0);
+        if (score(trade) > score(existing)) byKey.set(String(key), trade);
+      }
+
+      return [...byKey.values(), ...unkeyed];
+    };
+
+    const uniqueTrades = dedupeByPosition(trades);
+
+    // All trades (deduplicated, so the counts match the journal's unique positions)
+    this.totalTradesCount = uniqueTrades.length;
 
     // Today's trades
     const today = new Date();
     today.setHours(0, 0, 0, 0);
-    const todayTrades = trades.filter((t) => {
+    const todayTrades = uniqueTrades.filter((t) => {
       const entryTime = getData(t, 'entry_time') || getData(t, 'createdAt');
       if (!entryTime) return false;
       return new Date(entryTime) >= today;
@@ -364,7 +406,7 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     this.dailyTrades = todayTrades.length;
 
     // Closed trades with a valid numeric profit_loss
-    const closedTrades = trades.filter((t) => {
+    const closedTrades = uniqueTrades.filter((t) => {
       const pnl = getPnL(t);
       return !isNaN(pnl);
     });
@@ -388,31 +430,38 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
       return new Date(bTime).getTime() - new Date(aTime).getTime();
     });
 
+    // Current streak = the count of consecutive wins at the TOP of the
+    // most-recent-first list. Walk from newest to oldest and stop at the first
+    // non-win; `bestWinStreak` scans the whole history.
+    //
+    // The previous implementation used a `trackingCurrent` flag that was set to
+    // false on the first non-win and NEVER restored — so if the most recent trade
+    // was a loss (or breakeven), `consecutiveWins` was permanently pinned to 0 no
+    // matter how many wins followed. That is why the card always read "0 trades".
     let currentWinStreak = 0;
     let bestWinStreak = 0;
     let tempWinStreak = 0;
-    let trackingCurrent = true;
+    let currentStreakClosed = false;
 
     sortedTrades.forEach((t) => {
       const pnl = getPnL(t);
 
-      // Breakeven (pnl === 0) breaks the streak: it's not a win, and
-      // from a discipline perspective it stops the winning run.
+      // Breakeven (pnl === 0) breaks the streak: it is not a win, and from a
+      // discipline perspective it stops the winning run.
       if (pnl > 0) {
         tempWinStreak++;
         if (tempWinStreak > bestWinStreak) bestWinStreak = tempWinStreak;
-        if (trackingCurrent) currentWinStreak = tempWinStreak;
+        if (!currentStreakClosed) currentWinStreak = tempWinStreak;
       } else {
-        // Loss (pnl < 0) or breakeven (pnl === 0) — both break the streak
-        if (trackingCurrent) {
-          currentWinStreak = 0;
-          trackingCurrent = false;
-        }
+        // Loss or breakeven: the current streak has ended (remember its length and
+        // never update it again), but keep scanning for `bestWinStreak`.
+        currentStreakClosed = true;
         tempWinStreak = 0;
       }
     });
 
     this.consecutiveWins = currentWinStreak;
+    this.bestConsecutiveWins = bestWinStreak;
 
     // Plan Adherence:
     // Capital.com sync produces close_reason values:
@@ -469,23 +518,22 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     this.disciplineScore = Math.min(Math.round(winRateScore * 0.4 + adherenceScore * 0.4 + tradeCountBonus), 100);
 
     // Mentor stats (uses same sortedTrades and getPnL)
+    // NOTE: this repeated the same `trackingCurrent` defect as the discipline
+    // streak above; fixed identically so the two cards cannot disagree.
     let currentStreak = 0;
     let bestStreak = 0;
     let tempStreak = 0;
-    let trackingCurrentStreak = true;
+    let mentorStreakClosed = false;
 
     sortedTrades.forEach((t) => {
       const pnl = getPnL(t);
       if (pnl > 0) {
         tempStreak++;
         if (tempStreak > bestStreak) bestStreak = tempStreak;
-        if (trackingCurrentStreak) currentStreak = tempStreak;
+        if (!mentorStreakClosed) currentStreak = tempStreak;
       } else {
-        // Loss (pnl < 0) or breakeven (pnl === 0) — both break the streak
-        if (trackingCurrentStreak) {
-          currentStreak = 0;
-          trackingCurrentStreak = false;
-        }
+        // Loss or breakeven breaks the current run; keep scanning for the best one.
+        mentorStreakClosed = true;
         tempStreak = 0;
       }
     });

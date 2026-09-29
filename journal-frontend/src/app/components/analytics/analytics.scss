@@ -1216,6 +1216,14 @@ $border-radius-badge: 0.5rem;
   color: var(--text-secondary);
 }
 
+/* Secondary line inside a stat card (e.g. "Best run: N trades"). */
+.stat-sub {
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  opacity: 0.85;
+}
+
 .stat-value {
   font-size: 1.35rem;
   font-weight: 800;
