@@ -20,6 +20,18 @@ import { Calendar } from './calendar/calendar';
 export class Journal implements OnInit, OnDestroy {
   trades: Trade[] = [];
   filteredTrades: Trade[] = [];
+  /**
+   * Trades backing the CALENDAR view.
+   *
+   * The calendar needs the full history so previous months render, but the list
+   * view is paginated (`pageSize = 10`). Passing `filteredTrades` to the calendar
+   * therefore handed it only the current page — every earlier month looked empty.
+   * This holds an unpaginated fetch, loaded lazily when calendar view is opened.
+   */
+  calendarTrades: Trade[] = [];
+  loadingCalendarTrades: boolean = false;
+  private calendarTradesLoadedForAccountType: string | null = null;
+
   viewMode: 'list' | 'calendar' = 'list';
   searchQuery: string = '';
   private accountTypeSub?: Subscription;
@@ -34,6 +46,62 @@ export class Journal implements OnInit, OnDestroy {
 
   toggleView() {
     this.viewMode = this.viewMode === 'list' ? 'calendar' : 'list';
+    // The calendar needs the FULL trade history, not the current list page.
+    if (this.viewMode === 'calendar') {
+      this.ensureCalendarTrades();
+    }
+  }
+
+  /**
+   * Load the complete trade history for the calendar view (once per account type).
+   *
+   * Strapi's REST layer caps `pageSize` at `rest.maxLimit` (100 in config/api.ts),
+   * so a single oversized request silently returns a subset — which is what made
+   * earlier months invisible. We therefore page through, following the server's
+   * own `pageCount`, so the calendar stays correct as the history grows.
+   */
+  private ensureCalendarTrades(): void {
+    if (this.calendarTradesLoadedForAccountType === this.currentAccountType) return;
+    this.loadingCalendarTrades = true;
+
+    // Matches journal-backend/config/api.ts → rest.maxLimit.
+    const pageSize = 100;
+    // Hard stop so a bad/absent `pageCount` can never spin forever.
+    const maxPages = 200;
+    const collected: Trade[] = [];
+
+    const fetchPage = (page: number) => {
+      this.tradeService.getTrades(page, pageSize, this.currentAccountType).subscribe({
+        next: (response) => {
+          const batch = response.data || [];
+          collected.push(...batch);
+
+          const pageCount = response.meta?.pagination?.pageCount ?? 1;
+          if (batch.length > 0 && page < pageCount && page < maxPages) {
+            fetchPage(page + 1);
+            return;
+          }
+
+          if (page >= maxPages && page < pageCount) {
+            console.warn(
+              `[Journal] Calendar history truncated at ${maxPages} pages (${collected.length} trades).`
+            );
+          }
+
+          this.calendarTrades = collected;
+          this.calendarTradesLoadedForAccountType = this.currentAccountType;
+          this.loadingCalendarTrades = false;
+          this.cdr.detectChanges();
+        },
+        error: () => {
+          this.loadingCalendarTrades = false;
+          this.calendarTrades = collected;
+          this.cdr.detectChanges();
+        },
+      });
+    };
+
+    fetchPage(1);
   }
 
   totalPnL: number = 0;
@@ -70,7 +138,14 @@ export class Journal implements OnInit, OnDestroy {
     // Pretplatimo se na account_type promene
     this.accountTypeSub = this.authService.accountType$.subscribe(accountType => {
       this.currentAccountType = accountType;
+      // The cached calendar history belongs to the previous account type.
+      this.calendarTradesLoadedForAccountType = null;
+      this.calendarTrades = [];
       this.loadTrades();
+      // If the user is already on the calendar, reload it for the new account type.
+      if (this.viewMode === 'calendar') {
+        this.ensureCalendarTrades();
+      }
     });
   }
 

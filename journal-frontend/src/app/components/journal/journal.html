@@ -171,7 +171,14 @@
         </div>
       </div>
       <!-- Calendar View -->
-      <app-calendar *ngIf="viewMode === 'calendar'" [trades]="filteredTrades"></app-calendar>
+      <div class="calendar-loading" *ngIf="viewMode === 'calendar' && loadingCalendarTrades">
+        <div class="spinner"></div>
+        <span>Loading trade history…</span>
+      </div>
+      <app-calendar
+        *ngIf="viewMode === 'calendar' && !loadingCalendarTrades"
+        [trades]="calendarTrades">
+      </app-calendar>
   
 
       <!-- AI Analysis Slide-out Panel -->
