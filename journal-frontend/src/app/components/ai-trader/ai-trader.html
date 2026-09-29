@@ -152,6 +152,16 @@
         </div>
 
         <div class="account-details" *ngIf="!loadingAccount && accountInfo">
+          <!-- balance 0 / available 0 with a non-zero deposit means the account is
+               depleted. Rendering a bare "$0.00" hid why trading had stopped. -->
+          <div class="account-warning" *ngIf="isAccountDepleted()">
+            <i class="fa-solid fa-triangle-exclamation"></i>
+            <span>
+              Account funds are depleted — balance {{ formatCurrency(accountInfo.balance) }}.
+              Trading is blocked until the account is funded.
+            </span>
+          </div>
+
           <div class="account-row">
             <span class="label">Balance</span>
             <span class="value highlight">{{ formatCurrency(accountInfo.balance) }}</span>
@@ -159,6 +169,10 @@
           <div class="account-row">
             <span class="label">Available</span>
             <span class="value">{{ formatCurrency(accountInfo.available) }}</span>
+          </div>
+          <div class="account-row">
+            <span class="label">Deposit</span>
+            <span class="value">{{ formatCurrency(accountInfo.deposit) }}</span>
           </div>
           <div class="account-row">
             <span class="label">Today's P&amp;L</span>

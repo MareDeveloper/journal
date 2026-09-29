@@ -3050,6 +3050,19 @@ requirements that are literally listed in the strategy description or the checkl
         accountBalance = accountInfo.balance;
       } else {
         this.strapi.log.error(`[PriceEngine] ❌ Cannot proceed: account balance is 0 or unavailable for user ${zone.userId} on ${zone.environment}`);
+        // Also surface it in the UI — a silent return made it look like the trade
+        // was approved and then simply never happened.
+        this.emitSocketEvent('price-engine:log', {
+          userId: zone.userId,
+          phase: 'phase4',
+          status: 'balance_blocked',
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          message:
+            `[PE] ⛔ Trade NOT placed for ${zone.pair}: account balance is $0.00 ` +
+            `(deposit ${accountInfo?.deposit ?? 0}). Fund the ${zone.environment} account to resume trading.`,
+          timestamp: Date.now(),
+        });
         return; // Prekini izvršenje — ne trejdaj sa $0
       }
     } catch (err: any) {
