@@ -150,6 +150,16 @@
       "default": null,
       "description": "Snapshot of the setup that generated this trade (patternId, patternType, matched conditions, entry/SL/TP, confidence). Lets the Learning Engine trace trade outcomes back to winning setups / anti-patterns."
     },
+    "chat_messages": {
+      "type": "json",
+      "default": null,
+      "description": "Per-trade conversation with the AI that reviewed/approved this trade: array of { role: 'user'|'assistant', content, at }. Kept separate from ai_review so a chat can never overwrite the original review text."
+    },
+    "review_context": {
+      "type": "json",
+      "default": null,
+      "description": "Provenance for the AI review: { approvedBy, reviewedBy, model, reviewedAt }. Records WHICH AI produced the review and what approved the trade, so the UI can show it."
+    },
     "owner": {
       "type": "relation",
       "relation": "manyToOne",

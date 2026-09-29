@@ -58,3 +58,15 @@ export function deepSeekModelParams(): Record<string, unknown> {
   }
   return params;
 }
+
+/**
+ * Human-readable model name for a provider, used for display/provenance (e.g. the
+ * AI Review footer, the per-trade chat header). Purely cosmetic — never used to
+ * route a request.
+ */
+export function describeReviewModel(provider: string | null | undefined): string {
+  const p = String(provider || '').trim().toLowerCase();
+  if (p === 'gemini') return GEMINI_MODEL;
+  if (p === 'deepseek' || p === '') return DEEPSEEK_MODEL;
+  return p;
+}

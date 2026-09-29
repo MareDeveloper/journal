@@ -321,6 +321,10 @@ export default {
         'api::trade.trade.find',
         'api::trade.trade.findOne',
         'api::trade.trade.update',
+        // Per-trade AI chat — ask the reviewing AI follow-up questions.
+        // Without these grants the routes answer 403 (see the note above).
+        'api::trade.trade-chat.getThread',
+        'api::trade.trade-chat.postMessage',
         // Tag API
         'api::tag.tag.create',
         'api::tag.tag.find',

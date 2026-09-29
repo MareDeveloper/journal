@@ -282,6 +282,174 @@
     line-height: 1.6;
 }
 
+/* ── AI review provenance ─────────────────────────────────────────────── */
+.review-provenance {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 10px;
+
+    .provenance-line {
+        font-size: 0.74rem;
+        color: var(--text-secondary);
+    }
+
+    .thesis-hint {
+        opacity: 0.75;
+        font-style: italic;
+    }
+}
+
+/* ── Per-trade AI chat (sits under the review text) ───────────────────── */
+.trade-chat {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px dashed var(--border-color);
+
+    .chat-header {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 0.8rem;
+        font-weight: 700;
+        color: var(--text-secondary);
+        margin-bottom: 10px;
+
+        .chat-model {
+            font-weight: 500;
+            opacity: 0.8;
+        }
+    }
+
+    .chat-thread {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        max-height: 420px;
+        overflow-y: auto;
+        padding-right: 4px;
+        margin-bottom: 10px;
+    }
+
+    .chat-msg {
+        padding: 9px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--border-color);
+        background-color: var(--bg-card);
+        max-width: 92%;
+
+        &.user {
+            align-self: flex-end;
+            background-color: var(--accent-light, rgba(99, 102, 241, 0.14));
+            border-color: var(--accent, #6366f1);
+        }
+
+        .chat-role {
+            font-size: 0.66rem;
+            font-weight: 800;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+            color: var(--text-secondary);
+            margin-bottom: 3px;
+        }
+
+        .chat-content {
+            font-size: 0.85rem;
+            line-height: 1.6;
+            white-space: pre-wrap;
+            word-break: break-word;
+            color: var(--text-primary);
+        }
+    }
+
+    .chat-empty {
+        font-size: 0.78rem;
+        color: var(--text-secondary);
+        opacity: 0.85;
+        margin-bottom: 10px;
+    }
+
+    .chat-error {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 0.78rem;
+        color: #ef4444;
+        margin-bottom: 8px;
+    }
+
+    .chat-input-row {
+        display: flex;
+        align-items: flex-end;
+        gap: 8px;
+
+        .chat-input {
+            flex: 1;
+            resize: vertical;
+            min-height: 46px;
+            padding: 9px 11px;
+            font-size: 0.85rem;
+            font-family: inherit;
+            line-height: 1.5;
+            color: var(--text-primary);
+            background-color: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+
+            &:focus {
+                outline: none;
+                border-color: var(--accent, #6366f1);
+            }
+
+            &:disabled {
+                opacity: 0.6;
+            }
+        }
+
+        .chat-send {
+            padding: 10px 16px;
+            font-size: 0.82rem;
+            font-weight: 700;
+            color: #fff;
+            background-color: var(--accent, #6366f1);
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: opacity 0.15s ease;
+
+            &:hover:not(:disabled) {
+                opacity: 0.9;
+            }
+
+            &:disabled {
+                opacity: 0.5;
+                cursor: not-allowed;
+            }
+
+            .chat-sending {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+            }
+
+            .spinner-sm {
+                width: 13px;
+                height: 13px;
+                border: 2px solid rgba(255, 255, 255, 0.45);
+                border-top-color: #fff;
+                border-radius: 50%;
+                animation: chat-spin 0.7s linear infinite;
+            }
+        }
+    }
+}
+
+@keyframes chat-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
 // .tags-container {
 //     display: flex;
 //     flex-wrap: wrap;

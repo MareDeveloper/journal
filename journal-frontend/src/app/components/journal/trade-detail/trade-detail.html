@@ -120,7 +120,65 @@
                   <p>Analyzing trade with Gemini AI...</p>
               </div>
 
+              <!-- Provenance: which AI reviewed it, and what approved the trade. -->
+              <div class="review-provenance" *ngIf="aiReviewResult && !analyzing && (reviewContext || approvingThesis)">
+                  <span class="provenance-line">
+                      Reviewed by <strong>{{ reviewContext?.model || reviewContext?.reviewedBy || 'AI' }}</strong>
+                      <ng-container *ngIf="reviewContext?.approvedBy && reviewContext?.approvedBy !== 'Unknown'">
+                          &nbsp;·&nbsp; approved by <strong>{{ reviewContext?.approvedBy }}</strong>
+                      </ng-container>
+                  </span>
+                  <span class="provenance-line thesis-hint" *ngIf="!approvingThesis?.reasoning">
+                      Original entry reasoning was not recorded for this trade.
+                  </span>
+              </div>
+
               <div *ngIf="aiReviewResult && !analyzing" class="ai-review-result">{{ aiReviewResult }}</div>
+
+              <!-- Per-trade AI chat: the thread sits directly under the review text. -->
+              <div class="trade-chat">
+                  <div class="chat-header">
+                      <i class="fa-solid fa-comments"></i>
+                      <span>Ask the AI about this trade</span>
+                      <span class="chat-model" *ngIf="reviewContext?.model">({{ reviewContext?.model }})</span>
+                  </div>
+
+                  <div class="chat-thread" *ngIf="chatMessages.length > 0">
+                      <div class="chat-msg" *ngFor="let m of chatMessages" [ngClass]="m.role">
+                          <div class="chat-role">{{ m.role === 'user' ? 'You' : 'AI' }}</div>
+                          <div class="chat-content">{{ m.content }}</div>
+                      </div>
+                  </div>
+
+                  <div class="chat-empty" *ngIf="!loadingChat && chatMessages.length === 0">
+                      Ask why this trade was taken, what could have been done better, or whether it
+                      followed your strategy.
+                  </div>
+
+                  <div class="chat-error" *ngIf="chatError">
+                      <i class="fa-solid fa-circle-exclamation"></i>
+                      {{ chatError }}
+                  </div>
+
+                  <div class="chat-input-row">
+                      <textarea
+                          class="chat-input"
+                          [(ngModel)]="chatInput"
+                          (keydown)="onChatKeydown($event)"
+                          [disabled]="chatSending"
+                          rows="2"
+                          placeholder="Ask a question about this trade… (Enter to send, Shift+Enter for a new line)"></textarea>
+                      <button
+                          class="chat-send"
+                          (click)="sendChatMessage()"
+                          [disabled]="chatSending || !chatInput.trim()">
+                          <span *ngIf="!chatSending">Send</span>
+                          <span *ngIf="chatSending" class="chat-sending">
+                              <span class="spinner-sm"></span>
+                          </span>
+                      </button>
+                  </div>
+              </div>
           </div>
       </div> 
 

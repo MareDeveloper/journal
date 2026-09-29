@@ -11,6 +11,7 @@ import { isInAnyInactiveSession, normalizeInactiveSessions } from '../../../serv
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { getMonitorSettings } from '../controllers/ai-monitor';
+import { buildSetupSnapshot } from '../../../services/setup-snapshot';
 
 /**
  * Convert a timeframe string to minutes
@@ -343,6 +344,29 @@ function scheduleAutoExecute(
           // executeTrade returns { dealReference, positionId, status, actualSize }
           // positionId is the best identifier for matching on close — use it first
           const extId = result.positionId || result.dealReference || `auto-exec-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+
+          // Freeze the approving AI's decision on the trade. The post-trade review and
+          // the per-trade AI chat both read this, so they can judge the ORIGINAL thesis
+          // instead of re-deriving it from the outcome.
+          const setupSnapshot = buildSetupSnapshot({
+            source: 'ai-monitor',
+            reasoning,
+            confidence,
+            entryZone,
+            entryPrice,
+            stopLoss: parsedSL > 0 ? parsedSL : null,
+            takeProfit: parsedTP > 0 ? parsedTP : null,
+            size,
+            riskPercent,
+            riskAmount: alert.riskAmount ?? null,
+            accountBalance,
+            pair,
+            timeframe: alert.timeframe || null,
+            direction,
+            decisionTrigger: `AI Monitor alert #${alertId} (${alert.type || 'Market Analysis'}) auto-executed after ${AUTO_EXECUTE_DELAY_MS / 1000}s with no user response`,
+            extra: { alertId },
+          });
+
           await strapi.db.query('api::trade.trade').create({
             data: {
               instrument_name: pair,
@@ -361,6 +385,7 @@ function scheduleAutoExecute(
               ai_review:
                 `AI Monitor auto-executed (no response in ${AUTO_EXECUTE_DELAY_MS / 1000}s). ` +
                 `Alert #${alertId}. Reasoning: ${reasoning || 'N/A'}. Deal ref: ${result.dealReference || 'N/A'}. Position ref: ${extId}.`,
+              setup_snapshot: setupSnapshot,
               publishedAt: new Date(),
             },
           });
