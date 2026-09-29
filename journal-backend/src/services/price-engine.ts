@@ -1326,6 +1326,9 @@ export class PriceEngine {
       // never hard-blocks the system; it just avoids repeating a known mistake.
       // ============================================
       let lostBlocked = false;
+      // Kept outside the try so the user-rules check below can reuse the same
+      // signature instead of rebuilding it.
+      let liveSigForRules: any = null;
       try {
         const { checkLostTradeMemory } = await import('./learning-engine.js');
         const { buildSetupSignature, signatureKey } = await import('./setup-signature.js');
@@ -1355,6 +1358,9 @@ export class PriceEngine {
           stopLoss: 0,
           fallbackRR: 0,
         });
+        // Reused by the user-rules check below.
+        liveSigForRules = liveSig;
+
         const lost = await checkLostTradeMemory(this.strapi, zone.userId, liveSig);
 
         if (lost.matched && lost.exact) {
@@ -1411,6 +1417,82 @@ export class PriceEngine {
       } catch (sigErr: any) {
         // Loss-history check must never break normal operation — soft-degrade.
         this.strapi.log.warn(`[PriceEngine] ⚠️ Loss-history check skipped: ${sigErr.message}`);
+      }
+      // ============================================
+
+      // ============================================
+      // USER TRADE RULES — authoritative, user-authored
+      // --------------------------------------------
+      // The user's own rules (Discipline page) outrank the AI-derived loss memory.
+      // A 'block' rule stops the entry outright; a 'warning' just annotates it.
+      // Runs AFTER the loss gate so a user rule is what the user sees as the reason.
+      // ============================================
+      try {
+        const { checkTradeRules, recordRuleTrigger } = await import('./rules-engine.js');
+
+        const ruleHit = await checkTradeRules(this.strapi, zone.userId, {
+          pair: zone.pair,
+          direction: (llmResult.direction as 'BUY' | 'SELL') || 'BUY',
+          strategy: zone.strategyName,
+          signature: liveSigForRules,
+        });
+
+        if (ruleHit.matched) {
+          if (ruleHit.severity === 'block') {
+            const reason = `Trade blocked by your rule: ${ruleHit.reason}.`;
+            this.strapi.log.warn(
+              `[PriceEngine] 🚫 ${zone.pair}: ${reason} (rule "${ruleHit.title}")`
+            );
+            if (zone.userId) {
+              this.emitSocketEvent('price-engine:log', {
+                userId: zone.userId,
+                phase: 'phase3',
+                status: 'user_rule_blocked',
+                pair: zone.pair,
+                timeframe: zone.timeframe,
+                message: `🚫 ${reason}`,
+                ruleTitle: ruleHit.title,
+                timestamp: Date.now(),
+              });
+              // The AI reasoning panel must show the REJECTION, not "approved".
+              this.emitSocketEvent('price-engine:ai-reasoning', {
+                userId: zone.userId,
+                phase: 'phase3',
+                type: 'llm_rejected',
+                pair: zone.pair,
+                timeframe: zone.timeframe,
+                strategyName: zone.strategyName,
+                direction: llmResult.direction,
+                confidence: 0,
+                reasoning: reason,
+                timestamp: Date.now(),
+              });
+            }
+            if (ruleHit.ruleId !== undefined) recordRuleTrigger(this.strapi, ruleHit.ruleId);
+            continue;
+          }
+
+          // Warning rule: keep the trade, annotate it.
+          this.strapi.log.info(
+            `[PriceEngine] ⚠️ Rule warning for ${zone.pair}: ${ruleHit.reason} (rule "${ruleHit.title}")`
+          );
+          if (zone.userId) {
+            this.emitSocketEvent('price-engine:log', {
+              userId: zone.userId,
+              phase: 'phase3',
+              status: 'user_rule_warning',
+              pair: zone.pair,
+              timeframe: zone.timeframe,
+              message: `⚠️ Your rule applies: ${ruleHit.reason}. Proceeding.`,
+              ruleTitle: ruleHit.title,
+              timestamp: Date.now(),
+            });
+          }
+          if (ruleHit.ruleId !== undefined) recordRuleTrigger(this.strapi, ruleHit.ruleId);
+        }
+      } catch (ruleErr: any) {
+        // Rules must never break trading — soft-degrade.
+        this.strapi.log.warn(`[PriceEngine] ⚠️ Trade-rules check skipped: ${ruleErr.message}`);
       }
       // ============================================
 

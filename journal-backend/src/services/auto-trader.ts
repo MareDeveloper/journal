@@ -1134,6 +1134,9 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
     // never hard-blocks the system; it just avoids repeating a known mistake.
     // ============================================
     let lostBlocked = false;
+    // Kept outside the try so the user-rules check below can reuse the same
+    // signature instead of rebuilding it.
+    let liveSigRef: any = null;
     try {
       const { checkLostTradeMemory } = await import('./learning-engine.js');
       const { buildSetupSignature, signatureKey } = await import('./setup-signature.js');
@@ -1149,6 +1152,8 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         stopLoss: 0,
         fallbackRR: 0,
       });
+      // Reused by the user-rules check below.
+      liveSigRef = liveSig;
 
       const lost = await checkLostTradeMemory(this.strapi, config.userId, liveSig);
 
@@ -1206,6 +1211,78 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
     } catch (sigErr: any) {
       // Loss-history check must never break normal operation — soft-degrade.
       this.strapi.log.warn(`[AutoTrader] ⚠️ Loss-history check skipped: ${sigErr.message}`);
+    }
+
+    // ============================================
+    // USER TRADE RULES — authoritative, user-authored
+    // --------------------------------------------
+    // The user's own rules (Discipline page) outrank the AI-derived loss memory.
+    // A 'block' rule stops the entry outright; a 'warning' just annotates it.
+    // Runs AFTER the loss gate so a user rule is what the user sees as the reason.
+    // ============================================
+    try {
+      const { checkTradeRules, recordRuleTrigger } = await import('./rules-engine.js');
+
+      const ruleHit = await checkTradeRules(this.strapi, config.userId, {
+        pair: config.pair,
+        direction: (matchedZone.direction as 'BUY' | 'SELL') || 'BUY',
+        strategy: config.strategyName,
+        signature: liveSigRef,
+      });
+
+      if (ruleHit.matched) {
+        if (ruleHit.severity === 'block') {
+          const reason = `Trade blocked by your rule: ${ruleHit.reason}.`;
+          this.strapi.log.warn(
+            `[AutoTrader] 🚫 ${config.pair}: ${reason} (rule "${ruleHit.title}")`
+          );
+          this.emitSocketEvent('price-engine:log', {
+            userId: config.userId,
+            phase: 'phase3',
+            status: 'user_rule_blocked',
+            pair: config.pair,
+            timeframe: config.timeframe,
+            message: `[Auto] 🚫 ${reason}`,
+            ruleTitle: ruleHit.title,
+            timestamp: Date.now(),
+          });
+          // The AI reasoning panel must show the REJECTION, not "approved".
+          this.emitSocketEvent('price-engine:ai-reasoning', {
+            userId: config.userId,
+            phase: 'phase3',
+            type: 'llm_rejected',
+            pair: config.pair,
+            timeframe: config.timeframe,
+            strategyName: config.strategyName,
+            direction: matchedZone.direction,
+            confidence: 0,
+            reasoning: reason,
+            timestamp: Date.now(),
+          });
+          if (ruleHit.ruleId !== undefined) recordRuleTrigger(this.strapi, ruleHit.ruleId);
+          state.lastAnalyzedCandleKey = currentCandleKey;
+          return;
+        }
+
+        // Warning rule: keep the trade, annotate it.
+        this.strapi.log.info(
+          `[AutoTrader] ⚠️ Rule warning for ${config.pair}: ${ruleHit.reason} (rule "${ruleHit.title}")`
+        );
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase3',
+          status: 'user_rule_warning',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          message: `[Auto] ⚠️ Your rule applies: ${ruleHit.reason}. Proceeding.`,
+          ruleTitle: ruleHit.title,
+          timestamp: Date.now(),
+        });
+        if (ruleHit.ruleId !== undefined) recordRuleTrigger(this.strapi, ruleHit.ruleId);
+      }
+    } catch (ruleErr: any) {
+      // Rules must never break trading — soft-degrade.
+      this.strapi.log.warn(`[AutoTrader] ⚠️ Trade-rules check skipped: ${ruleErr.message}`);
     }
 
     // Emituj engine log: LLM confirmed (ili Node accepted bez LLM-a) — TEK SADA,
