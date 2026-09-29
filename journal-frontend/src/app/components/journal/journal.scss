@@ -1215,3 +1215,23 @@ tr {
     letter-spacing: 2px;
 }
 
+// Shown while the full trade history is being fetched for the calendar view.
+.calendar-loading {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 48px 0;
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+
+    .spinner {
+        width: 22px;
+        height: 22px;
+        border: 2px solid var(--border-color);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+    }
+}
+

@@ -39,7 +39,11 @@ export class Calendar implements OnInit, OnChanges {
   }
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['trades'] && this.trades.length > 0) {
+    // Regenerate whenever the trades input is replaced — including when it goes
+    // from populated to EMPTY (e.g. switching account type / clearing a filter).
+    // The previous `this.trades.length > 0` guard left the grid showing stale
+    // trades in that case.
+    if (changes['trades']) {
       this.generateCalendarDays();
     }
   }
