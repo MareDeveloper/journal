@@ -125,6 +125,24 @@ const authCache: Map<string, CachedAuth> = new Map();
 // Lock to prevent multiple simultaneous auth calls (Capital.com has 1 req/sec limit)
 const authLocks: Map<string, Promise<CapitalAuth>> = new Map();
 
+// ---------------------------------------------------------------
+// REFRESH DE-DUPLICATION
+// ---------------------------------------------------------------
+// Without this, a stale token makes EVERY in-flight request get a 401 at the
+// same instant, and each one calls refreshAuth() → POST /session. Capital.com
+// allows only ~1 session/second per API key and answers the extras with
+// `error.too-many.requests`, so the refresh throws and the caller (account-info,
+// positions, engines…) reports the account as empty/unavailable even though the
+// funds are there. We therefore:
+//   • coalesce concurrent refreshes into ONE in-flight promise per key, and
+//   • reuse a token refreshed very recently instead of minting another session.
+const refreshLocks: Map<string, Promise<CapitalAuth>> = new Map();
+const lastRefreshAt: Map<string, number> = new Map();
+/** A token refreshed within this window is handed back instead of re-minting a session. */
+const REFRESH_REUSE_WINDOW_MS = 10_000;
+/** Capital.com rejects a second /session within the same second with too-many.requests. */
+const SESSION_MIN_INTERVAL_MS = 1100;
+
 /**
  * Get the base URL for a given environment
  */
@@ -248,7 +266,17 @@ export async function getAuthenticatedClient(
 }
 
 /**
- * Re-authenticate and update the cache (used when a 401 is detected)
+ * Re-authenticate and update the cache (used when a 401 is detected).
+ *
+ * ⚠️ CONCURRENCY-SAFE:
+ *   • Coalesces simultaneous refreshes for the same user+environment into a
+ *     single in-flight promise — N callers that all saw a 401 share ONE /session.
+ *   • Reuses a token minted within REFRESH_REUSE_WINDOW_MS instead of creating a
+ *     new session (creating a session invalidates the previous one, so minting
+ *     extras is both wasteful and actively harmful).
+ *   • Enforces SESSION_MIN_INTERVAL_MS between session creations so Capital.com
+ *     never answers `error.too-many.requests` — the error that used to bubble up
+ *     to the UI as an "account is empty" state.
  */
 export async function refreshAuth(
   strapi: any,
@@ -256,16 +284,67 @@ export async function refreshAuth(
   environment: 'demo' | 'real'
 ): Promise<CapitalAuth> {
   const cacheKey = `${userId}:${environment}`;
-  authCache.delete(cacheKey); // clear stale entry
+  const now = Date.now();
 
-  const result = await authenticateWithCapital(strapi, userId, environment);
+  // Someone just refreshed this key — hand that token back instead of minting another.
+  const cached = authCache.get(cacheKey);
+  const refreshedAt = lastRefreshAt.get(cacheKey) ?? 0;
+  if (cached && cached.expiresAt > now && now - refreshedAt < REFRESH_REUSE_WINDOW_MS) {
+    return cached.auth;
+  }
 
-  authCache.set(cacheKey, {
-    auth: result.auth,
-    expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
-  });
+  // Coalesce concurrent refreshes for the same key onto a single /session call.
+  const inFlight = refreshLocks.get(cacheKey);
+  if (inFlight) {
+    return inFlight;
+  }
 
-  return result.auth;
+  const attempt = (async () => {
+    authCache.delete(cacheKey); // drop the stale entry
+
+    // Space session creations out so Capital.com accepts them (1 req/sec limit).
+    const since = Date.now() - (lastRefreshAt.get(cacheKey) ?? 0);
+    if (since < SESSION_MIN_INTERVAL_MS) {
+      await new Promise((resolve) => setTimeout(resolve, SESSION_MIN_INTERVAL_MS - since));
+    }
+
+    let lastError: any;
+    for (let attemptNo = 0; attemptNo < 3; attemptNo++) {
+      try {
+        // Honour the global bucket too — /session competes with every other call.
+        await capitalRateLimiter.acquire();
+        const result = await authenticateWithCapital(strapi, userId, environment);
+        lastRefreshAt.set(cacheKey, Date.now());
+        authCache.set(cacheKey, {
+          auth: result.auth,
+          expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+        });
+        return result.auth;
+      } catch (error: any) {
+        lastError = error;
+        const status = error?.response?.status;
+        const code = error?.response?.data?.errorCode;
+        // too-many.requests / 429 and 5xx are transient — back off and retry.
+        const transient = status === 429 || (status >= 500 && status < 600) ||
+          code === 'error.too-many.requests';
+        if (!transient || attemptNo === 2) break;
+        await new Promise((resolve) => setTimeout(resolve, 1200 * (attemptNo + 1)));
+      }
+    }
+
+    const msg = lastError?.response?.data?.errorCode || lastError?.message;
+    if (strapi && typeof strapi.log?.warn === 'function') {
+      strapi.log.warn(`[Capital] refreshAuth failed for user ${userId} (${environment}): ${msg}`);
+    }
+    throw lastError;
+  })();
+
+  refreshLocks.set(cacheKey, attempt);
+  try {
+    return await attempt;
+  } finally {
+    refreshLocks.delete(cacheKey);
+  }
 }
 
 /**
@@ -323,14 +402,29 @@ export async function executeWithRetry<T>(
   try {
     return await fn(client);
   } catch (error: any) {
-    // If it's a 401 and we haven't retried yet, refresh auth and try once more
+    // If it's a 401 and we haven't retried yet, refresh auth and try once more.
+    // The extra delay lets any concurrent refresh settle so we reuse its token
+    // instead of racing to mint another session (see refreshAuth de-duplication).
     if (error?.response?.status === 401 && !retried) {
       if (strapi && typeof strapi.log?.warn === 'function') {
         strapi.log.warn(`[Capital] 401 on ${label} — refreshing auth and retrying...`);
       }
-      // Small delay to let the rate limiter settle and avoid immediate re-collision
       await new Promise(resolve => setTimeout(resolve, 500));
-      const auth = await refreshAuth(strapi, userId, environment);
+      let auth: CapitalAuth;
+      try {
+        auth = await refreshAuth(strapi, userId, environment);
+      } catch (refreshError: any) {
+        // The refresh itself failed (e.g. Capital rate-limited /session). Surface
+        // the ORIGINAL 401 so callers can classify it as a transient auth problem
+        // rather than mistaking it for a real "no funds" answer.
+        if (strapi && typeof strapi.log?.error === 'function') {
+          strapi.log.error(
+            `[Capital] Auth refresh failed on ${label}: ` +
+            `${refreshError?.response?.data?.errorCode || refreshError?.message}`
+          );
+        }
+        throw error;
+      }
       const freshClient = createClient(auth, environment);
       // Acquire another token for the retry
       await capitalRateLimiter.acquire();

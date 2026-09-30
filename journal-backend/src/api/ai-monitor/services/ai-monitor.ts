@@ -172,7 +172,10 @@ function scheduleAutoExecute(
       // 3. Fetch user's trading environment & risk settings
       let traderEnvironment: 'demo' | 'real' = 'demo';
       let riskPercent = 1.0;
-      let accountBalance = 10000;
+      // SAFETY: 0, not a fabricated 10000. If the balance cannot be read we must
+      // NOT size a trade against imaginary funds — the auto-execute below treats
+      // a non-positive balance as a hard stop.
+      let accountBalance = 0;
 
       try {
         const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
@@ -186,8 +189,12 @@ function scheduleAutoExecute(
             const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
             const accountInfo = await getAccountInfo(strapi, userId, traderEnvironment);
             accountBalance = accountInfo.balance;
-          } catch {
-            strapi.log.warn(`[AI Monitor] Auto-execute: Could not fetch account balance, using default`);
+          } catch (balErr: any) {
+            strapi.log.warn(
+              `[AI Monitor] Auto-execute: could not read account balance for user ${userId} ` +
+              `(${balErr?.message}) — treating as 0 (no trade).`
+            );
+            return; // Do not auto-execute without a verified balance.
           }
         }
       } catch {
@@ -823,7 +830,10 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
     let traderEnvironment: 'demo' | 'real' = 'demo';
     let tradingPlanText: string | undefined;
     let hasTradingPlan = false;
-    let accountBalance = 10000; // fallback
+    // SAFETY: 0, not a fabricated 10000. An unreadable balance must never be
+    // treated as real money for risk sizing — the prompt below reports 0, and the
+    // downstream sizing guards against a non-positive balance.
+    let accountBalance = 0;
     let riskPercent = 1.0; // fallback — user's configured risk per trade
     let userEmail: string | undefined; // Store user email for notifications
     try {
@@ -875,8 +885,10 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
           const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
           const accountInfo = await getAccountInfo(strapi, userId, traderEnvironment);
           accountBalance = accountInfo.balance;
-        } catch {
-          // fallback
+        } catch (balErr: any) {
+          strapi.log.warn(
+            `[AI Monitor] Could not fetch account balance for user ${userId} (${balErr?.message}) — reporting 0.`
+          );
         }
       }
     } catch (err: any) {

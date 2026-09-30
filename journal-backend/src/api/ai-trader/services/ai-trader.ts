@@ -245,14 +245,31 @@ export async function getAccountInfo(
     const payload = response.data;
 
     const accounts = payload.accounts || payload;
-    const account = Array.isArray(accounts) ? accounts[0] : accounts;
+    const accountList: any[] = Array.isArray(accounts) ? accounts : [accounts];
+
+    // Pick the account the session actually trades on: Capital.com flags it
+    // `preferred: true`. Falling back to the first ENABLED account (and only then
+    // to whatever is in the list) avoids reporting a different account's balance.
+    const account =
+      accountList.find((a) => a?.preferred === true) ||
+      accountList.find((a) => a?.status === 'ENABLED') ||
+      accountList[0];
 
     if (!account) {
       throw new Error('No account data returned from Capital.com');
     }
 
+    // A 200 whose body carries no `balance` object is a malformed/partial response,
+    // NOT a zero balance. Reporting 0 here is what made a funded account look empty
+    // (and made both engines refuse to trade), so fail loudly instead.
+    if (!account.balance || typeof account.balance !== 'object') {
+      throw new Error(
+        `Capital.com returned an account without balance data (accountId ${account.accountId ?? 'unknown'})`
+      );
+    }
+
     // Capital.com returns balance fields nested under a "balance" object
-    const bal = account.balance || {};
+    const bal = account.balance;
 
     return {
       balance: bal.balance || 0,
