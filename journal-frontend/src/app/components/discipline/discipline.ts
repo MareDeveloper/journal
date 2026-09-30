@@ -310,13 +310,23 @@ export class Discipline implements OnInit {
 
   /**
    * Check if auto-trade is approved for this user and if any strategy has it enabled.
+   *
+   * ⚠️ Mirror the BACKEND's ownership rule exactly: a strategy only owns the
+   * single auto-trade slot when it is BOTH `autoTradeEnabled === true` AND
+   * `active !== false` (see auto-trader.ts / trading-sessions.ts / zone-parser.ts).
+   * Counting an INACTIVE strategy here used to leave `hasAnyAutoTradeEnabled` true
+   * forever — so once a user disabled the old strategy and added a new one, the new
+   * strategy's toggle stayed `[disabled]` and auto-trade could not be switched on
+   * until the old strategy was DELETED.
    */
   private checkAutoTradeEnabled() {
     // Check auto-trade approval status from auth service
     this.autoTradeApproved = this.authService.hasAutoTradeAccess();
 
-    // Check if any strategy has auto-trade enabled
-    this.hasAnyAutoTradeEnabled = this.plan.strategies.some(s => s.autoTradeEnabled === true);
+    // Check if any ACTIVE strategy has auto-trade enabled
+    this.hasAnyAutoTradeEnabled = this.plan.strategies.some(
+      s => s.autoTradeEnabled === true && s.active !== false
+    );
   }
 
   /** Toggle auto-trade on a strategy (mutually exclusive - only one can be enabled) */
@@ -333,7 +343,7 @@ export class Discipline implements OnInit {
     }
 
     if (checked) {
-      // Turning ON: disable all others first
+      // Turning ON: disable all others first (an auto-trade slot is exclusive)
       this.plan.strategies.forEach((s, i) => {
         if (i !== index) {
           s.autoTradeEnabled = false;
@@ -344,7 +354,9 @@ export class Discipline implements OnInit {
       strategy.autoTradeEnabled = false;
     }
 
-    this.hasAnyAutoTradeEnabled = checked;
+    // Recompute from state instead of trusting `checked` — keeps this flag
+    // consistent with the backend's `autoTradeEnabled && active !== false` rule.
+    this.checkAutoTradeEnabled();
     this.cdr.detectChanges();
     this.autoSave();
   }
@@ -643,6 +655,10 @@ export class Discipline implements OnInit {
           });
         }
 
+        // Recompute the exclusive auto-trade owner after adding/editing a strategy
+        // so the toggles reflect the true state (the update path preserves the
+        // strategy's existing `autoTradeEnabled`).
+        this.checkAutoTradeEnabled();
         this.isUploading = false;
         this.closeStrategyForm();
         this.cdr.detectChanges();
@@ -756,6 +772,9 @@ export class Discipline implements OnInit {
       id: crypto.randomUUID(),
       title: source.title + ' (Copy)',
       active: false,
+      // A copy starts inactive, so it must NOT inherit the source's auto-trade
+      // flag — that would leave two strategies claiming the exclusive slot.
+      autoTradeEnabled: false,
       tagIds: [...source.tagIds],
       pairs: source.pairs ? [...source.pairs] : undefined,
       zones: source.zones ? source.zones.map(z => ({ ...z })) : undefined,
@@ -763,13 +782,27 @@ export class Discipline implements OnInit {
 
     // Insert right after the original
     this.plan.strategies.splice(index + 1, 0, copy);
+    this.checkAutoTradeEnabled();
     this.autoSave();
     this.toastService.success('Strategy copied successfully!');
   }
 
   toggleStrategyActive(index: number, event: any) {
     const checked = event.target.checked;
-    this.plan.strategies[index].active = checked;
+    const strategy = this.plan.strategies[index];
+    if (!strategy) return;
+    strategy.active = checked;
+
+    // Deactivating a strategy must also release the (exclusive) auto-trade slot it
+    // was holding. Otherwise the inactive strategy kept `autoTradeEnabled: true`,
+    // so every OTHER strategy's auto-trade toggle stayed disabled and auto-trade
+    // could only be switched on after DELETING the old strategy.
+    if (!checked && strategy.autoTradeEnabled) {
+      strategy.autoTradeEnabled = false;
+    }
+
+    this.checkAutoTradeEnabled();
+    this.cdr.detectChanges();
     this.autoSave();
   }
 
