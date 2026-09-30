@@ -109,14 +109,17 @@ export default ({ strapi }) => ({
       }
 
       // -------- 3. Fetch Real Account Balance from Capital.com --------
-      let realAccountBalance = 10000; // fallback if API fails
+      // 0 (not a fabricated 10000) when the fetch fails: this value feeds the AI
+      // prompt, and reporting imaginary funds made the AI reason about money the
+      // account does not have.
+      let realAccountBalance = 0;
       try {
         const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
         const accountInfo = await getAccountInfo(strapi, userId, traderEnvironment);
         realAccountBalance = accountInfo.balance;
         strapi.log.info(`[Agent] Real account balance for user ${userId} (${traderEnvironment}): $${realAccountBalance}`);
       } catch (err: any) {
-        strapi.log.warn(`[Agent] Could not fetch account balance from Capital.com: ${err.message}. Using fallback.`);
+        strapi.log.warn(`[Agent] Could not fetch account balance from Capital.com: ${err.message}. Reporting 0.`);
       }
 
       // -------- 4. Check if user has a Trading Plan --------

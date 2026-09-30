@@ -10,7 +10,8 @@ import { AiTraderService, AccountInfo, OpenPosition } from '../../core/services/
 import { TradeService } from '../../core/services/trade.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
 import { SocketService, PriceEngineLogEvent, AiReasoningEvent, ThinkingStep } from '../../core/services/socket.service';
-import { Subscription } from 'rxjs';
+import { Subscription, timer } from 'rxjs';
+import { retryWhen, mergeMap } from 'rxjs/operators';
 
 interface TraderSettings {
   riskPercent: number;
@@ -270,7 +271,20 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   loadAccountInfo() {
     this.loadingAccount = true;
     this.accountError = '';
-    this.aiTraderService.getAccountInfo(this.getValidEnvironment()).subscribe({
+    this.aiTraderService.getAccountInfo(this.getValidEnvironment()).pipe(
+      // A stale Capital session (401) or a momentary rate-limit (429) makes this
+      // call fail even though the account is funded — which painted the card as
+      // "$0.00 / depleted" on first load. Retry a few times with backoff so the
+      // transient auth blip heals itself instead of looking like an empty account.
+      retryWhen((errors) => errors.pipe(
+        mergeMap((err, i) => {
+          const status = err?.status;
+          const retriable = status === 401 || status === 429 || status === 0 || status >= 500;
+          if (!retriable || i >= 2) throw err;
+          return timer(1000 * (i + 1));
+        })
+      ))
+    ).subscribe({
       next: (response) => {
         this.accountInfo = response.data;
         this.loadingAccount = false;
