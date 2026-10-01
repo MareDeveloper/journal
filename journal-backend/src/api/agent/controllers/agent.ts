@@ -167,6 +167,7 @@ export default ({ strapi }) => ({
         intent: {
           type: intent.type,
           pair: intent.pair || null,
+          pairs: Array.isArray(intent.pairs) ? intent.pairs : null,
           timeframe: intent.timeframe || null,
           userThesis: intent.userThesis || message,
           trading_style: intent.trading_style,

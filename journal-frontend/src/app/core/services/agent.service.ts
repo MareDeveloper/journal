@@ -6,6 +6,8 @@ import { environment } from '../../../environments/environment';
 export interface AnalysisIntent {
   type: 'market_analysis' | 'setup_evaluation' | 'risk_assessment' | 'discipline_review' | 'performance_report' | 'help' | 'day_trading';
   pair: string | null;
+  /** All instruments named in the message (superset of `pair`) — enables multi-instrument analysis. */
+  pairs?: string[];
   timeframe: string | null;
   userThesis: string;
   trading_style?: 'swing' | 'day_trading';

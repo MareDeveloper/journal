@@ -558,11 +558,18 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
   // ============================================================
   private generateMentorResponse(question: string) {
     const intent = this.detectIntent(question.toLowerCase());
+    // Every instrument named in the message (e.g. "CRUDE OIL SPOT and BRENT OIL
+    // SPOT"). Sent so the backend can fetch live data for ALL of them.
+    const mentionedPairs = this.extractPairsFromQuery(question.toLowerCase());
 
     const payload: any = {
       userId: 'current-user',
       message: question,
-      intent,
+      intent: {
+        ...intent,
+        // Prefer the full list; fall back to the single detected pair.
+        pairs: mentionedPairs.length > 0 ? mentionedPairs : (intent.pair ? [intent.pair] : []),
+      },
       context: {
         // Backend now fetches the real account balance from Capital.com
         // These values are still provided for the backend to combine with its own data
@@ -769,18 +776,106 @@ export class AnalyticsComponent implements AfterViewChecked, OnDestroy {
     // 4. Named commodities
     const commodityMap: Record<string, string> = {
       'gold': 'XAU/USD',
+      'xau': 'XAU/USD',
       'silver': 'XAG/USD',
+      'xag': 'XAG/USD',
       'platinum': 'XPT/USD',
       'palladium': 'XPD/USD',
+      'copper': 'COPPER',
+      // Energy — Capital.com names these "… SPOT"/"… FUTURES"; the backend
+      // resolveEpic() handles the display name, so we pass a human name through.
+      'brent': 'BRENT OIL SPOT',
+      'crude oil': 'CRUDE OIL SPOT',
+      'crude': 'CRUDE OIL SPOT',
+      'wti': 'CRUDE OIL SPOT',
+      'us oil': 'CRUDE OIL SPOT',
+      'uk oil': 'BRENT OIL SPOT',
+      'natural gas': 'NATURAL GAS',
+      'nat gas': 'NATURAL GAS',
+      'gas': 'NATURAL GAS',
     };
 
-    for (const [name, pair] of Object.entries(commodityMap)) {
+    // Return the LONGEST matching name so "crude oil" wins over "oil", and
+    // "natural gas" over "gas". Longest-first avoids partial-word false hits.
+    const commodityNames = Object.keys(commodityMap).sort((a, b) => b.length - a.length);
+    for (const name of commodityNames) {
       if (query.includes(name)) {
-        return pair;
+        return commodityMap[name];
+      }
+    }
+
+    // 5. Indices (cash indices — Capital.com names them "US 500", "UK 100", …)
+    const indexMap: Record<string, string> = {
+      'us 500': 'US 500',
+      'us500': 'US 500',
+      's&p': 'US 500',
+      'sp500': 'US 500',
+      'nasdaq': 'US TECH 100',
+      'us tech': 'US TECH 100',
+      'uk 100': 'UK 100',
+      'uk100': 'UK 100',
+      'ftse': 'UK 100',
+      'ger 40': 'GERMANY 40',
+      'ger40': 'GERMANY 40',
+      'dax': 'GERMANY 40',
+    };
+    const indexNames = Object.keys(indexMap).sort((a, b) => b.length - a.length);
+    for (const name of indexNames) {
+      if (query.includes(name)) {
+        return indexMap[name];
       }
     }
 
     return null;
+  }
+
+  /**
+   * Extract EVERY instrument mentioned in a query (not just the first one).
+   * Sentences like "analyse CRUDE OIL SPOT and BRENT OIL SPOT" name two
+   * instruments, and can also mix a classic pair with a named commodity.
+   * Returns a de-duplicated, upper-cased list preserving the order found.
+   */
+  private extractPairsFromQuery(query: string): string[] {
+    const found: string[] = [];
+    const add = (p: string | null) => {
+      if (p && !found.includes(p)) found.push(p);
+    };
+
+    // Standard "XXX/YYY" pairs (all occurrences)
+    for (const m of query.matchAll(/\b([A-Za-z]{2,6})\/([A-Za-z]{2,6})\b/g)) {
+      add(m[0].toUpperCase());
+    }
+
+    // "XXXUSD"-style tickers (all occurrences)
+    for (const m of query.matchAll(/\b([A-Za-z]{2,6})(USD|EUR|GBP|JPY|AUD|NZD|CAD|CHF|USDT|BUSD|DAI)\b/gi)) {
+      add(`${m[1].toUpperCase()}/${m[2].toUpperCase()}`);
+    }
+
+    // Named instruments — reuse the single-pair resolver so the two stay in sync.
+    // We scan name-by-name so multiple named instruments in one query are all caught.
+    const namedMap: Record<string, string> = {
+      bitcoin: 'BTC/USD', ethereum: 'ETH/USD', cardano: 'ADA/USD', solana: 'SOL/USD',
+      ripple: 'XRP/USD', polkadot: 'DOT/USD', dogecoin: 'DOGE/USD', avalanche: 'AVAX/USD',
+      chainlink: 'LINK/USD', polygon: 'MATIC/USD', litecoin: 'LTC/USD',
+      gold: 'XAU/USD', silver: 'XAG/USD', platinum: 'XPT/USD', palladium: 'XPD/USD',
+      copper: 'COPPER',
+      brent: 'BRENT OIL SPOT', 'crude oil': 'CRUDE OIL SPOT', crude: 'CRUDE OIL SPOT',
+      wti: 'CRUDE OIL SPOT', 'us oil': 'CRUDE OIL SPOT', 'uk oil': 'BRENT OIL SPOT',
+      'natural gas': 'NATURAL GAS', 'nat gas': 'NATURAL GAS',
+      'us 500': 'US 500', nasdaq: 'US TECH 100', 'uk 100': 'UK 100', 'ger 40': 'GERMANY 40',
+    };
+
+    // Sort names longest-first so "crude oil" beats "crude"; among same-length
+    // matches, keep the order they appear in the query for a stable result.
+    const namedMatches: { pair: string; at: number }[] = [];
+    for (const name of Object.keys(namedMap)) {
+      const at = query.indexOf(name);
+      if (at !== -1) namedMatches.push({ pair: namedMap[name], at });
+    }
+    namedMatches.sort((a, b) => a.at - b.at);
+    for (const m of namedMatches) add(m.pair);
+
+    return found;
   }
 
   private extractTimeframe(query: string): string {
