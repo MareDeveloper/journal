@@ -112,6 +112,12 @@ export interface Strategy {
   requireConfirmationCandle?: boolean;
   /** Per-strategy: odbij ulaz kada tržište rangira / je choppy. */
   avoidRangingMarket?: boolean;
+  /**
+   * Da li je partial TP + SL-to-breakeven uključen za ovu strategiju.
+   * Kada je `true` (default): pri prvom targetu (1R) zatvara se 50% pozicije i
+   * SL se pomera na entry (breakeven); preostalih 50% ide ka glavnom TP-u.
+   */
+  partialTpEnabled?: boolean;
   /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
   inactiveSessions?: string[];
   /**

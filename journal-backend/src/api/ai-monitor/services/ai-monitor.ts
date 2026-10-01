@@ -352,6 +352,8 @@ function scheduleAutoExecute(
         // complete in the journal list from the start. Missing fields (exit_price,
         // exit_time, close_reason, profit_loss) will be filled in later by the
         // trade sync service when Capital.com closes the position (SL, TP, or manual).
+        // Declared OUTSIDE the try so the Trade Manager (below) can reuse it.
+        let setupSnapshot: any = null;
         try {
           // executeTrade returns { dealReference, positionId, status, actualSize }
           // positionId is the best identifier for matching on close — use it first
@@ -383,7 +385,7 @@ function scheduleAutoExecute(
             strapi.log.warn(`[AI Monitor] Could not build entry signature: ${sigErr.message}`);
           }
 
-          const setupSnapshot = buildSetupSnapshot({
+          setupSnapshot = buildSetupSnapshot({
             source: 'ai-monitor',
             reasoning,
             confidence,
@@ -462,6 +464,81 @@ function scheduleAutoExecute(
           } else {
             strapi.log.warn(`[AI Monitor] Could not save auto-executed trade to journal: ${dbErr.message}`);
           }
+        }
+
+        // ============================================================
+        // TRADE MANAGER — track this position for partial TP + SL→BE
+        // ============================================================
+        // WITHOUT this, trades opened by the AI Monitor were invisible to the
+        // Trade Manager, so the 1R partial close and the breakeven move never ran
+        // for them (only Price Engine / AutoTrader trades were tracked).
+        try {
+          const { trackPosition } = await import('../../../services/trade-manager-monitor.js');
+          const { resolveEpic } = await import('../../agent/services/market-data.js');
+
+          // Resolve the Capital.com EPIC so the WS tick feed can match this rule.
+          let epic = pair;
+          try {
+            const resolved = await resolveEpic(strapi, userId, pair);
+            if (resolved) epic = resolved;
+          } catch (epicErr: any) {
+            strapi.log.warn(`[AI Monitor] Could not resolve EPIC for ${pair} (tracking): ${epicErr.message}`);
+          }
+
+          // Honour the strategy's partial-TP preference: find an active strategy
+          // that governs this pair; default to ENABLED (partialTpEnabled !== false)
+          // when none matches — matching the engines' default.
+          let partialTpEnabled = true;
+          try {
+            const trackUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+              where: { id: userId },
+            });
+            const strategies: any[] = Array.isArray(trackUser?.trading_plan?.strategies)
+              ? trackUser.trading_plan.strategies
+              : [];
+            const pairUpper = String(pair).toUpperCase();
+            const governing = strategies.find((s: any) => {
+              if (!s || s.active === false) return false;
+              const pairs = Array.isArray(s.pairs) ? s.pairs : [];
+              return pairs.length === 0 || pairs.some((p: string) => String(p).toUpperCase() === pairUpper);
+            });
+            partialTpEnabled = governing ? governing.partialTpEnabled !== false : true;
+          } catch (stratErr: any) {
+            strapi.log.warn(`[AI Monitor] Could not read partial-TP preference: ${stratErr.message}`);
+          }
+
+          const trackedEntry = result.fillPrice ?? entryPrice;
+          const trackedSl = result.stopLoss ?? (parsedSL > 0 ? parsedSL : 0);
+          const trackedTp = result.takeProfit ?? (parsedTP > 0 ? parsedTP : 0);
+
+          // Only track when we have a real position id and a sane baseline
+          // (entry != SL) — otherwise the 1R math is meaningless.
+          if (result.positionId && trackedEntry > 0 && Math.abs(trackedEntry - trackedSl) > 0) {
+            trackPosition({
+              userId,
+              environment: traderEnvironment,
+              epic,
+              positionId: result.positionId,
+              direction: direction as 'BUY' | 'SELL',
+              entryLevel: trackedEntry,
+              stopLoss: trackedSl,
+              takeProfit: trackedTp,
+              partialTpEnabled,
+              size: result.actualSize || size,
+              partialDone: false,
+              setupSnapshot,
+            });
+            strapi.log.info(
+              `[AI Monitor] 🎯 Tracked position ${result.positionId} for partial TP + BE (partialTpEnabled=${partialTpEnabled})`
+            );
+          } else {
+            strapi.log.warn(
+              `[AI Monitor] ⚠️ Not tracking ${pair} for partial TP: positionId=${result.positionId || 'none'}, ` +
+              `entry=${trackedEntry}, sl=${trackedSl}`
+            );
+          }
+        } catch (trackErr: any) {
+          strapi.log.warn(`[AI Monitor] ⚠️ Could not track position for partial TP: ${trackErr.message}`);
         }
       } else {
         strapi.log.warn(

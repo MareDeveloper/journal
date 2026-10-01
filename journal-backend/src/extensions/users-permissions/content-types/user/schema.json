@@ -192,6 +192,12 @@
       "type": "json",
       "private": false
     },
+    "tracked_positions": {
+      "type": "json",
+      "private": false,
+      "default": [],
+      "description": "Trade Manager state for open positions (partial TP + SL-to-breakeven). Persisted so tracking survives a server restart/redeploy; rehydrated on boot."
+    },
     "learning_profile": {
       "type": "json",
       "private": false,

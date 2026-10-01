@@ -76,6 +76,112 @@ interface TrackedRule {
 const tracked = new Map<string, TrackedRule>();
 const log = (strapi: any, msg: string) => strapi?.log?.info?.(`[TradeManager] ${msg}`);
 
+// ---------------------------------------------------------------
+// PERSISTENCE (survive restarts)
+// ---------------------------------------------------------------
+// `tracked` is in-memory, so before this a restart/redeploy silently dropped
+// every open position from partial-TP + breakeven management. We mirror the map
+// onto the user record (field `tracked_positions`) and rehydrate it on boot.
+let strapiRef: any = null;
+let persistTimer: NodeJS.Timeout | null = null;
+const PERSIST_DEBOUNCE_MS = 3000;
+
+/** Users that currently have (or recently had) a persisted row — used to clear. */
+const persistedUserIds = new Set<number>();
+
+/** Schedule a debounced write of the tracked map to the DB (per user). */
+function schedulePersist(): void {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void persistAll();
+  }, PERSIST_DEBOUNCE_MS);
+  // Don't keep the process alive just for a flush.
+  if (typeof persistTimer.unref === 'function') persistTimer.unref();
+}
+
+/** Write every tracked rule back onto its owning user record (best-effort). */
+async function persistAll(): Promise<void> {
+  if (!strapiRef) return;
+  const byUser = new Map<number, TrackedRule[]>();
+  for (const rule of tracked.values()) {
+    const list = byUser.get(rule.userId) || [];
+    list.push(rule);
+    byUser.set(rule.userId, list);
+  }
+
+  // Any user we persisted before must be written too — with an empty array when
+  // their last rule was untracked/closed — otherwise a stale row would rehydrate
+  // a position that no longer exists.
+  for (const userId of persistedUserIds) {
+    if (!byUser.has(userId)) byUser.set(userId, []);
+  }
+
+  try {
+    for (const [userId, rules] of byUser.entries()) {
+      await strapiRef.db.query('plugin::users-permissions.user').update({
+        where: { id: userId },
+        data: { tracked_positions: serializeForStorage(rules) },
+      });
+      persistedUserIds.add(userId);
+    }
+  } catch (err: any) {
+    // Best-effort: a persistence failure must never affect trading.
+    if (strapiRef?.log?.warn) {
+      strapiRef.log.warn(`[TradeManager] Could not persist tracked positions: ${err.message}`);
+    }
+  }
+}
+
+/**
+ * Persist immediately (used on untrack / explicit removal). Falls back to the
+ * debounced path when strapi isn't available yet.
+ */
+function persistNow(): void {
+  void persistAll();
+}
+
+/** Only persist the serializable fields (skip nothing — the rule is plain data). */
+function serializeForStorage(rules: TrackedRule[]): any[] {
+  return rules.map((r) => ({ ...r }));
+}
+
+/**
+ * Rehydrate tracked positions from the DB on startup, so a restart/redeploy does
+ * not orphan open positions. Called by initializeTradeManager().
+ */
+export async function rehydrateTrackedPositions(strapi: any): Promise<number> {
+  strapiRef = strapi;
+  let restored = 0;
+  try {
+    const users = await strapi.db.query('plugin::users-permissions.user').findMany({
+      select: ['id', 'tracked_positions'],
+    });
+    for (const user of users) {
+      const list = Array.isArray(user.tracked_positions) ? user.tracked_positions : [];
+      for (const rule of list) {
+        if (!rule?.positionId || !rule?.epic || !rule?.userId) continue;
+        // Fill defaults for any fields added after this rule was persisted.
+        rule.partialDone = rule.partialDone === true;
+        rule.trailStage = rule.trailStage ?? 0;
+        rule.currentStopLoss = rule.currentStopLoss ?? rule.stopLoss;
+        rule.partialTpEnabled = rule.partialTpEnabled !== false;
+        tracked.set(`${rule.userId}:${rule.positionId}:${rule.epic}`, rule as TrackedRule);
+        // Remember this user so that untracking the last rule later writes an
+        // EMPTY array (clearing the DB row) instead of being skipped.
+        persistedUserIds.add(rule.userId);
+        restored++;
+      }
+    }
+  } catch (err: any) {
+    strapi.log.warn(`[TradeManager] Could not rehydrate tracked positions: ${err.message}`);
+  }
+  if (restored > 0) {
+    strapi.log.info(`[TradeManager] ♻️ Rehydrated ${restored} tracked position(s) after restart.`);
+  }
+  return restored;
+}
+
 /** Module-level state so callers can toggle the monitor on/off. */
 let enabled = true;
 
@@ -101,11 +207,14 @@ export function trackPosition(rule: TrackedRule): void {
   // (callers must pass the RE-ANCHORED SL, i.e. relative to the real fill).
   rule.currentStopLoss = rule.stopLoss;
   tracked.set(key, rule);
+  // Persist so this survives a restart/redeploy (see rehydrateTrackedPositions).
+  schedulePersist();
 }
 
 /** Remove tracking (e.g. position fully closed by broker SL/TP). */
 export function untrackPosition(userId: number, positionId: string, epic: string): void {
   tracked.delete(`${userId}:${positionId}:${epic}`);
+  persistNow();
 }
 
 export function getTrackedCount(): number {
@@ -148,6 +257,7 @@ export function getSetupSnapshot(
 export function untrackClosedPosition(userId: number, positionId: string, epic?: string): void {
   if (epic) tracked.delete(`${userId}:${positionId}:${epic}`);
   tracked.delete(`${userId}:${positionId}`);
+  persistNow();
 }
 
 /**
@@ -155,6 +265,12 @@ export function untrackClosedPosition(userId: number, positionId: string, epic?:
  * Idempotent — safe to call repeatedly (replaces listener).
  */
 export async function initializeTradeManager(strapi: any): Promise<void> {
+  strapiRef = strapi;
+
+  // Restore positions tracked before a restart/redeploy, so they keep being
+  // managed for partial TP + breakeven instead of silently going unmanaged.
+  await rehydrateTrackedPositions(strapi);
+
   const stream = getCapitalStream();
   if (!stream) {
     strapi.log.warn('[TradeManager] CapitalStream not ready yet; deferred.');

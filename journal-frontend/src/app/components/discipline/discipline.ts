@@ -89,6 +89,12 @@ export class Discipline implements OnInit {
 
   // Inactive trading sessions (UTC windows) — user picks when the strategy is OFF
   strategyFormInactiveSessions: string[] = [];
+  /**
+   * Per-strategy: close 50% at 1R and move SL to breakeven, then trail the rest.
+   * Default ON (matches the backend default of `partialTpEnabled !== false`).
+   */
+  strategyFormPartialTp: boolean = true;
+
   readonly sessionOptions: { value: string; label: string }[] = [
     { value: 'asia', label: 'Asia (00:00–09:00 UTC)' },
     { value: 'australia', label: 'Australia (21:00–06:00 UTC)' },
@@ -442,6 +448,7 @@ export class Discipline implements OnInit {
     this.strategyFormConfirmation = false;
     this.strategyFormAvoidRange = false;
     this.strategyFormInactiveSessions = [];
+    this.strategyFormPartialTp = true; // default ON
     this.uploadError = null;
     this.showStrategyForm = true;
     this.loadAvailablePairs();
@@ -483,6 +490,7 @@ export class Discipline implements OnInit {
     this.strategyFormConfirmation = strategy.requireConfirmationCandle || false;
     this.strategyFormAvoidRange = strategy.avoidRangingMarket || false;
     this.strategyFormInactiveSessions = strategy.inactiveSessions ? [...strategy.inactiveSessions] : [];
+    this.strategyFormPartialTp = strategy.partialTpEnabled !== false;
     this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
@@ -506,6 +514,7 @@ export class Discipline implements OnInit {
     this.strategyFormConfirmation = false;
     this.strategyFormAvoidRange = false;
     this.strategyFormInactiveSessions = [];
+    this.strategyFormPartialTp = true;
     this.uploadError = null;
   }
 
@@ -627,6 +636,9 @@ export class Discipline implements OnInit {
               requireConfirmationCandle: this.strategyFormConfirmation || undefined,
               avoidRangingMarket: this.strategyFormAvoidRange || undefined,
               inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
+              // Partial TP + SL→BE is opt-out: store `false` explicitly, omit when ON
+              // (so the default stays true and matches the engines).
+              partialTpEnabled: this.strategyFormPartialTp ? undefined : false,
             };
           }
         } else {
@@ -652,6 +664,7 @@ export class Discipline implements OnInit {
             requireConfirmationCandle: this.strategyFormConfirmation || undefined,
             avoidRangingMarket: this.strategyFormAvoidRange || undefined,
             inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
+            partialTpEnabled: this.strategyFormPartialTp ? undefined : false,
           });
         }
 
