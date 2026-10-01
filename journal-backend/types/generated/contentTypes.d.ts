@@ -719,6 +719,7 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
     account_type: Schema.Attribute.Enumeration<['demo', 'real']> &
       Schema.Attribute.DefaultTo<'demo'>;
     ai_review: Schema.Attribute.RichText;
+    chat_messages: Schema.Attribute.JSON;
     close_reason: Schema.Attribute.String;
     createdAt: Schema.Attribute.DateTime;
     createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
@@ -772,6 +773,7 @@ export interface ApiTradeTrade extends Struct.CollectionTypeSchema {
     profit_loss: Schema.Attribute.Float;
     publishedAt: Schema.Attribute.DateTime;
     r_multiple: Schema.Attribute.Float;
+    review_context: Schema.Attribute.JSON;
     screenshots: Schema.Attribute.Media<
       'images' | 'files' | 'videos' | 'audios',
       true
