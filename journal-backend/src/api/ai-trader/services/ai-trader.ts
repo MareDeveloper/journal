@@ -220,8 +220,82 @@ export function adjustSizeForDealingRules(
 // ================================================
 
 /**
+ * Read the raw account snapshot from Capital.com /accounts.
+ * Internal helper — callers should use getAccountInfo() for the guard.
+ */
+async function fetchAccountSnapshot(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real'
+): Promise<{
+  balance: number;
+  available: number;
+  deposit: number;
+  profitLoss: number;
+  currency: string;
+  accountId?: string;
+}> {
+  const response = await executeWithRetry<any>(
+    strapi, userId, environment, 'accounts',
+    (client) => client.get('/accounts')
+  );
+
+  // axios client.get() returns AxiosResponse — need to access .data for the actual payload
+  const payload = response.data;
+
+  const accounts = payload.accounts || payload;
+  const accountList: any[] = Array.isArray(accounts) ? accounts : [accounts];
+
+  // Pick the account the session actually trades on: Capital.com flags it
+  // `preferred: true`. Falling back to the first ENABLED account (and only then
+  // to whatever is in the list) avoids reporting a different account's balance.
+  const account =
+    accountList.find((a) => a?.preferred === true) ||
+    accountList.find((a) => a?.status === 'ENABLED') ||
+    accountList[0];
+
+  if (!account) {
+    throw new Error('No account data returned from Capital.com');
+  }
+
+  // A 200 whose body carries no `balance` object is a malformed/partial response,
+  // NOT a zero balance. Reporting 0 here is what made a funded account look empty
+  // (and made both engines refuse to trade), so fail loudly instead.
+  if (!account.balance || typeof account.balance !== 'object') {
+    throw new Error(
+      `Capital.com returned an account without balance data (accountId ${account.accountId ?? 'unknown'})`
+    );
+  }
+
+  // Capital.com returns balance fields nested under a "balance" object
+  const bal = account.balance;
+
+  return {
+    balance: bal.balance || 0,
+    available: bal.available || bal.balance || 0,
+    deposit: bal.deposit || 0,
+    profitLoss: bal.profitLoss || bal.pnl || 0,
+    currency: account.currency || 'USD',
+    accountId: account.accountId,
+  };
+}
+
+/**
  * Fetch account information (balance, available funds, currency)
- * Uses Capital.com GET /accounts endpoint
+ * Uses Capital.com GET /accounts endpoint.
+ *
+ * ⚠️ DOES NOT TRUST A SINGLE "balance: 0" READING.
+ * Capital.com's /accounts intermittently returns a bogus "wiped out" snapshot —
+ * `{ balance: 0, available: 0, profitLoss: -<deposit>, deposit: <deposit> }` —
+ * for a FUNDED account, then corrects itself within ~1s (observed 2/6 calls in a
+ * row on the demo account). Because both engines treat `balance <= 0` as a hard
+ * stop, that single bad read silently blocked funded trades
+ * ("account balance is $0.00 (deposit 19401.63)").
+ *
+ * So when the snapshot looks depleted (balance <= 0 but deposit > 0) we RE-READ
+ * once after a short pause and keep the non-zero reading if one appears. A
+ * genuinely empty account keeps reading 0 on both attempts and is still reported
+ * as 0 — real depletion is unaffected.
  */
 export async function getAccountInfo(
   strapi: any,
@@ -236,47 +310,45 @@ export async function getAccountInfo(
   environment: string;
 }> {
   try {
-    const response = await executeWithRetry<any>(
-      strapi, userId, environment, 'accounts',
-      (client) => client.get('/accounts')
-    );
+    let snap = await fetchAccountSnapshot(strapi, userId, environment);
 
-    // axios client.get() returns AxiosResponse — need to access .data for the actual payload
-    const payload = response.data;
-
-    const accounts = payload.accounts || payload;
-    const accountList: any[] = Array.isArray(accounts) ? accounts : [accounts];
-
-    // Pick the account the session actually trades on: Capital.com flags it
-    // `preferred: true`. Falling back to the first ENABLED account (and only then
-    // to whatever is in the list) avoids reporting a different account's balance.
-    const account =
-      accountList.find((a) => a?.preferred === true) ||
-      accountList.find((a) => a?.status === 'ENABLED') ||
-      accountList[0];
-
-    if (!account) {
-      throw new Error('No account data returned from Capital.com');
-    }
-
-    // A 200 whose body carries no `balance` object is a malformed/partial response,
-    // NOT a zero balance. Reporting 0 here is what made a funded account look empty
-    // (and made both engines refuse to trade), so fail loudly instead.
-    if (!account.balance || typeof account.balance !== 'object') {
-      throw new Error(
-        `Capital.com returned an account without balance data (accountId ${account.accountId ?? 'unknown'})`
+    // The suspect signature: a positive deposit but a wiped-out balance/pnl.
+    const looksDepleted = snap.balance <= 0 && snap.deposit > 0;
+    if (looksDepleted) {
+      strapi.log.warn(
+        `[AITrader] /accounts returned balance 0 (deposit ${snap.deposit}) — re-reading to rule out the ` +
+        `intermittent Capital.com snapshot glitch before blocking trades.`
       );
-    }
 
-    // Capital.com returns balance fields nested under a "balance" object
-    const bal = account.balance;
+      // Give Capital.com's state a moment to settle, then confirm. Retry twice.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        try {
+          const retry = await fetchAccountSnapshot(strapi, userId, environment);
+          // A non-zero balance means the first read was the bogus snapshot.
+          if (retry.balance > 0) {
+            strapi.log.warn(
+              `[AITrader] Confirmed real balance ${retry.balance} after re-read — the earlier 0 was the ` +
+              `Capital.com glitch, NOT a depleted account.`
+            );
+            snap = retry;
+            break;
+          }
+          // Both reads agree on 0 → genuinely depleted (or still glitching).
+          snap = retry;
+        } catch (retryErr: any) {
+          strapi.log.warn(`[AITrader] Re-read of account balance failed: ${retryErr.message}`);
+          break;
+        }
+      }
+    }
 
     return {
-      balance: bal.balance || 0,
-      available: bal.available || bal.balance || 0,
-      deposit: bal.deposit || 0,
-      profitLoss: bal.profitLoss || bal.pnl || 0,
-      currency: account.currency || 'USD',
+      balance: snap.balance,
+      available: snap.available,
+      deposit: snap.deposit,
+      profitLoss: snap.profitLoss,
+      currency: snap.currency,
       environment,
     };
   } catch (error: any) {

@@ -73,6 +73,8 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   accountInfo: AccountInfo | null = null;
   loadingAccount: boolean = true;
   accountError: string = '';
+  /** Guards the one-shot re-read when Capital.com returns a bogus zero balance. */
+  private accountDepletedRecheckDone: boolean = false;
 
   marketSnapshots: MarketSnapshot[] = [];
   loadingMarket: boolean = true;
@@ -286,7 +288,17 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       ))
     ).subscribe({
       next: (response) => {
-        this.accountInfo = response.data;
+        const info = response.data;
+        // Capital.com intermittently returns a bogus "wiped out" snapshot
+        // (balance 0 / deposit > 0) for a funded account. Don't trust it once:
+        // re-read a single time before painting the card as depleted.
+        if (info && info.balance <= 0 && info.deposit > 0 && !this.accountDepletedRecheckDone) {
+          this.accountDepletedRecheckDone = true;
+          timer(900).subscribe(() => this.loadAccountInfo());
+          return;
+        }
+        this.accountDepletedRecheckDone = false;
+        this.accountInfo = info;
         this.loadingAccount = false;
         this.cdr.detectChanges();
       },
