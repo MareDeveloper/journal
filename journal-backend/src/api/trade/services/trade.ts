@@ -606,6 +606,16 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                     }
                 }
 
+                // The position is closed — stop tracking it for partial TP + BE and
+                // drop it from the persisted map (otherwise the in-memory map leaks
+                // entries forever and a reused epic could misfire on stale data).
+                try {
+                    const { untrackClosedPosition } = await import('../../../services/trade-manager-monitor.js');
+                    untrackClosedPosition(user.id, transDealId, trans.instrumentName);
+                } catch {
+                    // best-effort
+                }
+
                 // Best-effort: fill strategy / planned R:R / SL / TP from the alert
                 // that generated this trade, when the journal trade lacks them.
                 const alertMeta = await enrichTradeFromAlert(strapi, user.id, {

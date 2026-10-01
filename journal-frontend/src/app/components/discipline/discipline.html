@@ -148,7 +148,11 @@
                         </div>
                         <!-- Trade-quality gates (opt-in) -->
                         <div class="card-gates"
-                             *ngIf="strategy.enforceTargetRR || (strategy.trendMode && strategy.trendMode !== 'off') || strategy.requireConfirmationCandle || strategy.avoidRangingMarket">
+                             *ngIf="strategy.enforceTargetRR || (strategy.trendMode && strategy.trendMode !== 'off') || strategy.requireConfirmationCandle || strategy.avoidRangingMarket || strategy.partialTpEnabled !== false">
+                            <span class="gate-badge" *ngIf="strategy.partialTpEnabled !== false"
+                                  title="At 1R the Trade Manager closes 50% and moves the stop-loss to break-even, then trails the rest">
+                                <i class="fa-solid fa-arrows-split-up-and-left"></i> Partial TP + BE
+                            </span>
                             <span class="gate-badge" *ngIf="strategy.enforceTargetRR" title="Rejects trades below the minimum Risk:Reward">
                                 <i class="fa-solid fa-scale-balanced"></i> RR guard
                             </span>
@@ -473,6 +477,18 @@
                     </label>
                     <p class="text-hint">
                         When enabled, a trade is rejected unless it offers at least the Risk:Reward set above (the target is extended if the engine would otherwise pick a lower RR).
+                    </p>
+                </div>
+
+                <!-- Partial TP + break-even (opt-out) -->
+                <div class="form-group">
+                    <label class="checkbox-label">
+                        <input type="checkbox" [(ngModel)]="strategyFormPartialTp" id="partial-tp-toggle">
+                        <span class="checkbox-custom"></span>
+                        <span>Partial take-profit + break-even</span>
+                    </label>
+                    <p class="text-hint">
+                        When enabled (default), the Trade Manager closes 50% of the position at 1R and moves the stop-loss to break-even, then trails the remainder as price runs toward the target. Disable to let the position run to the full SL/TP untouched.
                     </p>
                 </div>
 
