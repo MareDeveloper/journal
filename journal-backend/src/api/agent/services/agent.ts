@@ -65,6 +65,8 @@ interface CalculatedLevels {
 interface AnalysisIntent {
   type: 'market_analysis' | 'setup_evaluation' | 'risk_assessment' | 'discipline_review' | 'performance_report' | 'help' | 'day_trading';
   pair: string | null;
+  /** All instruments named in the message (superset of `pair`). Enables multi-instrument analysis. */
+  pairs?: string[] | null;
   timeframe: string | null;
   userThesis: string;
   trading_style?: 'swing' | 'day_trading';
@@ -527,62 +529,93 @@ export async function analyzeWithAgent(
   let isMarketClosedAnalysis = false;
 
   if (intent.type === 'market_analysis' || intent.type === 'setup_evaluation') {
-    if (intent.pair) {
-      if (marketStatus.open) {
-        // Market is open — fetch live data as usual
-        try {
-          marketContext = await getMarketContext(
-            strapi,
-            userIdNum,
-            intent.pair,
-            (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H',
-            context.traderEnvironment as 'demo' | 'real',
-            undefined,
-            intent.trading_style ? STYLE_ZONE_LOOKBACK[intent.trading_style.toLowerCase()] || 100 : undefined
-          );
-          marketContextStr = formatMarketContext(marketContext);
-        } catch (err: any) {
-          strapi.log.warn(`Market data fetch failed: ${err.message}`);
-          marketContextStr = `Market data temporarily unavailable for ${intent.pair}. Error: ${err.message}`;
-        }
-      } else {
-        // Market is CLOSED — fetch historical data for the last 7 trading days
-        isMarketClosedAnalysis = true;
-        strapi.log.info(`[Agent] Market closed for ${intent.pair}. Fetching historical data.`);
+    // Which instruments to feed the LLM?
+    //   1. Everything explicitly named in the message (intent.pairs / intent.pair)
+    //   2. If nothing specific was named, the user's MONITORED PAIRS — so a
+    //      general "scan my markets / what's happening?" question still gets data.
+    // Previously a null pair skipped the fetch ENTIRELY, which is why the mentor
+    // replied "without live feed data in this request" even when asked directly.
+    const namedPairs: string[] = [];
+    if (Array.isArray(intent.pairs)) {
+      for (const p of intent.pairs) {
+        if (p && !namedPairs.includes(p)) namedPairs.push(p);
+      }
+    }
+    if (intent.pair && !namedPairs.includes(intent.pair)) namedPairs.unshift(intent.pair);
 
+    const monitoredPairs = Array.isArray(context.monitorPairs) ? context.monitorPairs : [];
+    const targetPairs: string[] =
+      namedPairs.length > 0 ? namedPairs : monitoredPairs;
+
+    if (targetPairs.length > 0) {
+      const timeframe = (intent.timeframe as '5m' | '15m' | '1H' | '4H' | '1D') || '4H';
+      const styleLookback = intent.trading_style
+        ? STYLE_ZONE_LOOKBACK[intent.trading_style.toLowerCase()] || 100
+        : undefined;
+
+      if (marketStatus.open) {
+        // Market is open — fetch live data for every requested instrument.
+        const blocks: string[] = [];
+        for (const pair of targetPairs) {
+          try {
+            const ctx = await getMarketContext(
+              strapi,
+              userIdNum,
+              pair,
+              timeframe,
+              context.traderEnvironment as 'demo' | 'real',
+              undefined,
+              styleLookback
+            );
+            if (!marketContext) marketContext = ctx; // primary pair for the setupData fallback
+            blocks.push(formatMarketContext(ctx));
+          } catch (err: any) {
+            strapi.log.warn(`Market data fetch failed for ${pair}: ${err.message}`);
+            blocks.push(`Instrument: ${pair}\nMarket data temporarily unavailable. Error: ${err.message}`);
+          }
+        }
+        marketContextStr = blocks.join('\n\n==================================================\n\n');
+      } else {
+        // Market is CLOSED — fetch historical data for the last 7 trading days.
+        // Named pairs are analysed in full; monitored pairs only when nothing was named.
+        isMarketClosedAnalysis = true;
+        strapi.log.info(`[Agent] Market closed. Fetching historical data for: ${targetPairs.join(', ')}`);
+
+        const closedPairs = namedPairs.length > 0 ? namedPairs : targetPairs.slice(0, 5);
+        const blocks: string[] = [];
         try {
           const { getMarketStatusMessage, getClosedMarketAnalysisPrompt, getHistoricalPeriod } = await import('./market-hours.js');
           const { getHistoricalCandlesForPeriod, formatHistoricalSummary } = await import('./market-data.js');
-
           const period = getHistoricalPeriod();
-          const { candles, price } = await getHistoricalCandlesForPeriod(
-            strapi, userIdNum, intent.pair, period.from, period.to
-          );
 
-          // Build the market status message
-          const statusMsg = getMarketStatusMessage(intent.pair);
-          const historicalSummary = formatHistoricalSummary(intent.pair, candles, price);
+          for (const pair of closedPairs) {
+            try {
+              const { candles, price } = await getHistoricalCandlesForPeriod(
+                strapi, userIdNum, pair, period.from, period.to
+              );
+              const statusMsg = getMarketStatusMessage(pair);
+              const historicalSummary = formatHistoricalSummary(pair, candles, price);
+              blocks.push(`${statusMsg}\n\n${getClosedMarketAnalysisPrompt(pair, historicalSummary)}`);
 
-          // Build the closed-market analysis prompt
-          marketContextStr = getClosedMarketAnalysisPrompt(intent.pair, historicalSummary);
-
-          // Add the market status at the top
-          marketContextStr = `${statusMsg}\n\n${marketContextStr}`;
-
-          // Create a minimal market context for the setupData fallback
-          if (candles.length > 0) {
-            const lastCandle = candles[candles.length - 1];
-            marketContext = {
-              price: {
-                mid: price?.mid || lastCandle.close,
-                bid: price?.bid || lastCandle.close,
-                ask: price?.ask || lastCandle.close,
-              },
-              candles: candles.slice(-10),
-              trend: lastCandle.close > candles[0].open ? 'bullish' as const : 'bearish' as const,
-              rsi14: undefined,
-            };
+              // Minimal market context for the setupData fallback (first pair only).
+              if (!marketContext && candles.length > 0) {
+                const lastCandle = candles[candles.length - 1];
+                marketContext = {
+                  price: {
+                    mid: price?.mid || lastCandle.close,
+                    bid: price?.bid || lastCandle.close,
+                    ask: price?.ask || lastCandle.close,
+                  },
+                  candles: candles.slice(-10),
+                  trend: lastCandle.close > candles[0].open ? 'bullish' as const : 'bearish' as const,
+                  rsi14: undefined,
+                };
+              }
+            } catch (pairErr: any) {
+              blocks.push(`${pair}: historical data could not be retrieved (${pairErr.message}).`);
+            }
           }
+          marketContextStr = blocks.join('\n\n==================================================\n\n');
         } catch (err: any) {
           strapi.log.warn(`Historical data fetch failed: ${err.message}`);
           marketContextStr = `Market is currently CLOSED. Historical data could not be retrieved. ${err.message}`;

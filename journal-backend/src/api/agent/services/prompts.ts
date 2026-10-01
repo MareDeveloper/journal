@@ -229,7 +229,15 @@ export function buildUserPrompt(params: {
   prompt += `- Recent Trades: ${params.recentTradesSummary}\n`;
 
   if (params.marketContext) {
-    prompt += `\n## LIVE MARKET DATA (from Capital.com)\n${params.marketContext}\n`;
+    prompt += `\n## LIVE MARKET DATA (from Capital.com)\n`;
+    prompt += `This data is REAL and CURRENT — use the exact prices, candles, EMAs, RSI and levels below. ` +
+      `If the request covers more than one instrument, each is provided in its own block. ` +
+      `NEVER say you lack market data when this section is present.\n\n`;
+    prompt += `${params.marketContext}\n`;
+  } else if (params.intent === 'market_analysis' || params.intent === 'setup_evaluation') {
+    prompt += `\n## LIVE MARKET DATA (from Capital.com)\nNo live market data was loaded for this request ` +
+      `(no instrument was identified and no monitored pairs are configured). ` +
+      `Ask the user which instrument to analyse, or tell them to add pairs in Settings → Trading Settings.\n`;
   }
 
   prompt += `\n## RESPONSE FORMAT\nRespond with valid JSON following the schema defined in the system prompt.`;
