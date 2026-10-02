@@ -360,6 +360,22 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
       if (rule.userId === userId) alreadyTracked.add(rule.positionId);
     }
 
+    // RECONCILE: untrack anything we're tracking that the broker no longer lists
+    // (closed by SL/TP/manually). Without this, a closed position stays in the map
+    // forever and the tick handler retries its dead dealId endlessly.
+    const openIds = new Set(openPositions.map((p) => String(p.positionId || '')));
+    for (const rule of Array.from(tracked.values())) {
+      if (rule.userId === userId && !openIds.has(rule.positionId)) {
+        strapi.log.info(
+          `[TradeManager] 🧹 Position ${rule.positionId} (${rule.epic}) is no longer open — untracking.`
+        );
+        untrackPosition(rule.userId, rule.positionId, rule.epic);
+        alreadyTracked.delete(rule.positionId);
+      }
+    }
+
+    if (openPositions.length === 0) continue;
+
     for (const pos of openPositions) {
       const positionId = String(pos.positionId || '');
       if (!positionId) continue;
@@ -732,7 +748,43 @@ async function closeHalf(strapi: any, rule: TrackedRule): Promise<void> {
   const res = await closePosition(strapi, rule.userId, rule.environment, rule.positionId, adjustedSize);
   if (res.status !== 'CLOSED') {
     strapi.log.warn(`[TradeManager] closePosition returned ${res.status}: ${res.reason}.`);
+    // If the position no longer exists, stop trying and stop tracking it.
+    untrackIfPositionGone(strapi, rule, res.reason, res.status);
   }
+}
+
+/**
+ * Pure: does a Capital.com error/reason indicate the position no longer exists?
+ * (e.g. `error.not-found.dealId` — the deal was closed by SL/TP/manually.)
+ */
+export function isPositionGoneCode(reasonOrCode: string | undefined | null): boolean {
+  const s = String(reasonOrCode || '').toLowerCase();
+  return s.includes('not-found') || s.includes('not_found') || s.includes('notfound') ||
+    s.includes('error.not.found');
+}
+
+/**
+ * If the broker says the position is gone, stop tracking it (in-memory + persisted
+ * + release its subscription) and return true. Prevents the 5s retry loop from
+ * hammering a dead dealId forever.
+ *
+ * We do NOT verify with an extra GET /positions call here — the not-found code IS
+ * the authority, and we must not spend an API call in the tick path.
+ */
+function untrackIfPositionGone(
+  strapi: any,
+  rule: TrackedRule,
+  reason: string | undefined,
+  status?: string
+): boolean {
+  const gone = isPositionGoneCode(reason) || isPositionGoneCode(status);
+  if (!gone) return false;
+  strapi?.log?.warn?.(
+    `[TradeManager] Position ${rule.positionId} (${rule.epic}) no longer exists (${reason || status}) — ` +
+    `untracking and stopping retries.`
+  );
+  untrackPosition(rule.userId, rule.positionId, rule.epic);
+  return true;
 }
 
 /**
@@ -776,6 +828,9 @@ async function moveStopLoss(strapi: any, rule: TrackedRule, level: number): Prom
   const { modifyPosition } = await import('../api/ai-trader/services/ai-trader.js');
   const res = await modifyPosition(strapi, rule.userId, rule.environment, rule.positionId, { stopLoss: level });
   if (res.status !== 'MODIFIED') {
+    // If the position no longer exists, stop retrying and stop tracking it —
+    // otherwise we hammer a dead dealId forever ("error.not-found.dealId").
+    if (untrackIfPositionGone(strapi, rule, res.reason, res.status)) return false;
     // Do NOT advance state — the next tick will retry this exact level.
     strapi.log.warn(
       `[TradeManager] modifyPosition returned ${res.status}${res.reason ? `: ${res.reason}` : ''}. ` +
