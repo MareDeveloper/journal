@@ -281,21 +281,108 @@ async function fetchAccountSnapshot(
 }
 
 /**
+ * Pure classification of a sequence of balance reads (no I/O).
+ *
+ * Returns which snapshot to trust and whether a zero balance is CONFIRMED.
+ * Exported separately so it can be unit-tested without touching Capital.com.
+ *
+ * Rules:
+ *   • first read > 0                          → use it, not depleted.
+ *   • first read <= 0 and deposit <= 0        → confirmed depleted.
+ *   • first read <= 0 and deposit > 0 (glitch signature):
+ *       – if ANY later read is > 0            → use that read, NOT depleted.
+ *       – else                                → keep the zero, and mark depleted
+ *                                               ONLY when every later read also
+ *                                               returned <= 0 (no read errors).
+ *   • a read error during the sequence        → cannot confirm depletion.
+ */
+export function classifyBalanceReads<T extends { balance: number; deposit: number }>(
+  first: T,
+  laterReads: Array<{ snap: T } | { error: string }>
+): { chosen: T; depletedConfirmed: boolean } {
+  if (first.balance > 0) {
+    return { chosen: first, depletedConfirmed: false };
+  }
+  if (first.deposit <= 0) {
+    // No deposit at all → a genuine zero; no need to re-read.
+    return { chosen: first, depletedConfirmed: true };
+  }
+
+  // Suspect glitch signature: balance 0 with a positive deposit.
+  let chosen = first;
+  let zeroReads = 0;
+  let sawError = false;
+  for (const r of laterReads) {
+    if ('error' in r) {
+      sawError = true;
+      continue;
+    }
+    if (r.snap.balance > 0) {
+      return { chosen: r.snap, depletedConfirmed: false };
+    }
+    zeroReads++;
+    chosen = r.snap;
+  }
+
+  // Confirmed only if every planned re-read succeeded AND agreed on a zero.
+  const expectedReads = laterReads.length;
+  const depletedConfirmed = !sawError && zeroReads === expectedReads && chosen.balance <= 0;
+  return { chosen, depletedConfirmed };
+}
+
+/**
+ * Pad a list of read outcomes with "not-attempted" error markers so its length
+ * equals the number of reads we intended to make. This makes classifyBalanceReads
+ * treat a SHORT list (we bailed early, or the schedule didn't finish) as
+ * NOT confirmed — never as "every attempt agreed on zero".
+ */
+function padLaterReadsToExpected<T>(
+  laterReads: Array<{ snap: T } | { error: string }>,
+  expected: number
+): Array<{ snap: T } | { error: string }> {
+  if (laterReads.length >= expected) return laterReads;
+  const padded = [...laterReads];
+  while (padded.length < expected) padded.push({ error: 'not-attempted' });
+  return padded;
+}
+
+/** Shape the public return object (drops internal fields like accountId). */
+function publicAccount(
+  snap: { balance: number; available: number; deposit: number; profitLoss: number; currency: string },
+  environment: string
+) {
+  return {
+    balance: snap.balance,
+    available: snap.available,
+    deposit: snap.deposit,
+    profitLoss: snap.profitLoss,
+    currency: snap.currency,
+    environment,
+  };
+}
+
+/**
  * Fetch account information (balance, available funds, currency)
  * Uses Capital.com GET /accounts endpoint.
  *
  * ⚠️ DOES NOT TRUST A SINGLE "balance: 0" READING.
  * Capital.com's /accounts intermittently returns a bogus "wiped out" snapshot —
  * `{ balance: 0, available: 0, profitLoss: -<deposit>, deposit: <deposit> }` —
- * for a FUNDED account, then corrects itself within ~1s (observed 2/6 calls in a
- * row on the demo account). Because both engines treat `balance <= 0` as a hard
- * stop, that single bad read silently blocked funded trades
- * ("account balance is $0.00 (deposit 19401.63)").
+ * for a FUNDED account, then corrects itself. Observed durations vary: usually
+ * the next read is fine, but it has been seen wrong for 3+ consecutive reads
+ * (~1.7s). Because both engines treat `balance <= 0` as a hard stop, a single bad
+ * read silently blocked funded trades ("account balance is $0.00 (deposit …)").
  *
  * So when the snapshot looks depleted (balance <= 0 but deposit > 0) we RE-READ
- * once after a short pause and keep the non-zero reading if one appears. A
- * genuinely empty account keeps reading 0 on both attempts and is still reported
- * as 0 — real depletion is unaffected.
+ * with real backoff (several attempts over several seconds) and keep the first
+ * non-zero reading. Only if EVERY attempt agrees on 0 do we declare the account
+ * depleted (`depletedConfirmed: true`) — a genuinely empty account (deposit <= 0,
+ * or a consistent 0) still reports 0 and still blocks trading.
+ *
+ * The returned `depletedConfirmed` lets callers tell:
+ *   • depletedConfirmed: true   → the balance is REALLY 0 → hard-block trading.
+ *   • depletedConfirmed: false  → could NOT be confirmed → treat as transient
+ *                                 (skip this tick and retry next tick).
  */
 export async function getAccountInfo(
   strapi: any,
@@ -308,49 +395,76 @@ export async function getAccountInfo(
   profitLoss: number;
   currency: string;
   environment: string;
+  /**
+   * True only when a zero balance was CONFIRMED (every read agreed on 0, or the
+   * account shows no deposit at all). False whenever balance > 0, or when a zero
+   * could not be confirmed (transient Capital.com snapshot glitch).
+   */
+  depletedConfirmed: boolean;
 }> {
   try {
-    let snap = await fetchAccountSnapshot(strapi, userId, environment);
+    const first = await fetchAccountSnapshot(strapi, userId, environment);
 
-    // The suspect signature: a positive deposit but a wiped-out balance/pnl.
-    const looksDepleted = snap.balance <= 0 && snap.deposit > 0;
-    if (looksDepleted) {
-      strapi.log.warn(
-        `[AITrader] /accounts returned balance 0 (deposit ${snap.deposit}) — re-reading to rule out the ` +
-        `intermittent Capital.com snapshot glitch before blocking trades.`
-      );
+    // Fast path — a positive reading, or a genuine $0 with no deposit: no re-read.
+    if (first.balance > 0 || first.deposit <= 0) {
+      const { chosen, depletedConfirmed } = classifyBalanceReads(first, []);
+      return { ...publicAccount(chosen, environment), depletedConfirmed };
+    }
 
-      // Give Capital.com's state a moment to settle, then confirm. Retry twice.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 800));
-        try {
-          const retry = await fetchAccountSnapshot(strapi, userId, environment);
-          // A non-zero balance means the first read was the bogus snapshot.
-          if (retry.balance > 0) {
-            strapi.log.warn(
-              `[AITrader] Confirmed real balance ${retry.balance} after re-read — the earlier 0 was the ` +
-              `Capital.com glitch, NOT a depleted account.`
-            );
-            snap = retry;
-            break;
-          }
-          // Both reads agree on 0 → genuinely depleted (or still glitching).
-          snap = retry;
-        } catch (retryErr: any) {
-          strapi.log.warn(`[AITrader] Re-read of account balance failed: ${retryErr.message}`);
+    // Suspect glitch signature (balance 0 with a positive deposit) — re-read.
+    // Backoff spans ~6-7s so a longer glitch window (3+ bad reads) is still caught.
+    // A little jitter keeps concurrent readers from re-colliding on the shared
+    // rate limiter.
+    const backoffMs = [600, 1200, 1800, 2200];
+    strapi.log.warn(
+      `[AITrader] /accounts returned balance 0 (deposit ${first.deposit}, ` +
+      `profitLoss ${first.profitLoss}) — re-reading up to ${backoffMs.length}× with backoff to rule out the ` +
+      `intermittent Capital.com snapshot glitch before blocking trades.`
+    );
+
+    const laterReads: Array<{ snap: any } | { error: string }> = [];
+    for (let attempt = 0; attempt < backoffMs.length; attempt++) {
+      const jitter = Math.floor(Math.random() * 250);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt] + jitter));
+      try {
+        const snap = await fetchAccountSnapshot(strapi, userId, environment);
+        strapi.log.warn(
+          `[AITrader] balance re-read #${attempt + 1}/${backoffMs.length}: ` +
+          `balance=${snap.balance} deposit=${snap.deposit} profitLoss=${snap.profitLoss}`
+        );
+        laterReads.push({ snap });
+        if (snap.balance > 0) {
+          strapi.log.warn(
+            `[AITrader] ✅ Confirmed real balance ${snap.balance} after re-read — the earlier 0 was the ` +
+            `Capital.com glitch, NOT a depleted account.`
+          );
           break;
         }
+      } catch (retryErr: any) {
+        const msg = retryErr?.message || String(retryErr);
+        strapi.log.warn(`[AITrader] balance re-read #${attempt + 1} failed: ${msg}`);
+        laterReads.push({ error: msg });
       }
     }
 
-    return {
-      balance: snap.balance,
-      available: snap.available,
-      deposit: snap.deposit,
-      profitLoss: snap.profitLoss,
-      currency: snap.currency,
-      environment,
-    };
+    // "Confirmed depleted" must mean EVERY scheduled read ran and agreed on 0.
+    // When we stopped early (found a good read) the schedule is shorter ON PURPOSE
+    // — but a good read already makes classify() return depletedConfirmed=false, so
+    // padding to the full schedule there is harmless and only affects the
+    // all-zero case (which must fill the whole schedule to be "confirmed").
+    const { chosen, depletedConfirmed } = classifyBalanceReads(
+      first,
+      padLaterReadsToExpected(laterReads, backoffMs.length)
+    );
+
+    if (!depletedConfirmed && chosen.balance <= 0) {
+      strapi.log.warn(
+        `[AITrader] ⚠️ Could NOT confirm the zero balance for user ${userId}. ` +
+        `Treating as TRANSIENT — callers should skip this tick and retry, not hard-block trading.`
+      );
+    }
+
+    return { ...publicAccount(chosen, environment), depletedConfirmed };
   } catch (error: any) {
     const errorMsg = error.response?.data?.errorCode || error.message;
     strapi.log.error(`[AITrader] Failed to fetch account info: ${errorMsg}`);

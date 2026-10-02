@@ -1942,6 +1942,33 @@ ${checklistStr}
       const accountInfo = await getAccountInfo(this.strapi, config.userId, config.environment);
       accountBalance = accountInfo?.balance || 0;
       if (accountBalance <= 0) {
+        // A zero balance is only a HARD stop when it is CONFIRMED depleted.
+        // Capital.com's /accounts intermittently returns a bogus all-lost
+        // snapshot for a funded account; getAccountInfo() re-reads and tells us
+        // whether the zero is real. When it could NOT be confirmed we treat it as
+        // a transient blip: skip THIS tick (the next tick re-checks) instead of
+        // emitting a hard "fund the account" block that stops trading until the
+        // user intervenes.
+        const confirmed = accountInfo?.depletedConfirmed === true;
+        if (!confirmed) {
+          this.strapi.log.warn(
+            `[AutoTrader] ⏳ Skipping ${config.pair}: could not confirm a $0 balance ` +
+            `(deposit ${accountInfo?.deposit ?? 0}) — treating as transient, will retry next tick.`
+          );
+          this.emitSocketEvent('price-engine:log', {
+            userId: config.userId,
+            phase: 'phase4',
+            status: 'balance_transient',
+            pair: config.pair,
+            timeframe: config.timeframe,
+            message:
+              `[Auto] ⏳ ${config.pair}: balance read came back $0.00 (deposit ${accountInfo?.deposit ?? 0}) ` +
+              `but could not be confirmed — skipping this tick and retrying. No action needed.`,
+            timestamp: Date.now(),
+          });
+          return;
+        }
+
         this.strapi.log.error(`[AutoTrader] ❌ Cannot trade: balance is 0 for user ${config.userId}`);
         // Surface it in the UI log stream too. Previously this only hit the server
         // log, so the user saw "trade approved" with nothing placed and no reason.
@@ -1959,16 +1986,18 @@ ${checklistStr}
         return;
       }
     } catch (err: any) {
-      this.strapi.log.error(`[AutoTrader] ❌ Cannot trade: failed to get balance: ${err.message}`);
+      // A read FAILURE is transient, not "depleted" — skip the tick and retry,
+      // never emit a hard balance-block for a request that simply errored.
+      this.strapi.log.warn(`[AutoTrader] ⏳ Cannot trade: failed to get balance: ${err.message}`);
       this.emitSocketEvent('price-engine:log', {
         userId: config.userId,
         phase: 'phase4',
-        status: 'balance_blocked',
+        status: 'balance_transient',
         pair: config.pair,
         timeframe: config.timeframe,
         message:
-          `[Auto] ⛔ Trade NOT placed for ${config.pair}: could not read the account balance ` +
-          `(${err.message}).`,
+          `[Auto] ⏳ Trade deferred for ${config.pair}: could not read the account balance ` +
+          `(${err.message}). Retrying next tick.`,
         timestamp: Date.now(),
       });
       return;

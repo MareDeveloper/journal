@@ -188,6 +188,16 @@ function scheduleAutoExecute(
           try {
             const { getAccountInfo } = await import('../../ai-trader/services/ai-trader.js');
             const accountInfo = await getAccountInfo(strapi, userId, traderEnvironment);
+            // A $0 balance that could NOT be confirmed is a transient Capital.com
+            // snapshot glitch, not a depleted account — do NOT size a trade
+            // against a bogus 0. Leave the alert pending so it can be re-checked.
+            if (accountInfo.balance <= 0 && accountInfo.depletedConfirmed !== true) {
+              strapi.log.warn(
+                `[AI Monitor] Auto-execute: unconfirmed $0 balance for user ${userId} ` +
+                `(deposit ${accountInfo.deposit}) — deferring, alert stays pending.`
+              );
+              return;
+            }
             accountBalance = accountInfo.balance;
           } catch (balErr: any) {
             strapi.log.warn(

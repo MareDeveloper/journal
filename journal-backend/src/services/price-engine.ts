@@ -3130,6 +3130,26 @@ requirements that are literally listed in the strategy description or the checkl
       const accountInfo = await getAccountInfo(this.strapi, zone.userId, zone.environment);
       if (accountInfo && accountInfo.balance > 0) {
         accountBalance = accountInfo.balance;
+      } else if (accountInfo && accountInfo.depletedConfirmed !== true) {
+        // A $0 read that could NOT be confirmed is a transient Capital.com
+        // snapshot glitch, not a depleted account — skip this cycle and retry
+        // rather than emitting a hard "fund the account" block.
+        this.strapi.log.warn(
+          `[PriceEngine] ⏳ Deferring ${zone.pair}: could not confirm a $0 balance ` +
+          `(deposit ${accountInfo?.deposit ?? 0}) — treating as transient, will retry.`
+        );
+        this.emitSocketEvent('price-engine:log', {
+          userId: zone.userId,
+          phase: 'phase4',
+          status: 'balance_transient',
+          pair: zone.pair,
+          timeframe: zone.timeframe,
+          message:
+            `[PE] ⏳ ${zone.pair}: balance read came back $0.00 (deposit ${accountInfo?.deposit ?? 0}) ` +
+            `but could not be confirmed — deferring this cycle. No action needed.`,
+          timestamp: Date.now(),
+        });
+        return; // Defer — do NOT hard-block the account.
       } else {
         this.strapi.log.error(`[PriceEngine] ❌ Cannot proceed: account balance is 0 or unavailable for user ${zone.userId} on ${zone.environment}`);
         // Also surface it in the UI — a silent return made it look like the trade
@@ -3148,7 +3168,8 @@ requirements that are literally listed in the strategy description or the checkl
         return; // Prekini izvršenje — ne trejdaj sa $0
       }
     } catch (err: any) {
-      this.strapi.log.error(`[PriceEngine] ❌ Cannot proceed: failed to fetch account balance for user ${zone.userId} on ${zone.environment}: ${err.message}`);
+      // A read FAILURE is transient — defer, never emit a hard balance-block.
+      this.strapi.log.warn(`[PriceEngine] ⏳ Deferring: failed to fetch account balance for user ${zone.userId} on ${zone.environment}: ${err.message}`);
       return; // Prekini izvršenje — ne trejdaj bez balansa
     }
 
