@@ -182,6 +182,168 @@ export async function rehydrateTrackedPositions(strapi: any): Promise<number> {
   return restored;
 }
 
+// ---------------------------------------------------------------
+// AUTO-ADOPT OPEN POSITIONS (self-healing)
+// ---------------------------------------------------------------
+// Positions opened BEFORE tracking existed (or that a restart/crash missed) were
+// never managed. On startup — and then on a slow interval — we reconcile the
+// broker's open positions against the tracked map and start tracking anything
+// missing, using its REAL dealId/entry/SL/TP from GET /positions.
+//
+// RATE-LIMIT DISCIPLINE (Capital allows ~3 req/s):
+//   • ONE GET /positions per user per pass (goes through the shared limiter).
+//   • Runs at most once on startup + on a slow interval (default 3 min) — never
+//     per-tick.
+//   • No extra API call per position: re-anchoring is skipped for adopted
+//     positions (we use the broker's own entry/SL/TP as-is).
+const ADOPT_INTERVAL_MS = 3 * 60 * 1000;
+let adoptTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Pure guard: can this broker position be tracked for partial TP + BE?
+ * Needs a positive entry and a usable SL (entry != SL) so a 1R baseline exists.
+ * Exported for unit testing.
+ */
+export function isAdoptablePosition(pos: any): {
+  ok: boolean;
+  entry: number;
+  stopLoss: number;
+  reason: string;
+} {
+  const entry = Number(pos?.entryLevel);
+  const stopLoss = Number(pos?.stopLoss);
+  if (!Number.isFinite(entry) || entry <= 0) {
+    return { ok: false, entry, stopLoss, reason: `invalid entry (${pos?.entryLevel})` };
+  }
+  if (!Number.isFinite(stopLoss) || stopLoss <= 0) {
+    return { ok: false, entry, stopLoss, reason: `no SL (${pos?.stopLoss})` };
+  }
+  if (Math.abs(entry - stopLoss) <= 0) {
+    return { ok: false, entry, stopLoss, reason: `entry equals SL` };
+  }
+  return { ok: true, entry, stopLoss, reason: '' };
+}
+
+/**
+ * Reconcile open broker positions with the tracked map; adopt the missing ones.
+ * Best-effort and rate-limited. Returns how many positions were newly adopted.
+ */
+export async function adoptOpenPositions(strapi: any): Promise<number> {
+  if (!strapiRef) strapiRef = strapi;
+  let adopted = 0;
+
+  let users: any[] = [];
+  try {
+    users = await strapi.db.query('plugin::users-permissions.user').findMany({
+      // Only users whose engines can trade (they have a monitor/plan).
+      where: { ai_monitor_enabled: true },
+    });
+  } catch (err: any) {
+    strapi.log.warn(`[TradeManager] adopt: could not list users: ${err.message}`);
+    return 0;
+  }
+  if (!Array.isArray(users) || users.length === 0) return 0;
+
+  const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
+  const { resolveEpic } = await import('../api/agent/services/market-data.js');
+
+  for (const user of users) {
+    const userId: number = user.id;
+    const environment: 'demo' | 'real' = user.ai_trader_environment === 'real' ? 'real' : 'demo';
+
+    let openPositions: any[] = [];
+    try {
+      // Single, rate-limited list call per user.
+      openPositions = await getOpenPositions(strapi, userId, environment);
+    } catch (err: any) {
+      strapi.log.warn(`[TradeManager] adopt: could not fetch open positions for user ${userId}: ${err.message}`);
+      continue;
+    }
+    if (openPositions.length === 0) continue;
+
+    // Build the set of already-tracked positionIds for this user (any epic).
+    const alreadyTracked = new Set<string>();
+    for (const rule of tracked.values()) {
+      if (rule.userId === userId) alreadyTracked.add(rule.positionId);
+    }
+
+    for (const pos of openPositions) {
+      const positionId = String(pos.positionId || '');
+      if (!positionId || alreadyTracked.has(positionId)) continue;
+
+      // Pure guard: needs a positive entry AND a usable SL (entry != SL) so a
+      // real 1R baseline exists. Without it the rule can never fire correctly.
+      const check = isAdoptablePosition(pos);
+      if (!check.ok) {
+        strapi.log.info(`[TradeManager] adopt: skipping ${pos.epic} ${positionId} — ${check.reason}.`);
+        continue;
+      }
+      const entry = check.entry;
+      const sl = check.stopLoss;
+
+      // Resolve the short epic for tick matching (falls back to the broker epic).
+      let epic = pos.epic || pos.pair || '';
+      try {
+        const resolved = await resolveEpic(strapi, userId, pos.pair || pos.epic);
+        if (resolved) epic = resolved;
+      } catch {
+        // keep the broker epic
+      }
+
+      // Honour the governing strategy's partialTpEnabled (default ON).
+      let partialTpEnabled = true;
+      try {
+        const pairUpper = String(pos.pair || '').toUpperCase();
+        const strategies: any[] = Array.isArray(user.trading_plan?.strategies)
+          ? user.trading_plan.strategies
+          : [];
+        const governing = strategies.find((s: any) => {
+          if (!s || s.active === false) return false;
+          const pairs = Array.isArray(s.pairs) ? s.pairs : [];
+          return pairs.length === 0 ||
+            pairs.some((p: string) => String(p).toUpperCase() === pairUpper);
+        });
+        partialTpEnabled = governing ? governing.partialTpEnabled !== false : true;
+      } catch {
+        partialTpEnabled = true;
+      }
+
+      trackPosition({
+        userId,
+        environment,
+        epic,
+        positionId,
+        direction: (pos.direction === 'SELL' ? 'SELL' : 'BUY'),
+        entryLevel: entry,
+        stopLoss: sl,
+        takeProfit: Number(pos.takeProfit) || 0,
+        partialTpEnabled,
+        size: Number(pos.size) || 0,
+        partialDone: false,
+      });
+      adopted++;
+      strapi.log.info(
+        `[TradeManager] 🩹 Adopted existing position ${positionId} (${pos.pair || epic}) for partial TP + BE ` +
+        `(partialTpEnabled=${partialTpEnabled}).`
+      );
+    }
+  }
+
+  if (adopted > 0) {
+    strapi.log.info(`[TradeManager] 🩹 Adopted ${adopted} pre-existing open position(s).`);
+  }
+  return adopted;
+}
+
+/** Start the periodic auto-adopt sweep (idempotent). */
+function startAdoptSweep(strapi: any): void {
+  if (adoptTimer) return;
+  adoptTimer = setInterval(() => {
+    void adoptOpenPositions(strapi);
+  }, ADOPT_INTERVAL_MS);
+  if (typeof adoptTimer.unref === 'function') adoptTimer.unref();
+}
+
 /** Module-level state so callers can toggle the monitor on/off. */
 let enabled = true;
 
@@ -270,6 +432,15 @@ export async function initializeTradeManager(strapi: any): Promise<void> {
   // Restore positions tracked before a restart/redeploy, so they keep being
   // managed for partial TP + breakeven instead of silently going unmanaged.
   await rehydrateTrackedPositions(strapi);
+
+  // Reconcile with the broker: adopt any open position that isn't tracked yet
+  // (e.g. opened before tracking existed, or missed by a restart). Rate-limited.
+  try {
+    await adoptOpenPositions(strapi);
+  } catch (err: any) {
+    strapi.log.warn(`[TradeManager] adopt on startup failed: ${err.message}`);
+  }
+  startAdoptSweep(strapi);
 
   const stream = getCapitalStream();
   if (!stream) {
