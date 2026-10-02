@@ -3956,6 +3956,14 @@ requirements that are literally listed in the strategy description or the checkl
 
    * Vrati statistiku za monitoring.
    */
+  /**
+   * The epics the Price Engine is actively monitoring (from its active zones).
+   * Used by the Trade Manager before releasing a shared WS subscription.
+   */
+  getActiveZoneEpics(): string[] {
+    return Array.from(this.activeZones.keys());
+  }
+
   getStats() {
     return {
       ...this.stats,
