@@ -359,6 +359,82 @@ export async function getAccountInfo(
 }
 
 /**
+ * Pure mapping of a Capital.com `/confirms/{dealReference}` response body into
+ * the fields we need. Extracted so it can be unit-tested without I/O.
+ *
+ * A confirm body looks like:
+ *   { dealStatus: 'ACCEPTED', status: 'OPEN', dealId: '…', level: 4174.34, size: 0.1, … }
+ * A rejected one: { dealStatus: 'REJECTED', reason: '…' }
+ */
+export function mapDealConfirm(confirmBody: any): {
+  positionId: string;
+  fillLevel?: number;
+  size?: number;
+  rejected: boolean;
+} {
+  const c = confirmBody || {};
+  const dealStatus = String(c.dealStatus || '').toUpperCase();
+  if (dealStatus === 'REJECTED') {
+    return { positionId: '', rejected: true };
+  }
+  return {
+    positionId: c.dealId || '',
+    fillLevel: typeof c.level === 'number' ? c.level : undefined,
+    size: typeof c.size === 'number' ? c.size : undefined,
+    rejected: false,
+  };
+}
+
+/**
+ * Resolve a freshly-placed order's REAL position id (and actual fill level) via
+ * Capital.com's async deal confirmation.
+ *
+ * WHY THIS EXISTS: `POST /positions` returns ONLY `{ dealReference }` — no
+ * positionId. The real id only appears a moment later on
+ * `GET /confirms/{dealReference}` as `dealId` (with `dealStatus: 'ACCEPTED'`).
+ * Without this the engines saw an empty positionId and silently skipped Trade
+ * Manager tracking, so partial-TP + break-even never ran for live trades.
+ *
+ * The confirm is async, so we poll briefly. Best-effort: on failure we return
+ * `{ positionId: '' }` and the caller logs a warning — never throw here.
+ */
+async function confirmDeal(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real',
+  dealReference: string
+): Promise<{ positionId: string; fillLevel?: number; size?: number }> {
+  if (!dealReference) return { positionId: '' };
+
+  const attempts = [400, 800, 1200]; // ~2.4s total — the confirm is usually ready <1s
+  for (let i = 0; i < attempts.length; i++) {
+    try {
+      const res: any = await executeWithRetry<any>(
+        strapi, userId, environment, `confirms/${dealReference}`,
+        (client) => client.get(`/confirms/${dealReference}`)
+      );
+      const mapped = mapDealConfirm(res?.data);
+      if (mapped.rejected) {
+        strapi.log.warn(
+          `[AITrader] Confirm for ${dealReference} = REJECTED (reason: ${res?.data?.reason || 'n/a'})`
+        );
+        return { positionId: '' };
+      }
+      if (mapped.positionId) {
+        return { positionId: mapped.positionId, fillLevel: mapped.fillLevel, size: mapped.size };
+      }
+    } catch (err: any) {
+      const code = err?.response?.data?.errorCode || err?.message;
+      strapi.log.warn(`[AITrader] Confirm attempt ${i + 1} for ${dealReference} failed: ${code}`);
+    }
+    if (i < attempts.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, attempts[i]));
+    }
+  }
+  return { positionId: '' };
+}
+
+/**
  * Place a market order (BUY or SELL) with optional SL and TP
  */
 export async function executeTrade(
@@ -447,18 +523,35 @@ export async function executeTrade(
     // axios client.post() returns AxiosResponse — need to access .data
     const payload = response.data;
     const dealReference = payload.dealReference || '';
-    const positionId = payload.positionId || payload.dealId || '';
 
     strapi.log.info(`[AITrader] Trade executed: ${params.direction} ${adjustedSize} ${params.pair} (env: ${environment}) - dealRef: ${dealReference}`);
+
+    // POST /positions returns ONLY dealReference — resolve the REAL positionId
+    // (and the actual fill level) from the async deal confirmation. Without this
+    // the engines got an empty positionId and skipped Trade Manager tracking.
+    const confirmed = await confirmDeal(strapi, userId, environment, dealReference);
+    const positionId = confirmed.positionId || payload.positionId || payload.dealId || '';
+    if (positionId) {
+      strapi.log.info(`[AITrader] Confirmed position ${positionId} for dealRef ${dealReference} (fill=${confirmed.fillLevel ?? 'n/a'})`);
+    } else {
+      strapi.log.warn(
+        `[AITrader] ⚠️ Could not resolve a positionId for dealRef ${dealReference} — the trade is open but ` +
+        `Trade Manager (partial TP + BE) will NOT track it.`
+      );
+    }
+
+    // Prefer the CONFIRMED fill level as the re-anchor baseline when the caller
+    // did not supply an expected entry (it is the broker's true fill).
+    const expectedEntry = params.expectedEntryPrice ?? confirmed.fillLevel;
 
     // Re-anchor SL/TP to the ACTUAL fill so the realized risk and R:R match the plan
     // (the broker can fill away from the price the levels were derived from).
     let anchor: Awaited<ReturnType<typeof reanchorSltpToFill>> = null;
-    if (params.expectedEntryPrice) {
+    if (expectedEntry) {
       anchor = await reanchorSltpToFill(strapi, userId, environment, {
         epic,
         direction: params.direction,
-        expectedEntryPrice: params.expectedEntryPrice,
+        expectedEntryPrice: expectedEntry,
         stopLoss: params.stopLoss,
         takeProfit: params.takeProfit,
       });
