@@ -352,7 +352,6 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
       strapi.log.warn(`[TradeManager] adopt: could not fetch open positions for user ${userId}: ${err.message}`);
       continue;
     }
-    if (openPositions.length === 0) continue;
 
     // Build the set of already-tracked positionIds for this user (any epic).
     const alreadyTracked = new Set<string>();
@@ -361,8 +360,9 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
     }
 
     // RECONCILE: untrack anything we're tracking that the broker no longer lists
-    // (closed by SL/TP/manually). Without this, a closed position stays in the map
-    // forever and the tick handler retries its dead dealId endlessly.
+    // (closed by SL/TP/manually). Runs EVEN WHEN there are zero open positions, so
+    // a stale persisted rule (ghost) is cleaned up on startup instead of firing a
+    // doomed "hit 1R" against a dead dealId on the first tick.
     const openIds = new Set(openPositions.map((p) => String(p.positionId || '')));
     for (const rule of Array.from(tracked.values())) {
       if (rule.userId === userId && !openIds.has(rule.positionId)) {
@@ -699,11 +699,17 @@ async function firePartialAndBreakeven(strapi: any, rule: TrackedRule, priceAtHi
   log(strapi, `🎯 ${rule.direction} ${rule.epic} hit 1R (${priceAtHit.toFixed(5)}). Closing 50%, moving SL to BE.`);
 
   // Close 50% (best-effort; failure doesn't block the BE move).
+  let closeResult: 'closed' | 'skipped' | 'gone' = 'skipped';
   try {
-    await closeHalf(strapi, rule);
+    closeResult = await closeHalf(strapi, rule);
   } catch (err: any) {
     strapi.log.warn(`[TradeManager] Partial close failed for ${rule.positionId}: ${err.message}`);
   }
+
+  // If the broker told us the position no longer exists, it has already been
+  // untracked — do NOT continue to the BREAKEVEN move (that would just log another
+  // not-found and waste a rate-limited call).
+  if (closeResult === 'gone') return;
 
   // Move SL to breakeven (entry). Stage 1 is only set on a CONFIRMED move — if it
   // fails, the next tick/sweep retries (see the partialDone branch).
@@ -726,7 +732,7 @@ async function firePartialAndBreakeven(strapi: any, rule: TrackedRule, priceAtHi
  * straight to SL→breakeven) when a valid partial isn't possible — e.g. a
  * minimum-sized position that can't be split any further.
  */
-async function closeHalf(strapi: any, rule: TrackedRule): Promise<void> {
+async function closeHalf(strapi: any, rule: TrackedRule): Promise<'closed' | 'skipped' | 'gone'> {
   const { closePosition, getDealingRules, adjustSizeForDealingRules } =
     await import('../api/ai-trader/services/ai-trader.js');
 
@@ -742,15 +748,15 @@ async function closeHalf(strapi: any, rule: TrackedRule): Promise<void> {
       `[TradeManager] Skipping partial close for ${rule.positionId}: half ${half} is not a valid deal size ` +
         `(min=${rules.minDealSize}, inc=${rules.increment}). Moving SL to BE only.`
     );
-    return;
+    return 'skipped';
   }
 
   const res = await closePosition(strapi, rule.userId, rule.environment, rule.positionId, adjustedSize);
-  if (res.status !== 'CLOSED') {
-    strapi.log.warn(`[TradeManager] closePosition returned ${res.status}: ${res.reason}.`);
-    // If the position no longer exists, stop trying and stop tracking it.
-    untrackIfPositionGone(strapi, rule, res.reason, res.status);
-  }
+  if (res.status === 'CLOSED') return 'closed';
+  strapi.log.warn(`[TradeManager] closePosition returned ${res.status}: ${res.reason}.`);
+  // If the position no longer exists, stop trying and stop tracking it.
+  if (untrackIfPositionGone(strapi, rule, res.reason, res.status)) return 'gone';
+  return 'skipped';
 }
 
 /**
