@@ -362,7 +362,28 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
 
     for (const pos of openPositions) {
       const positionId = String(pos.positionId || '');
-      if (!positionId || alreadyTracked.has(positionId)) continue;
+      if (!positionId) continue;
+
+      // ---- SAFETY NET: already-tracked position that is ALREADY past 1R --------
+      // If the WebSocket was down when price crossed 1R, the live tick handler
+      // never fired. We compute the current price from the broker's own position
+      // data (upl / size) — NO extra API call — and take the missed action here.
+      if (alreadyTracked.has(positionId)) {
+        const rule = Array.from(tracked.values()).find(
+          (r) => r.userId === userId && r.positionId === positionId
+        );
+        if (rule && rule.partialTpEnabled && !rule.partialDone) {
+          const current = deriveCurrentPrice(pos);
+          if (current !== null && hasHitFirstTarget(rule, current)) {
+            strapi.log.warn(
+              `[TradeManager] 🩹 Safety net: ${rule.epic} ${positionId} is past 1R ` +
+              `(price ${current.toFixed(5)}) — firing the missed partial + breakeven.`
+            );
+            await firePartialAndBreakeven(strapi, rule, current);
+          }
+        }
+        continue;
+      }
 
       // Pure guard: needs a positive entry AND a usable SL (entry != SL) so a
       // real 1R baseline exists. Without it the rule can never fire correctly.
@@ -426,6 +447,35 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
     strapi.log.info(`[TradeManager] 🩹 Adopted ${adopted} pre-existing open position(s).`);
   }
   return adopted;
+}
+
+/**
+ * Pure: derive the current price of a position from the broker's own data, so a
+ * missed 1R can be caught WITHOUT an extra quote call. Capital's `upl` is the
+ * unrealised P&L in account currency; price moves ~upl / size for these CFDs
+ * (verified factor 1.0 for the instruments this app trades).
+ * Returns null when it cannot be derived safely.
+ */
+export function deriveCurrentPrice(pos: any): number | null {
+  const entry = Number(pos?.entryLevel);
+  const size = Number(pos?.size);
+  const upl = Number(pos?.upl ?? pos?.pnl);
+  if (!Number.isFinite(entry) || !Number.isFinite(size) || size <= 0) return null;
+  if (!Number.isFinite(upl)) return null;
+  const dir = pos?.direction === 'SELL' ? -1 : 1;
+  const current = entry + (upl / size) * dir;
+  return Number.isFinite(current) ? current : null;
+}
+
+/** Pure: has this rule's price reached its 1R first target? */
+export function hasHitFirstTarget(rule: { direction: 'BUY' | 'SELL'; entryLevel: number; stopLoss: number }, price: number): boolean {
+  const risk = Math.abs(rule.entryLevel - rule.stopLoss);
+  if (risk <= 0) return false;
+  const firstTarget = rule.direction === 'BUY' ? rule.entryLevel + risk : rule.entryLevel - risk;
+  // Epsilon guards floating-point residue (e.g. 4170.05 + 12.89 = 4182.9400000005)
+  // so a price exactly AT the trigger fires.
+  const EPS = Math.max(1e-9, Math.abs(firstTarget) * 1e-9);
+  return rule.direction === 'BUY' ? price >= firstTarget - EPS : price <= firstTarget + EPS;
 }
 
 /** Start the periodic auto-adopt sweep (idempotent). */
@@ -614,26 +664,39 @@ async function processTick(strapi: any, tick: { epic: string; bid: number; ask: 
     if (rule.direction === 'SELL' && tick.bid <= firstTarget) hit = true;
     if (!hit) continue;
 
-    // Execute partial: close 50% + move SL to breakeven (entry).
-    rule.partialDone = true; // set before awaiting to avoid duplicate ticks firing
-    log(strapi, `🎯 ${rule.direction} ${rule.epic} hit 1R (${tick.bid.toFixed(5)}). Closing 50%, moving SL to BE.`);
+    await firePartialAndBreakeven(strapi, rule, tick.bid);
+  }
+}
 
-    // Close 50% (best-effort; failure doesn't block the BE move).
-    try {
-      await closeHalf(strapi, rule);
-    } catch (err: any) {
-      strapi.log.warn(`[TradeManager] Partial close failed for ${rule.positionId}: ${err.message}`);
-    }
+/**
+ * Execute the 1R action for a rule: close 50% and move SL to breakeven.
+ *
+ * Shared by the live tick handler AND the periodic safety-net sweep, so a 1R
+ * that was missed while the WebSocket was down is still acted on (the sweep
+ * computes the current price from the broker's position data).
+ *
+ * `partialDone` is set BEFORE the awaits so two near-simultaneous callers can't
+ * double-fire.
+ */
+async function firePartialAndBreakeven(strapi: any, rule: TrackedRule, priceAtHit: number): Promise<void> {
+  rule.partialDone = true; // set before awaiting to avoid duplicate ticks firing
+  log(strapi, `🎯 ${rule.direction} ${rule.epic} hit 1R (${priceAtHit.toFixed(5)}). Closing 50%, moving SL to BE.`);
 
-    // Move SL to breakeven (entry). Stage 1 is only set on a CONFIRMED move —
-    // if it fails, the next tick retries (see the partialDone branch above).
-    const beOk = await moveStopLoss(strapi, rule, rule.entryLevel);
-    rule.trailStage = beOk ? 1 : 0;
-    if (!beOk) {
-      strapi.log.warn(
-        `[TradeManager] SL→BE not confirmed for ${rule.positionId} — will retry before trailing.`
-      );
-    }
+  // Close 50% (best-effort; failure doesn't block the BE move).
+  try {
+    await closeHalf(strapi, rule);
+  } catch (err: any) {
+    strapi.log.warn(`[TradeManager] Partial close failed for ${rule.positionId}: ${err.message}`);
+  }
+
+  // Move SL to breakeven (entry). Stage 1 is only set on a CONFIRMED move — if it
+  // fails, the next tick/sweep retries (see the partialDone branch).
+  const beOk = await moveStopLoss(strapi, rule, rule.entryLevel);
+  rule.trailStage = beOk ? 1 : 0;
+  if (!beOk) {
+    strapi.log.warn(
+      `[TradeManager] SL→BE not confirmed for ${rule.positionId} — will retry before trailing.`
+    );
   }
 }
 
