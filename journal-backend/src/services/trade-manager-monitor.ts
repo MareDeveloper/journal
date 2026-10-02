@@ -77,6 +77,96 @@ const tracked = new Map<string, TrackedRule>();
 const log = (strapi: any, msg: string) => strapi?.log?.info?.(`[TradeManager] ${msg}`);
 
 // ---------------------------------------------------------------
+// WS SUBSCRIPTION MANAGEMENT
+// ---------------------------------------------------------------
+// The monitor LISTENS to the tick feed, but Capital only STREAMS data for epics
+// that are SUBSCRIBED. If nothing else has the epic subscribed (e.g. auto-trade
+// is OFF and the Price Engine has no zones for it), no ticks arrive and the 1R
+// partial / breakeven NEVER fires — the monitor is effectively deaf. So we make
+// sure every tracked epic is subscribed, and release it when no longer needed.
+//
+// The subscription set is SHARED with the engines, so we ref-count only the
+// epics WE add and never unsubscribe one another consumer still needs.
+const epicSubRefCount = new Map<string, number>();
+
+function ensureEpicSubscribed(strapi: any, epic: string): void {
+  const key = normalizeEpic(epic);
+  if (!key) return;
+  const next = (epicSubRefCount.get(key) || 0) + 1;
+  epicSubRefCount.set(key, next);
+  if (next === 1) {
+    const stream = getCapitalStream();
+    if (stream && !stream.getSubscribedEpics().includes(key)) {
+      const ok = stream.subscribe(key);
+      log(strapi, `📡 Subscribed to ${key} so the monitor receives its ticks (ok=${ok}).`);
+    }
+  }
+}
+
+function releaseEpicSubscription(strapi: any, epic: string): void {
+  const key = normalizeEpic(epic);
+  if (!key) return;
+  const next = (epicSubRefCount.get(key) || 0) - 1;
+  if (next > 0) {
+    epicSubRefCount.set(key, next);
+    return;
+  }
+  epicSubRefCount.delete(key);
+
+  // SAFETY: the subscription set is shared with the engines. Never unsubscribe an
+  // epic that the Auto-Trader (or the Price Engine) still needs — otherwise we'd
+  // blind THEM. Only release epics nobody else is watching.
+  if (isEpicNeededByEngines(strapi, key)) {
+    log(strapi, `📡 Keeping ${key} subscribed — still used by an engine.`);
+    return;
+  }
+
+  const stream = getCapitalStream();
+  if (stream) {
+    stream.unsubscribe(key);
+    log(strapi, `📡 Released tick subscription for ${key} (no more tracked positions).`);
+  }
+}
+
+/**
+ * True when the Auto-Trader or the Price Engine still needs this epic's tick feed.
+ * Checked before the monitor unsubscribes, so we never steal a subscription the
+ * engines depend on.
+ */
+function isEpicNeededByEngines(strapi: any, epicKey: string): boolean {
+  try {
+    // Auto-Trader active configs.
+    const { getAutoTrader } = require('./auto-trader');
+    const at = getAutoTrader?.();
+    if (at?.getActiveConfigs) {
+      const needed = at.getActiveConfigs().some(
+        (c: any) => normalizeEpic(c?.epic) === epicKey
+      );
+      if (needed) return true;
+    }
+  } catch {
+    // If we cannot tell, be conservative: assume it may be needed.
+    return true;
+  }
+
+  try {
+    // Price Engine zones (it subscribes per epic from active zones).
+    const { getPriceEngine } = require('./price-engine');
+    const pe = getPriceEngine?.();
+    if (pe?.getActiveZoneEpics) {
+      const needed = pe.getActiveZoneEpics().some(
+        (e: string) => normalizeEpic(e) === epicKey
+      );
+      if (needed) return true;
+    }
+  } catch {
+    // best-effort
+  }
+
+  return false;
+}
+
+// ---------------------------------------------------------------
 // PERSISTENCE (survive restarts)
 // ---------------------------------------------------------------
 // `tracked` is in-memory, so before this a restart/redeploy silently dropped
@@ -167,6 +257,9 @@ export async function rehydrateTrackedPositions(strapi: any): Promise<number> {
         rule.currentStopLoss = rule.currentStopLoss ?? rule.stopLoss;
         rule.partialTpEnabled = rule.partialTpEnabled !== false;
         tracked.set(`${rule.userId}:${rule.positionId}:${rule.epic}`, rule as TrackedRule);
+        // Re-subscribe so ticks flow after a restart (the WS set is rebuilt on
+        // reconnect too, but this covers an already-connected stream).
+        if (rule.partialTpEnabled) ensureEpicSubscribed(strapi, rule.epic);
         // Remember this user so that untracking the last rule later writes an
         // EMPTY array (clearing the DB row) instead of being skipped.
         persistedUserIds.add(rule.userId);
@@ -180,6 +273,234 @@ export async function rehydrateTrackedPositions(strapi: any): Promise<number> {
     strapi.log.info(`[TradeManager] ♻️ Rehydrated ${restored} tracked position(s) after restart.`);
   }
   return restored;
+}
+
+// ---------------------------------------------------------------
+// AUTO-ADOPT OPEN POSITIONS (self-healing)
+// ---------------------------------------------------------------
+// Positions opened BEFORE tracking existed (or that a restart/crash missed) were
+// never managed. On startup — and then on a slow interval — we reconcile the
+// broker's open positions against the tracked map and start tracking anything
+// missing, using its REAL dealId/entry/SL/TP from GET /positions.
+//
+// RATE-LIMIT DISCIPLINE (Capital allows ~3 req/s):
+//   • ONE GET /positions per user per pass (goes through the shared limiter).
+//   • Runs at most once on startup + on a slow interval (default 3 min) — never
+//     per-tick.
+//   • No extra API call per position: re-anchoring is skipped for adopted
+//     positions (we use the broker's own entry/SL/TP as-is).
+const ADOPT_INTERVAL_MS = 3 * 60 * 1000;
+let adoptTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Pure guard: can this broker position be tracked for partial TP + BE?
+ * Needs a positive entry and a usable SL (entry != SL) so a 1R baseline exists.
+ * Exported for unit testing.
+ */
+export function isAdoptablePosition(pos: any): {
+  ok: boolean;
+  entry: number;
+  stopLoss: number;
+  reason: string;
+} {
+  const entry = Number(pos?.entryLevel);
+  const stopLoss = Number(pos?.stopLoss);
+  if (!Number.isFinite(entry) || entry <= 0) {
+    return { ok: false, entry, stopLoss, reason: `invalid entry (${pos?.entryLevel})` };
+  }
+  if (!Number.isFinite(stopLoss) || stopLoss <= 0) {
+    return { ok: false, entry, stopLoss, reason: `no SL (${pos?.stopLoss})` };
+  }
+  if (Math.abs(entry - stopLoss) <= 0) {
+    return { ok: false, entry, stopLoss, reason: `entry equals SL` };
+  }
+  return { ok: true, entry, stopLoss, reason: '' };
+}
+
+/**
+ * Reconcile open broker positions with the tracked map; adopt the missing ones.
+ * Best-effort and rate-limited. Returns how many positions were newly adopted.
+ */
+export async function adoptOpenPositions(strapi: any): Promise<number> {
+  if (!strapiRef) strapiRef = strapi;
+  let adopted = 0;
+
+  let users: any[] = [];
+  try {
+    users = await strapi.db.query('plugin::users-permissions.user').findMany({
+      // Only users whose engines can trade (they have a monitor/plan).
+      where: { ai_monitor_enabled: true },
+    });
+  } catch (err: any) {
+    strapi.log.warn(`[TradeManager] adopt: could not list users: ${err.message}`);
+    return 0;
+  }
+  if (!Array.isArray(users) || users.length === 0) return 0;
+
+  const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
+  const { resolveEpic } = await import('../api/agent/services/market-data.js');
+
+  for (const user of users) {
+    const userId: number = user.id;
+    const environment: 'demo' | 'real' = user.ai_trader_environment === 'real' ? 'real' : 'demo';
+
+    let openPositions: any[] = [];
+    try {
+      // Single, rate-limited list call per user.
+      openPositions = await getOpenPositions(strapi, userId, environment);
+    } catch (err: any) {
+      strapi.log.warn(`[TradeManager] adopt: could not fetch open positions for user ${userId}: ${err.message}`);
+      continue;
+    }
+
+    // Build the set of already-tracked positionIds for this user (any epic).
+    const alreadyTracked = new Set<string>();
+    for (const rule of tracked.values()) {
+      if (rule.userId === userId) alreadyTracked.add(rule.positionId);
+    }
+
+    // RECONCILE: untrack anything we're tracking that the broker no longer lists
+    // (closed by SL/TP/manually). Runs EVEN WHEN there are zero open positions, so
+    // a stale persisted rule (ghost) is cleaned up on startup instead of firing a
+    // doomed "hit 1R" against a dead dealId on the first tick.
+    const openIds = new Set(openPositions.map((p) => String(p.positionId || '')));
+    for (const rule of Array.from(tracked.values())) {
+      if (rule.userId === userId && !openIds.has(rule.positionId)) {
+        strapi.log.info(
+          `[TradeManager] 🧹 Position ${rule.positionId} (${rule.epic}) is no longer open — untracking.`
+        );
+        untrackPosition(rule.userId, rule.positionId, rule.epic);
+        alreadyTracked.delete(rule.positionId);
+      }
+    }
+
+    if (openPositions.length === 0) continue;
+
+    for (const pos of openPositions) {
+      const positionId = String(pos.positionId || '');
+      if (!positionId) continue;
+
+      // ---- SAFETY NET: already-tracked position that is ALREADY past 1R --------
+      // If the WebSocket was down when price crossed 1R, the live tick handler
+      // never fired. We compute the current price from the broker's own position
+      // data (upl / size) — NO extra API call — and take the missed action here.
+      if (alreadyTracked.has(positionId)) {
+        const rule = Array.from(tracked.values()).find(
+          (r) => r.userId === userId && r.positionId === positionId
+        );
+        if (rule && rule.partialTpEnabled && !rule.partialDone) {
+          const current = deriveCurrentPrice(pos);
+          if (current !== null && hasHitFirstTarget(rule, current)) {
+            strapi.log.warn(
+              `[TradeManager] 🩹 Safety net: ${rule.epic} ${positionId} is past 1R ` +
+              `(price ${current.toFixed(5)}) — firing the missed partial + breakeven.`
+            );
+            await firePartialAndBreakeven(strapi, rule, current);
+          }
+        }
+        continue;
+      }
+
+      // Pure guard: needs a positive entry AND a usable SL (entry != SL) so a
+      // real 1R baseline exists. Without it the rule can never fire correctly.
+      const check = isAdoptablePosition(pos);
+      if (!check.ok) {
+        strapi.log.info(`[TradeManager] adopt: skipping ${pos.epic} ${positionId} — ${check.reason}.`);
+        continue;
+      }
+      const entry = check.entry;
+      const sl = check.stopLoss;
+
+      // Resolve the short epic for tick matching (falls back to the broker epic).
+      let epic = pos.epic || pos.pair || '';
+      try {
+        const resolved = await resolveEpic(strapi, userId, pos.pair || pos.epic);
+        if (resolved) epic = resolved;
+      } catch {
+        // keep the broker epic
+      }
+
+      // Honour the governing strategy's partialTpEnabled (default ON).
+      let partialTpEnabled = true;
+      try {
+        const pairUpper = String(pos.pair || '').toUpperCase();
+        const strategies: any[] = Array.isArray(user.trading_plan?.strategies)
+          ? user.trading_plan.strategies
+          : [];
+        const governing = strategies.find((s: any) => {
+          if (!s || s.active === false) return false;
+          const pairs = Array.isArray(s.pairs) ? s.pairs : [];
+          return pairs.length === 0 ||
+            pairs.some((p: string) => String(p).toUpperCase() === pairUpper);
+        });
+        partialTpEnabled = governing ? governing.partialTpEnabled !== false : true;
+      } catch {
+        partialTpEnabled = true;
+      }
+
+      trackPosition({
+        userId,
+        environment,
+        epic,
+        positionId,
+        direction: (pos.direction === 'SELL' ? 'SELL' : 'BUY'),
+        entryLevel: entry,
+        stopLoss: sl,
+        takeProfit: Number(pos.takeProfit) || 0,
+        partialTpEnabled,
+        size: Number(pos.size) || 0,
+        partialDone: false,
+      });
+      adopted++;
+      strapi.log.info(
+        `[TradeManager] 🩹 Adopted existing position ${positionId} (${pos.pair || epic}) for partial TP + BE ` +
+        `(partialTpEnabled=${partialTpEnabled}).`
+      );
+    }
+  }
+
+  if (adopted > 0) {
+    strapi.log.info(`[TradeManager] 🩹 Adopted ${adopted} pre-existing open position(s).`);
+  }
+  return adopted;
+}
+
+/**
+ * Pure: derive the current price of a position from the broker's own data, so a
+ * missed 1R can be caught WITHOUT an extra quote call. Capital's `upl` is the
+ * unrealised P&L in account currency; price moves ~upl / size for these CFDs
+ * (verified factor 1.0 for the instruments this app trades).
+ * Returns null when it cannot be derived safely.
+ */
+export function deriveCurrentPrice(pos: any): number | null {
+  const entry = Number(pos?.entryLevel);
+  const size = Number(pos?.size);
+  const upl = Number(pos?.upl ?? pos?.pnl);
+  if (!Number.isFinite(entry) || !Number.isFinite(size) || size <= 0) return null;
+  if (!Number.isFinite(upl)) return null;
+  const dir = pos?.direction === 'SELL' ? -1 : 1;
+  const current = entry + (upl / size) * dir;
+  return Number.isFinite(current) ? current : null;
+}
+
+/** Pure: has this rule's price reached its 1R first target? */
+export function hasHitFirstTarget(rule: { direction: 'BUY' | 'SELL'; entryLevel: number; stopLoss: number }, price: number): boolean {
+  const risk = Math.abs(rule.entryLevel - rule.stopLoss);
+  if (risk <= 0) return false;
+  const firstTarget = rule.direction === 'BUY' ? rule.entryLevel + risk : rule.entryLevel - risk;
+  // Epsilon guards floating-point residue (e.g. 4170.05 + 12.89 = 4182.9400000005)
+  // so a price exactly AT the trigger fires.
+  const EPS = Math.max(1e-9, Math.abs(firstTarget) * 1e-9);
+  return rule.direction === 'BUY' ? price >= firstTarget - EPS : price <= firstTarget + EPS;
+}
+
+/** Start the periodic auto-adopt sweep (idempotent). */
+function startAdoptSweep(strapi: any): void {
+  if (adoptTimer) return;
+  adoptTimer = setInterval(() => {
+    void adoptOpenPositions(strapi);
+  }, ADOPT_INTERVAL_MS);
+  if (typeof adoptTimer.unref === 'function') adoptTimer.unref();
 }
 
 /** Module-level state so callers can toggle the monitor on/off. */
@@ -207,13 +528,21 @@ export function trackPosition(rule: TrackedRule): void {
   // (callers must pass the RE-ANCHORED SL, i.e. relative to the real fill).
   rule.currentStopLoss = rule.stopLoss;
   tracked.set(key, rule);
+  // Make sure we actually RECEIVE ticks for this epic — otherwise the monitor is
+  // deaf and the 1R partial / breakeven never fires.
+  if (rule.partialTpEnabled) {
+    ensureEpicSubscribed(strapiRef, rule.epic);
+  }
   // Persist so this survives a restart/redeploy (see rehydrateTrackedPositions).
   schedulePersist();
 }
 
 /** Remove tracking (e.g. position fully closed by broker SL/TP). */
 export function untrackPosition(userId: number, positionId: string, epic: string): void {
-  tracked.delete(`${userId}:${positionId}:${epic}`);
+  const key = `${userId}:${positionId}:${epic}`;
+  const rule = tracked.get(key);
+  tracked.delete(key);
+  if (rule?.partialTpEnabled) releaseEpicSubscription(strapiRef, rule.epic);
   persistNow();
 }
 
@@ -255,8 +584,17 @@ export function getSetupSnapshot(
  * Called by trade-sync after it processes a closed transaction.
  */
 export function untrackClosedPosition(userId: number, positionId: string, epic?: string): void {
-  if (epic) tracked.delete(`${userId}:${positionId}:${epic}`);
-  tracked.delete(`${userId}:${positionId}`);
+  const keys = [
+    epic ? `${userId}:${positionId}:${epic}` : null,
+    `${userId}:${positionId}`,
+  ].filter(Boolean) as string[];
+  for (const k of keys) {
+    const rule = tracked.get(k);
+    if (rule) {
+      tracked.delete(k);
+      if (rule.partialTpEnabled) releaseEpicSubscription(strapiRef, rule.epic);
+    }
+  }
   persistNow();
 }
 
@@ -270,6 +608,15 @@ export async function initializeTradeManager(strapi: any): Promise<void> {
   // Restore positions tracked before a restart/redeploy, so they keep being
   // managed for partial TP + breakeven instead of silently going unmanaged.
   await rehydrateTrackedPositions(strapi);
+
+  // Reconcile with the broker: adopt any open position that isn't tracked yet
+  // (e.g. opened before tracking existed, or missed by a restart). Rate-limited.
+  try {
+    await adoptOpenPositions(strapi);
+  } catch (err: any) {
+    strapi.log.warn(`[TradeManager] adopt on startup failed: ${err.message}`);
+  }
+  startAdoptSweep(strapi);
 
   const stream = getCapitalStream();
   if (!stream) {
@@ -333,26 +680,45 @@ async function processTick(strapi: any, tick: { epic: string; bid: number; ask: 
     if (rule.direction === 'SELL' && tick.bid <= firstTarget) hit = true;
     if (!hit) continue;
 
-    // Execute partial: close 50% + move SL to breakeven (entry).
-    rule.partialDone = true; // set before awaiting to avoid duplicate ticks firing
-    log(strapi, `🎯 ${rule.direction} ${rule.epic} hit 1R (${tick.bid.toFixed(5)}). Closing 50%, moving SL to BE.`);
+    await firePartialAndBreakeven(strapi, rule, tick.bid);
+  }
+}
 
-    // Close 50% (best-effort; failure doesn't block the BE move).
-    try {
-      await closeHalf(strapi, rule);
-    } catch (err: any) {
-      strapi.log.warn(`[TradeManager] Partial close failed for ${rule.positionId}: ${err.message}`);
-    }
+/**
+ * Execute the 1R action for a rule: close 50% and move SL to breakeven.
+ *
+ * Shared by the live tick handler AND the periodic safety-net sweep, so a 1R
+ * that was missed while the WebSocket was down is still acted on (the sweep
+ * computes the current price from the broker's position data).
+ *
+ * `partialDone` is set BEFORE the awaits so two near-simultaneous callers can't
+ * double-fire.
+ */
+async function firePartialAndBreakeven(strapi: any, rule: TrackedRule, priceAtHit: number): Promise<void> {
+  rule.partialDone = true; // set before awaiting to avoid duplicate ticks firing
+  log(strapi, `🎯 ${rule.direction} ${rule.epic} hit 1R (${priceAtHit.toFixed(5)}). Closing 50%, moving SL to BE.`);
 
-    // Move SL to breakeven (entry). Stage 1 is only set on a CONFIRMED move —
-    // if it fails, the next tick retries (see the partialDone branch above).
-    const beOk = await moveStopLoss(strapi, rule, rule.entryLevel);
-    rule.trailStage = beOk ? 1 : 0;
-    if (!beOk) {
-      strapi.log.warn(
-        `[TradeManager] SL→BE not confirmed for ${rule.positionId} — will retry before trailing.`
-      );
-    }
+  // Close 50% (best-effort; failure doesn't block the BE move).
+  let closeResult: 'closed' | 'skipped' | 'gone' = 'skipped';
+  try {
+    closeResult = await closeHalf(strapi, rule);
+  } catch (err: any) {
+    strapi.log.warn(`[TradeManager] Partial close failed for ${rule.positionId}: ${err.message}`);
+  }
+
+  // If the broker told us the position no longer exists, it has already been
+  // untracked — do NOT continue to the BREAKEVEN move (that would just log another
+  // not-found and waste a rate-limited call).
+  if (closeResult === 'gone') return;
+
+  // Move SL to breakeven (entry). Stage 1 is only set on a CONFIRMED move — if it
+  // fails, the next tick/sweep retries (see the partialDone branch).
+  const beOk = await moveStopLoss(strapi, rule, rule.entryLevel);
+  rule.trailStage = beOk ? 1 : 0;
+  if (!beOk) {
+    strapi.log.warn(
+      `[TradeManager] SL→BE not confirmed for ${rule.positionId} — will retry before trailing.`
+    );
   }
 }
 
@@ -366,7 +732,7 @@ async function processTick(strapi: any, tick: { epic: string; bid: number; ask: 
  * straight to SL→breakeven) when a valid partial isn't possible — e.g. a
  * minimum-sized position that can't be split any further.
  */
-async function closeHalf(strapi: any, rule: TrackedRule): Promise<void> {
+async function closeHalf(strapi: any, rule: TrackedRule): Promise<'closed' | 'skipped' | 'gone'> {
   const { closePosition, getDealingRules, adjustSizeForDealingRules } =
     await import('../api/ai-trader/services/ai-trader.js');
 
@@ -382,13 +748,49 @@ async function closeHalf(strapi: any, rule: TrackedRule): Promise<void> {
       `[TradeManager] Skipping partial close for ${rule.positionId}: half ${half} is not a valid deal size ` +
         `(min=${rules.minDealSize}, inc=${rules.increment}). Moving SL to BE only.`
     );
-    return;
+    return 'skipped';
   }
 
   const res = await closePosition(strapi, rule.userId, rule.environment, rule.positionId, adjustedSize);
-  if (res.status !== 'CLOSED') {
-    strapi.log.warn(`[TradeManager] closePosition returned ${res.status}: ${res.reason}.`);
-  }
+  if (res.status === 'CLOSED') return 'closed';
+  strapi.log.warn(`[TradeManager] closePosition returned ${res.status}: ${res.reason}.`);
+  // If the position no longer exists, stop trying and stop tracking it.
+  if (untrackIfPositionGone(strapi, rule, res.reason, res.status)) return 'gone';
+  return 'skipped';
+}
+
+/**
+ * Pure: does a Capital.com error/reason indicate the position no longer exists?
+ * (e.g. `error.not-found.dealId` — the deal was closed by SL/TP/manually.)
+ */
+export function isPositionGoneCode(reasonOrCode: string | undefined | null): boolean {
+  const s = String(reasonOrCode || '').toLowerCase();
+  return s.includes('not-found') || s.includes('not_found') || s.includes('notfound') ||
+    s.includes('error.not.found');
+}
+
+/**
+ * If the broker says the position is gone, stop tracking it (in-memory + persisted
+ * + release its subscription) and return true. Prevents the 5s retry loop from
+ * hammering a dead dealId forever.
+ *
+ * We do NOT verify with an extra GET /positions call here — the not-found code IS
+ * the authority, and we must not spend an API call in the tick path.
+ */
+function untrackIfPositionGone(
+  strapi: any,
+  rule: TrackedRule,
+  reason: string | undefined,
+  status?: string
+): boolean {
+  const gone = isPositionGoneCode(reason) || isPositionGoneCode(status);
+  if (!gone) return false;
+  strapi?.log?.warn?.(
+    `[TradeManager] Position ${rule.positionId} (${rule.epic}) no longer exists (${reason || status}) — ` +
+    `untracking and stopping retries.`
+  );
+  untrackPosition(rule.userId, rule.positionId, rule.epic);
+  return true;
 }
 
 /**
@@ -432,6 +834,9 @@ async function moveStopLoss(strapi: any, rule: TrackedRule, level: number): Prom
   const { modifyPosition } = await import('../api/ai-trader/services/ai-trader.js');
   const res = await modifyPosition(strapi, rule.userId, rule.environment, rule.positionId, { stopLoss: level });
   if (res.status !== 'MODIFIED') {
+    // If the position no longer exists, stop retrying and stop tracking it —
+    // otherwise we hammer a dead dealId forever ("error.not-found.dealId").
+    if (untrackIfPositionGone(strapi, rule, res.reason, res.status)) return false;
     // Do NOT advance state — the next tick will retry this exact level.
     strapi.log.warn(
       `[TradeManager] modifyPosition returned ${res.status}${res.reason ? `: ${res.reason}` : ''}. ` +

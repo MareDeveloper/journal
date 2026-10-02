@@ -1381,6 +1381,7 @@ export interface PluginUsersPermissionsUser
     token_version: Schema.Attribute.Integer &
       Schema.Attribute.Private &
       Schema.Attribute.DefaultTo<0>;
+    tracked_positions: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<[]>;
     trades: Schema.Attribute.Relation<'oneToMany', 'api::trade.trade'>;
     trading_plan: Schema.Attribute.JSON;
     trading_provider: Schema.Attribute.Enumeration<['None', 'Capital']> &

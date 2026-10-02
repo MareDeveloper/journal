@@ -3402,6 +3402,12 @@ requirements that are literally listed in the strategy description or the checkl
           } catch (trackErr: any) {
             this.strapi.log.warn(`[PriceEngine] ⚠️ Could not track position for partial TP: ${trackErr.message}`);
           }
+        } else if (orderResult?.status === 'ACCEPTED') {
+          // Order live but no positionId → Trade Manager cannot manage it.
+          this.strapi.log.warn(
+            `[PriceEngine] ⚠️ Trade executed but no positionId was resolved for ${zone.pair} ` +
+            `(dealRef ${orderResult.dealReference || 'n/a'}) — partial TP + BE will NOT track it.`
+          );
         }
         // ============================================
         // KRAJ TRADE MANAGER
@@ -3971,6 +3977,14 @@ requirements that are literally listed in the strategy description or the checkl
 
    * Vrati statistiku za monitoring.
    */
+  /**
+   * The epics the Price Engine is actively monitoring (from its active zones).
+   * Used by the Trade Manager before releasing a shared WS subscription.
+   */
+  getActiveZoneEpics(): string[] {
+    return Array.from(this.activeZones.keys());
+  }
+
   getStats() {
     return {
       ...this.stats,

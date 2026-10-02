@@ -2388,6 +2388,13 @@ ${checklistStr}
           } catch (trackErr: any) {
             this.strapi.log.warn(`[AutoTrader] ⚠️ Could not track position for partial TP: ${trackErr.message}`);
           }
+        } else if (result.status === 'ACCEPTED') {
+          // The order is live but we have no positionId → the Trade Manager cannot
+          // manage it (no partial TP / breakeven). Never fail silently here.
+          this.strapi.log.warn(
+            `[AutoTrader] ⚠️ Trade executed but no positionId was resolved for ${config.pair} ` +
+            `(dealRef ${result.dealReference || 'n/a'}) — partial TP + BE will NOT track it.`
+          );
         }
       } catch (err: any) {
         this.strapi.log.error(`[AutoTrader] ❌ Execution failed: ${err.message}`);
