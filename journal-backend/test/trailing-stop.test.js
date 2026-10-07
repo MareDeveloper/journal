@@ -1,10 +1,9 @@
 'use strict';
 /**
- * Unit tests for nextTrailStop() — the post-1R trailing model:
- *   at 75% of the entry→TP distance → SL to 25% of that distance (fired once).
+ * Unit tests for nextTrailStop() — the post-1R trailing model.
  *
- * Uses the real numbers from the trade that motivated the looser model:
- *   BUY entry 4170.05, SL 4157.16 (risk 12.89), TP 4194 (profit distance 23.95).
+ *   Preferred: ATR buffer behind price (price − ATR×mult for BUY).
+ *   Fallback:  no ATR → fixed step (75% of profit → SL to 25%).
  *
  * Run: npm test
  */
@@ -16,44 +15,64 @@ const { nextTrailStop } = require(
   path.join(__dirname, '..', 'dist', 'src', 'services', 'trade-manager-monitor.js')
 );
 
-const buy = { direction: 'BUY', entryLevel: 4170.05, takeProfit: 4194 };
-// 75% of 23.95 = 17.9625 → 4188.0125 ; 25% = 5.9875 → 4176.0375
+const buy = { direction: 'BUY', entryLevel: 4170.05, stopLoss: 4157.16, takeProfit: 4194 };
 
-test('BUY: does nothing at 50% of profit (the removed early step)', () => {
-  // 50% of profit = 4182.025 — previously this moved the SL and got shaken out.
+// ---------------------------------------------------------------------------
+// ATR mode (preferred)
+// ---------------------------------------------------------------------------
+
+test('BUY: SL trails at price - ATR*multiplier', () => {
+  const d = nextTrailStop({ ...buy, trailStage: 1, atr: 5, atrTrailMultiplier: 1 }, 4200);
+  assert.ok(d);
+  assert.strictEqual(d.level, 4195); // 4200 - 5*1
+  assert.strictEqual(d.nextStage, 2);
+});
+
+test('BUY: wider multiplier -> looser stop', () => {
+  const d = nextTrailStop({ ...buy, trailStage: 1, atr: 5, atrTrailMultiplier: 2 }, 4200);
+  assert.strictEqual(d.level, 4190); // 4200 - 5*2
+});
+
+test('SELL: SL trails at price + ATR*multiplier', () => {
+  const sell = { direction: 'SELL', entryLevel: 4170, stopLoss: 4185, takeProfit: 4140 };
+  const d = nextTrailStop({ ...sell, trailStage: 1, atr: 5, atrTrailMultiplier: 1 }, 4150);
+  assert.ok(d);
+  assert.strictEqual(d.level, 4155); // 4150 + 5
+});
+
+test('ATR mode keeps trailing on later ticks (does not stop at stage 2)', () => {
+  const a = nextTrailStop({ ...buy, trailStage: 2, atr: 5, atrTrailMultiplier: 1 }, 4210);
+  assert.ok(a);
+  assert.strictEqual(a.level, 4205);
+});
+
+test('ATR mode never fires before breakeven is confirmed (stage 0)', () => {
+  assert.strictEqual(nextTrailStop({ ...buy, trailStage: 0, atr: 5 }, 4200), null);
+});
+
+// ---------------------------------------------------------------------------
+// Fallback (no ATR) — previous fixed-% behaviour must be preserved
+// ---------------------------------------------------------------------------
+
+test('fallback: nothing at 50% of profit', () => {
   assert.strictEqual(nextTrailStop({ ...buy, trailStage: 1 }, 4182.03), null);
 });
 
-test('BUY: at 75% of profit → SL to 25% of profit', () => {
+test('fallback: at 75% of profit -> SL to 25% of profit', () => {
   const d = nextTrailStop({ ...buy, trailStage: 1 }, 4188.02);
   assert.ok(d);
-  assert.strictEqual(d.nextStage, 2);
   assert.ok(Math.abs(d.level - 4176.0375) < 1e-6);
 });
 
-test('BUY: fires even if price gaps straight past 75% in one tick', () => {
-  const d = nextTrailStop({ ...buy, trailStage: 1 }, 4193.5);
+test('fallback: no TP -> no trailing', () => {
+  assert.strictEqual(
+    nextTrailStop({ direction: 'BUY', entryLevel: 100, stopLoss: 99, takeProfit: 0, trailStage: 1 }, 200),
+    null
+  );
+});
+
+test('zero/invalid ATR falls back to the fixed step', () => {
+  const d = nextTrailStop({ ...buy, trailStage: 1, atr: 0 }, 4188.02);
   assert.ok(d);
   assert.ok(Math.abs(d.level - 4176.0375) < 1e-6);
-});
-
-test('BUY: never fires before breakeven is confirmed (stage 0)', () => {
-  assert.strictEqual(nextTrailStop({ ...buy, trailStage: 0 }, 4194), null);
-});
-
-test('BUY: fires at most once (stage already 2 → null)', () => {
-  assert.strictEqual(nextTrailStop({ ...buy, trailStage: 2 }, 4200), null);
-});
-
-test('SELL: mirrors the logic (75% below → SL to 25%)', () => {
-  const sell = { direction: 'SELL', entryLevel: 4170, takeProfit: 4146 }; // profit 24
-  // 75% = 4152 ; 25% = 4164
-  assert.strictEqual(nextTrailStop({ ...sell, trailStage: 1 }, 4153), null);
-  const d = nextTrailStop({ ...sell, trailStage: 1 }, 4152);
-  assert.ok(d);
-  assert.strictEqual(d.level, 4164);
-});
-
-test('missing/zero TP → no trailing', () => {
-  assert.strictEqual(nextTrailStop({ direction: 'BUY', entryLevel: 100, takeProfit: 0, trailStage: 1 }, 200), null);
 });

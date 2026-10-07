@@ -68,6 +68,19 @@ interface TrackedRule {
   currentStopLoss?: number;
   /** Throttle for the breakeven retry (ms since epoch). Internal. */
   lastBeAttemptAt?: number;
+  /**
+   * ATR(14) at entry, in price units (captured from the engine's market context).
+   * Drives the volatility-aware trailing stop: after breakeven we trail the SL at
+   * `price − ATR×multiplier` (BUY) / `price + ATR×multiplier` (SELL), so a routine
+   * retest does not clip the position. Optional — when absent, the trailing falls
+   * back to the fixed %-of-profit step.
+   */
+  atr?: number;
+  /**
+   * How far behind price the ATR trail sits (default 1.0 ATR). Internal constant
+   * for now; per-strategy tuning can be added later.
+   */
+  atrTrailMultiplier?: number;
   /** Snapshot of the setup/zone that generated this position (for setup_snapshot). */
   setupSnapshot?: any;
 }
@@ -438,6 +451,20 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
         partialTpEnabled = true;
       }
 
+      // Best-effort ATR estimate so the adopted position still gets an ATR trail.
+      let adoptedAtr: number | undefined;
+      try {
+        const { getMarketContext } = await import('../api/agent/services/market-data.js');
+        const { calculateATRFromCandles } = await import('./sl-tp-calculator.js');
+        const ctx = await getMarketContext(strapi, userId, pos.pair || epic, '15m', environment);
+        if (ctx?.candles && ctx.candles.length > 1) {
+          const a = calculateATRFromCandles(ctx.candles, 14);
+          if (Number.isFinite(a) && a > 0) adoptedAtr = a;
+        }
+      } catch {
+        adoptedAtr = undefined;
+      }
+
       trackPosition({
         userId,
         environment,
@@ -450,6 +477,7 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
         partialTpEnabled,
         size: Number(pos.size) || 0,
         partialDone: false,
+        atr: adoptedAtr,
       });
       adopted++;
       strapi.log.info(
@@ -524,6 +552,8 @@ export function trackPosition(rule: TrackedRule): void {
   const key = `${rule.userId}:${rule.positionId}:${rule.epic}`;
   rule.partialDone = false;
   rule.trailStage = 0;
+  // Default the ATR trail distance to 1.0 ATR unless a caller overrides it.
+  if (rule.atrTrailMultiplier === undefined) rule.atrTrailMultiplier = 1.0;
   // Ratchet baseline starts at the SL that is live right after the entry
   // (callers must pass the RE-ANCHORED SL, i.e. relative to the real fill).
   rule.currentStopLoss = rule.stopLoss;
@@ -890,46 +920,83 @@ async function persistStopToJournal(strapi: any, rule: TrackedRule, level: numbe
 /**
  * Pure trailing-step decision for a tracked rule.
  *
- * Returns the STOP LEVEL to move to (or null when no step applies yet), and the
- * next stage. Kept pure + exported so the trailing model is locked in by tests.
+ * MODEL (post-1R, after breakeven is confirmed):
+ *   Trail the stop at a VOLATILITY BUFFER behind price:
+ *     BUY  → SL = price − (ATR × multiplier)
+ *     SELL → SL = price + (ATR × multiplier)
+ *   The stop only ever moves in the favourable direction (ratchet).
  *
- * Model (post-1R): at 75% of the entry→TP distance → SL to 25% of that distance.
- * Fires at most once (stage advances 1 → 2).
+ * WHY ATR: a fixed %-of-profit level can sit inside the instrument's normal
+ * pullback range and clip an otherwise-good runner (exactly what happened on a
+ * real XAU/USD trade). An ATR buffer scales with the instrument's own noise, so a
+ * routine retest does not touch the stop, and it adapts per instrument.
+ *
+ * FALLBACK: when no ATR is available, keep the previous fixed step
+ * (at 75% of the entry→TP distance → SL to 25% of that distance), so behaviour
+ * never silently breaks.
+ *
+ * Returns the stop level to move to (or null when no move applies), plus the next
+ * stage. Kept pure + exported so the model is locked in by tests.
  */
 export function nextTrailStop(
-  rule: { direction: 'BUY' | 'SELL'; entryLevel: number; takeProfit: number; trailStage?: number },
+  rule: {
+    direction: 'BUY' | 'SELL';
+    entryLevel: number;
+    stopLoss: number;
+    takeProfit: number;
+    trailStage?: number;
+    atr?: number;
+    atrTrailMultiplier?: number;
+  },
   price: number
 ): { level: number; nextStage: number } | null {
   const stage = rule.trailStage ?? 0;
   if (stage < 1) return null; // breakeven not confirmed yet
 
+  const isBuy = rule.direction === 'BUY';
+
+  // ---- Preferred: ATR-based trail -------------------------------------------
+  const atr = Number(rule.atr);
+  const mult = Number(rule.atrTrailMultiplier ?? 1.0);
+  if (Number.isFinite(atr) && atr > 0 && Number.isFinite(mult) && mult > 0) {
+    const buffer = atr * mult;
+    const candidate = isBuy ? price - buffer : price + buffer;
+    return { level: candidate, nextStage: 2 };
+  }
+
+  // ---- Fallback: fixed %-of-profit step -------------------------------------
   const tp = rule.takeProfit;
   if (!tp || tp <= 0) return null;
   const profit = Math.abs(tp - rule.entryLevel);
   if (profit <= 0) return null;
-
-  const isBuy = rule.direction === 'BUY';
   const profitLevel = (pct: number) =>
     isBuy ? rule.entryLevel + profit * pct : rule.entryLevel - profit * pct;
 
   if (stage <= 1) {
     const hit75 = isBuy ? price >= profitLevel(0.75) : price <= profitLevel(0.75);
-    if (hit75) {
-      return { level: profitLevel(0.25), nextStage: 2 };
-    }
+    if (hit75) return { level: profitLevel(0.25), nextStage: 2 };
   }
   return null;
 }
 
 /**
  * Trailing stop after the 1R partial has fired.
- * See nextTrailStop() for the model.
+ * See nextTrailStop() for the model (ATR buffer, with a fixed-% fallback).
  */
 async function trailStop(strapi: any, rule: TrackedRule, tick: { bid: number }): Promise<void> {
   const decision = nextTrailStop(rule, tick.bid);
   if (!decision) return;
 
-  log(strapi, `📈 ${rule.direction} ${rule.epic} at 75% profit → SL to 25% (${decision.level.toFixed(5)}).`);
+  // moveStopLoss() enforces the ratchet (only ever tightens), so repeated calls
+  // that would move the stop backwards are cheap no-ops — this is what lets the
+  // ATR trail follow price up on every tick.
+  const usedAtr = Number.isFinite(Number(rule.atr)) && Number(rule.atr) > 0;
+  if (usedAtr) {
+    log(strapi, `📈 ${rule.direction} ${rule.epic} ATR trail → SL ${decision.level.toFixed(5)} ` +
+      `(price ${tick.bid.toFixed(5)}, ${(Number(rule.atrTrailMultiplier ?? 1)).toFixed(2)}×ATR=${(Number(rule.atr) * Number(rule.atrTrailMultiplier ?? 1)).toFixed(5)}).`);
+  } else {
+    log(strapi, `📈 ${rule.direction} ${rule.epic} at 75% profit → SL to 25% (${decision.level.toFixed(5)}).`);
+  }
   // Only advance when the broker confirms — otherwise retry next tick.
   if (await moveStopLoss(strapi, rule, decision.level)) rule.trailStage = decision.nextStage;
 }

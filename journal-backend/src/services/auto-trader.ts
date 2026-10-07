@@ -2383,6 +2383,8 @@ ${checklistStr}
               partialTpEnabled: config.partialTpEnabled !== false,
               size: result.actualSize || finalSize,
               partialDone: false,
+              // ATR(14) at entry — drives the volatility-aware trailing stop.
+              atr: atr > 0 ? atr : undefined,
               setupSnapshot: buildSetupSnapshot({
                 source: 'auto-trader',
                 reasoning: llmResult.reasoning,

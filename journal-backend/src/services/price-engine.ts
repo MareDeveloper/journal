@@ -3401,6 +3401,8 @@ requirements that are literally listed in the strategy description or the checkl
               partialTpEnabled: zone.partialTpEnabled !== false,
               size: finalSize,
               partialDone: false,
+              // ATR(14) at entry — drives the volatility-aware trailing stop.
+              atr: atr > 0 ? atr : undefined,
               // Canonical snapshot (same shape the AI Monitor writes) so the
               // post-trade review + per-trade chat get the FULL context — the
               // approving thesis, risk/balance, timeframe, contract spec and the

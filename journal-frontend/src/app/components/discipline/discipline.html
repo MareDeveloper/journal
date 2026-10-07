@@ -150,7 +150,7 @@
                         <div class="card-gates"
                              *ngIf="strategy.enforceTargetRR || (strategy.trendMode && strategy.trendMode !== 'off') || strategy.requireConfirmationCandle || strategy.avoidRangingMarket || strategy.partialTpEnabled !== false">
                             <span class="gate-badge" *ngIf="strategy.partialTpEnabled !== false"
-                                  title="At 1R the Trade Manager closes 50% and moves the stop-loss to break-even; at 75% of the target it locks in the first 25% of profit">
+                                  title="At 1R the Trade Manager closes 50% and moves the stop-loss to break-even; afterwards it trails the stop at a volatility buffer (1×ATR) behind price">
                                 <i class="fa-solid fa-arrows-split-up-and-left"></i> Partial TP + BE
                             </span>
                             <span class="gate-badge" *ngIf="strategy.enforceTargetRR" title="Rejects trades below the minimum Risk:Reward">
@@ -488,7 +488,7 @@
                         <span>Partial take-profit + break-even</span>
                     </label>
                     <p class="text-hint">
-                        When enabled (default), the Trade Manager closes 50% of the position at 1R and moves the stop-loss to break-even. Then, once price reaches 75% of the way to the target, the stop-loss is moved up to lock in 25% of the profit — giving the trade room to retest before running to the target. Disable to let the position run to the full SL/TP untouched.
+                        When enabled (default), the Trade Manager closes 50% of the position at 1R and moves the stop-loss to break-even. Thereafter it trails the stop at a volatility buffer behind price (1 × ATR, the average true range) — so a normal retest doesn't clip the trade while the stop keeps ratcheting in your favour. Disable to let the position run to the full SL/TP untouched.
                     </p>
                 </div>
 
