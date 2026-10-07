@@ -872,49 +872,64 @@ async function persistStopToJournal(strapi: any, rule: TrackedRule, level: numbe
 }
 
 /**
- * Trailing stop after the 1R partial has fired. "Profit" is the full entry→TP
- * distance. As price climbs deeper into profit we ratchet the SL up to lock in a
- * growing fraction of it:
+ * Trailing stop after the 1R partial has fired.
  *
- *   at 50% of profit → SL to 25% of profit
- *   at 75% of profit → SL to 50% of profit
+ * The 50% partial + SL→breakeven happen at 1R (see firePartialAndBreakeven). This
+ * function then ratchets the stop ONCE, once price is deep in profit:
  *
- * Each step is guarded by `trailStage` so it fires at most once and never moves the
- * SL backwards. If the price pulls back and touches the SL, the locked profit is kept.
+ *   at 75% of the entry→TP distance → SL to 25% of that distance
+ *
+ * Deliberately LOOSER than an earlier design that moved the stop to 25% at only
+ * 50% of profit: that intermediate step sat inside the normal pullback range and
+ * got shaken out of otherwise-good runners right before they continued to TP.
+ * Waiting until 75% (and stopping at 25% profit, not 50%) gives the trade room to
+ * retest without giving back the locked profit.
+ *
+ * Guarded by `trailStage` so it fires at most once and never moves the SL backwards.
  */
-async function trailStop(strapi: any, rule: TrackedRule, tick: { bid: number }): Promise<void> {
-  // Not ready to trail yet (partial/breakeven still in flight).
+/**
+ * Pure trailing-step decision for a tracked rule.
+ *
+ * Returns the STOP LEVEL to move to (or null when no step applies yet), and the
+ * next stage. Kept pure + exported so the trailing model is locked in by tests.
+ *
+ * Model (post-1R): at 75% of the entry→TP distance → SL to 25% of that distance.
+ * Fires at most once (stage advances 1 → 2).
+ */
+export function nextTrailStop(
+  rule: { direction: 'BUY' | 'SELL'; entryLevel: number; takeProfit: number; trailStage?: number },
+  price: number
+): { level: number; nextStage: number } | null {
   const stage = rule.trailStage ?? 0;
-  if (stage < 1) return;
+  if (stage < 1) return null; // breakeven not confirmed yet
 
   const tp = rule.takeProfit;
-  if (!tp || tp <= 0) return;
+  if (!tp || tp <= 0) return null;
   const profit = Math.abs(tp - rule.entryLevel);
-  if (profit <= 0) return;
+  if (profit <= 0) return null;
 
   const isBuy = rule.direction === 'BUY';
-  // Level N% into profit (positive offset from entry toward TP).
   const profitLevel = (pct: number) =>
     isBuy ? rule.entryLevel + profit * pct : rule.entryLevel - profit * pct;
 
-  // Stage 1 → 2: 50% profit → SL to 25% profit.
   if (stage <= 1) {
-    const hit = isBuy ? tick.bid >= profitLevel(0.5) : tick.bid <= profitLevel(0.5);
-    if (hit) {
-      const sl = profitLevel(0.25);
-      log(strapi, `📈 ${rule.direction} ${rule.epic} at 50% profit → SL to 25% (${sl.toFixed(5)}).`);
-      // Only advance when the broker confirms — otherwise retry next tick.
-      if (await moveStopLoss(strapi, rule, sl)) rule.trailStage = 2;
+    const hit75 = isBuy ? price >= profitLevel(0.75) : price <= profitLevel(0.75);
+    if (hit75) {
+      return { level: profitLevel(0.25), nextStage: 2 };
     }
   }
+  return null;
+}
 
-  // Stage 2 → 3: 75% profit → SL to 50% profit.
-  if (stage <= 2) {
-    const hit = isBuy ? tick.bid >= profitLevel(0.75) : tick.bid <= profitLevel(0.75);
-    if (hit) {
-      const sl = profitLevel(0.5);
-      log(strapi, `📈 ${rule.direction} ${rule.epic} at 75% profit → SL to 50% (${sl.toFixed(5)}).`);
-      if (await moveStopLoss(strapi, rule, sl)) rule.trailStage = 3;
-    }
-  }
+/**
+ * Trailing stop after the 1R partial has fired.
+ * See nextTrailStop() for the model.
+ */
+async function trailStop(strapi: any, rule: TrackedRule, tick: { bid: number }): Promise<void> {
+  const decision = nextTrailStop(rule, tick.bid);
+  if (!decision) return;
+
+  log(strapi, `📈 ${rule.direction} ${rule.epic} at 75% profit → SL to 25% (${decision.level.toFixed(5)}).`);
+  // Only advance when the broker confirms — otherwise retry next tick.
+  if (await moveStopLoss(strapi, rule, decision.level)) rule.trailStage = decision.nextStage;
 }
