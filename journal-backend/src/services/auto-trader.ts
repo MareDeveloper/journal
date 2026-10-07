@@ -22,6 +22,7 @@ import type { TrendMode } from './node-decision';
 import { isInAnyInactiveSession, resolveActiveStrategyInactiveSessions } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
+import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
 // ================================================
@@ -2146,6 +2147,10 @@ ${checklistStr}
     // 3. Izračunaj koliko lotova = željeni rizik
     // 4. Prilagodi dealing rules (minDealSize, increment)
     let finalSize: number;
+    // Captured for the setup snapshot (post-trade review context). Hoisted so the
+    // values computed inside the dealing-rules try are visible after it.
+    let dealingRulesForSnapshot: any = null;
+    let sizeMathSnapshot: any = null;
     try {
       const { resolveEpic } = await import('../api/agent/services/market-data.js');
       const epic = config.epic || await resolveEpic(this.strapi, config.userId, config.pair);
@@ -2211,6 +2216,16 @@ ${checklistStr}
       }
 
       finalSize = adjustedSize;
+
+      // Capture spec + size math for the setup snapshot.
+      dealingRulesForSnapshot = rules;
+      sizeMathSnapshot = {
+        riskAmount: Math.round(riskAmount * 100) / 100,
+        priceRisk: Number(priceRisk.toFixed(6)),
+        calculatedSize: Number(calculatedSize.toFixed(6)),
+        cappedSize,
+        finalSize,
+      };
       
       this.strapi.log.info(
         `[AutoTrader] 📐 Position size: balance=$${accountBalance.toFixed(2)}, ` +
@@ -2368,19 +2383,48 @@ ${checklistStr}
               partialTpEnabled: config.partialTpEnabled !== false,
               size: result.actualSize || finalSize,
               partialDone: false,
-              setupSnapshot: {
-                patternType: 'live_setup',
+              setupSnapshot: buildSetupSnapshot({
+                source: 'auto-trader',
+                reasoning: llmResult.reasoning,
+                confidence: llmResult.confidence,
                 strategyName: config.strategyName,
-                pair: config.pair,
-                timeframe: config.timeframe,
-                direction: llmResult.direction,
+                strategyDescription: config.strategyDescription,
                 entryPrice: trackedEntry,
                 stopLoss: trackedSl,
                 takeProfit: trackedTp,
-                confidence: llmResult.confidence,
-                rationale: llmResult.reasoning,
+                riskRewardRatio: config.riskRewardRatio,
+                size: result.actualSize || finalSize,
+                riskPercent,
+                riskAmount: Math.round(riskAmount * 100) / 100,
+                accountBalance,
+                pair: config.pair,
+                timeframe: config.timeframe,
+                direction: llmResult.direction,
+                decisionTrigger: `Auto-Trader: node accepted ${config.pair} (${config.timeframe}); LLM confirmed ${llmResult.confidence}%`,
                 signature: entrySignature,
-              },
+                entryCandles: buildEntryCandles(
+                  (marketCtx?.candles && marketCtx.candles.length > 0) ? marketCtx.candles : [],
+                  config.timeframe,
+                  undefined,
+                  40,
+                  Math.abs(entryPrice) >= 100 ? 2 : 5
+                ),
+                contractSpec: {
+                  minDealSize: dealingRulesForSnapshot?.minDealSize ?? null,
+                  increment: dealingRulesForSnapshot?.increment ?? null,
+                  pip: dealingRulesForSnapshot?.pip ?? null,
+                  pipValue: dealingRulesForSnapshot?.pipValue ?? null,
+                },
+                sizeMath: {
+                  riskAmount: Math.round(riskAmount * 100) / 100,
+                  priceRisk: Number(priceRisk.toFixed(6)),
+                  ...(sizeMathSnapshot || {}),
+                  submittedSize: result.actualSize || finalSize,
+                },
+                spreadAtEntry: typeof (marketCtx as any)?.price?.spread === 'number'
+                  ? (marketCtx as any).price.spread
+                  : undefined,
+              }),
             });
             this.strapi.log.info(
               `[AutoTrader] 🎯 Tracked position ${result.positionId} for partial TP + BE (partialTpEnabled=${config.partialTpEnabled !== false})`

@@ -218,16 +218,54 @@ function buildApprovingThesisSection(trade: any): string {
   add('Confidence at approval', snapshot.confidence, '%');
   add('Decision trigger', snapshot.decisionTrigger);
   add('Strategy', snapshot.strategy);
+  if (snapshot.strategyDescription) {
+    lines.push(`- **Strategy description:** ${snapshot.strategyDescription}`);
+  }
   add('Entry zone', snapshot.entryZone);
   add('Planned Risk:Reward', snapshot.riskReward, snapshot.riskReward ? ' (1:N)' : '');
   add('Risk at approval', snapshot.riskPercent, snapshot.riskPercent ? '% of balance' : '');
+  add('Account balance at entry', snapshot.accountBalance, snapshot.accountBalance != null ? ' (USD)' : '');
+  add('Risk amount at entry', snapshot.riskAmount, snapshot.riskAmount != null ? ' (USD)' : '');
+  add('Position size at entry', snapshot.size);
+  if (snapshot.spreadAtEntry != null) add('Spread at entry', snapshot.spreadAtEntry);
+  add('Timeframe', snapshot.timeframe);
   add('Model', snapshot.model);
+
+  // Contract specification — lets the AI verify the sizing math (point/pip value,
+  // min deal size, increment) instead of guessing.
+  if (snapshot.contractSpec && typeof snapshot.contractSpec === 'object') {
+    const cs = snapshot.contractSpec;
+    const parts = Object.entries(cs)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]) => `${k}=${v}`);
+    if (parts.length) lines.push(`- **Contract spec:** ${parts.join(', ')}`);
+  }
+
+  // Calculated vs submitted size — surfaces rounding / point-value mismatches.
+  if (snapshot.sizeMath && typeof snapshot.sizeMath === 'object') {
+    const sm = snapshot.sizeMath;
+    const parts = Object.entries(sm)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]) => `${k}=${v}`);
+    if (parts.length) lines.push(`- **Size math:** ${parts.join(', ')}`);
+  }
 
   // Market context (ATR / trend / regime ...) — printed compactly when present.
   if (snapshot.marketContext && typeof snapshot.marketContext === 'object') {
     for (const [k, v] of Object.entries(snapshot.marketContext)) {
       if (v === null || v === undefined || v === '') continue;
       lines.push(`- **Context — ${k}:** ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    }
+  }
+
+  // The entry candle window AT THE TRADE'S OWN TIMEFRAME — lets the AI verify the
+  // entry rule (rejection/confirmation candle in zone) and whether the stop was
+  // structurally placed. Rendered as a compact OHLC table.
+  const ec = snapshot.entryCandles;
+  if (ec && Array.isArray(ec.bars) && ec.bars.length > 0) {
+    lines.push(`- **Entry candles (${ec.timeframe || 'n/a'}${ec.resolution ? `, ${ec.resolution}` : ''}, last ${ec.bars.length}, oldest→newest):**`);
+    for (const b of ec.bars) {
+      lines.push(`    O=${b.o} H=${b.h} L=${b.l} C=${b.c}${b.v != null ? ` V=${b.v}` : ''}`);
     }
   }
 

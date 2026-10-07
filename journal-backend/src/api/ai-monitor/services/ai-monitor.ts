@@ -11,7 +11,7 @@ import { isInAnyInactiveSession, normalizeInactiveSessions } from '../../../serv
 import { buildSystemPrompt, buildUserPrompt, formatMarketContext, formatTradingPlanForPrompt } from '../../agent/services/prompts';
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { getMonitorSettings } from '../controllers/ai-monitor';
-import { buildSetupSnapshot } from '../../../services/setup-snapshot';
+import { buildSetupSnapshot, buildEntryCandles } from '../../../services/setup-snapshot';
 
 /**
  * Convert a timeframe string to minutes
@@ -412,6 +412,19 @@ function scheduleAutoExecute(
             direction,
             decisionTrigger: `AI Monitor alert #${alertId} (${alert.type || 'Market Analysis'}) auto-executed after ${AUTO_EXECUTE_DELAY_MS / 1000}s with no user response`,
             signature: entrySignature,
+            entryCandles: buildEntryCandles(
+              entryCandles,
+              alert.timeframe || '15m',
+              undefined,
+              40,
+              Math.abs(entryPrice) >= 100 ? 2 : 5
+            ),
+            sizeMath: {
+              accountBalance: Math.round(accountBalance * 100) / 100,
+              riskPercent,
+              riskAmount: Math.round(accountBalance * (riskPercent / 100) * 100) / 100,
+              submittedSize: size,
+            },
             extra: { alertId },
           });
 

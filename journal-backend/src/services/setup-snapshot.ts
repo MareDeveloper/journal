@@ -58,6 +58,19 @@ export interface SetupSnapshotInput {
    * trade carried a snapshot).
    */
   signature?: Record<string, unknown> | null;
+  /**
+   * The candle window the engine decided on, AT THE TRADE'S OWN TIMEFRAME
+   * (e.g. 4H candles for a 4H strategy). Never a fixed 15m. Lets the review AI
+   * verify the entry rule (rejection/confirmation candle in zone) and whether the
+   * stop was structurally placed. Bounded + rounded before storage.
+   */
+  entryCandles?: Record<string, unknown> | null;
+  /** Broker contract specification (lets the AI verify the sizing math). */
+  contractSpec?: Record<string, unknown> | null;
+  /** Calculated vs submitted position size (exposes rounding / point-value bugs). */
+  sizeMath?: Record<string, unknown> | null;
+  /** Spread at entry (helps explain P&L vs theoretical gaps). */
+  spreadAtEntry?: number | null;
   /** Free-form extras (pattern ids, matched conditions, ...). */
   extra?: Record<string, unknown> | null;
 }
@@ -104,6 +117,21 @@ export function buildSetupSnapshot(input: SetupSnapshotInput): Record<string, un
   put('riskAmount', input.riskAmount);
   put('accountBalance', input.accountBalance);
 
+  // Contract spec + size math + spread — let the review AI verify the sizing and
+  // explain P&L/slippage gaps instead of inferring from the summary numbers.
+  if (input.contractSpec && Object.keys(input.contractSpec).length > 0) {
+    put('contractSpec', input.contractSpec);
+  }
+  if (input.sizeMath && Object.keys(input.sizeMath).length > 0) {
+    put('sizeMath', input.sizeMath);
+  }
+  put('spreadAtEntry', input.spreadAtEntry);
+
+  // The entry candle window AT THE TRADE'S TIMEFRAME (bounded + rounded).
+  if (input.entryCandles && Array.isArray((input.entryCandles as any).bars) && (input.entryCandles as any).bars.length > 0) {
+    put('entryCandles', input.entryCandles);
+  }
+
   // The setup signature (the math rules and the loss memory match against).
   if (input.signature && Object.keys(input.signature).length > 0) {
     put('signature', input.signature);
@@ -124,6 +152,60 @@ export function buildSetupSnapshot(input: SetupSnapshotInput): Record<string, un
   if (!snapshot.source && !snapshot.reasoning) return null;
 
   return snapshot;
+}
+
+/**
+ * Build the entry-context candle window for the snapshot.
+ *
+ * IMPORTANT: the candles MUST be from the trade's OWN timeframe (the window the
+ * engine actually decided on), never a fixed one. Callers pass the market-context
+ * `candles` (already at `timeframe`) plus the timeframe label — this only bounds
+ * the count and rounds prices so the stored JSON stays small and readable.
+ *
+ * @param candles  oldest→newest bars: { open, high, low, close, volume? }
+ * @param timeframe human label, e.g. '15m' | '1H' | '4H' | '1D'
+ * @param maxBars  keep at most this many (newest) bars
+ * @param precision price decimals (from the instrument); default 5
+ */
+export function buildEntryCandles(
+  candles: any[],
+  timeframe: string,
+  resolution?: string,
+  maxBars = 40,
+  precision = 5
+): Record<string, unknown> | null {
+  if (!Array.isArray(candles) || candles.length === 0) return null;
+
+  const round = (n: any) => {
+    const v = Number(n);
+    return Number.isFinite(v) ? Number(v.toFixed(precision)) : null;
+  };
+
+  const window = candles.slice(-maxBars);
+  const bars = window
+    .map((c: any) => {
+      const o = round(c?.open ?? c?.o);
+      const h = round(c?.high ?? c?.h);
+      const l = round(c?.low ?? c?.l);
+      const cl = round(c?.close ?? c?.c);
+      if (o === null || h === null || l === null || cl === null) return null;
+      const bar: Record<string, unknown> = { o, h, l, c: cl };
+      const t = c?.time ?? c?.t ?? c?.timestamp ?? c?.date;
+      if (t !== undefined && t !== null) bar.t = t;
+      const v = Number(c?.volume ?? c?.v);
+      if (Number.isFinite(v) && v > 0) bar.v = v;
+      return bar;
+    })
+    .filter(Boolean);
+
+  if (bars.length === 0) return null;
+
+  return {
+    timeframe,
+    resolution: resolution || undefined,
+    count: bars.length,
+    bars,
+  };
 }
 
 /**

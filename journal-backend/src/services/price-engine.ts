@@ -33,6 +33,7 @@ import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
 import { isInAnyInactiveSession, resolveActiveStrategyInactiveSessions } from './trading-sessions';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
+import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 
 /**
  * Normalize a Capital.com epic for lookup. Zones are stored under a short/resolved
@@ -3213,6 +3214,24 @@ requirements that are literally listed in the strategy description or the checkl
     }
     const actualRiskAmount = finalSize * priceRisk;
 
+    // ---- Context captured for the post-trade AI review -------------------------
+    // Price decimals for this instrument (so stored candles read cleanly).
+    const zonePricePrecision = Math.abs(entryPrice) >= 100 ? 2 : 5;
+    // Broker contract spec (best-effort; a failure must never block the trade).
+    let contractSpecForSnapshot: Record<string, unknown> | null = null;
+    try {
+      const { getDealingRules } = await import('../api/ai-trader/services/ai-trader.js');
+      const dr = await getDealingRules(this.strapi, zone.userId, zone.environment, zone.epic);
+      contractSpecForSnapshot = {
+        minDealSize: dr.minDealSize,
+        increment: dr.increment,
+        pip: dr.pip,
+        pipValue: dr.pipValue,
+      };
+    } catch {
+      contractSpecForSnapshot = null;
+    }
+
     // ============================================
     // 2. Kreiraj "pending review" alert u bazi
     // ============================================
@@ -3382,19 +3401,51 @@ requirements that are literally listed in the strategy description or the checkl
               partialTpEnabled: zone.partialTpEnabled !== false,
               size: finalSize,
               partialDone: false,
-              setupSnapshot: {
-                patternType: 'live_setup',
+              // Canonical snapshot (same shape the AI Monitor writes) so the
+              // post-trade review + per-trade chat get the FULL context — the
+              // approving thesis, risk/balance, timeframe, contract spec and the
+              // entry candles at the trade's OWN timeframe.
+              setupSnapshot: buildSetupSnapshot({
+                source: 'price-engine',
+                reasoning: llmResult.reasoning,
+                confidence: llmResult.confidence,
                 strategyName: zone.strategyName,
-                pair: zone.pair,
-                timeframe: zone.timeframe,
-                direction,
+                entryZone: zone.entryZoneMin != null && zone.entryZoneMax != null
+                  ? `${zone.entryZoneMin}-${zone.entryZoneMax}`
+                  : null,
                 entryPrice: trackedEntry,
                 stopLoss: trackedSl,
                 takeProfit: trackedTp,
-                confidence: llmResult.confidence,
-                rationale: llmResult.reasoning,
+                riskRewardRatio: rrMultiplier,
+                size: finalSize,
+                riskPercent,
+                riskAmount: Math.round(actualRiskAmount * 100) / 100,
+                accountBalance,
+                pair: zone.pair,
+                timeframe: zone.timeframe,
+                direction,
+                decisionTrigger: `Price Engine: candle closed in zone ${zone.pair} (${zone.timeframe})`,
                 signature: entrySignature,
-              },
+                entryCandles: buildEntryCandles(
+                  (llmResult.candles && llmResult.candles.length > 0) ? llmResult.candles : (llmResult.marketCtx?.candles || []),
+                  zone.timeframe as string,
+                  undefined,
+                  40,
+                  zonePricePrecision
+                ),
+                contractSpec: contractSpecForSnapshot,
+                sizeMath: {
+                  riskAmount: Math.round(riskAmount * 100) / 100,
+                  priceRisk: Number(priceRisk.toFixed(6)),
+                  rawSize,
+                  cappedSize,
+                  finalSize,
+                  actualRiskAmount: Math.round(actualRiskAmount * 100) / 100,
+                },
+                spreadAtEntry: typeof (llmResult.marketCtx as any)?.price?.spread === 'number'
+                  ? (llmResult.marketCtx as any).price.spread
+                  : undefined,
+              }),
             });
             this.strapi.log.info(
               `[PriceEngine] 🎯 Tracked position ${orderResult.positionId} for partial TP + BE (partialTpEnabled=${zone.partialTpEnabled !== false})`
