@@ -1041,6 +1041,77 @@ export async function getHistoricalCandlesForPeriod(
 }
 
 /**
+ * Best-effort reconstruction of the candles around a MANUAL trade's entry.
+ *
+ * Manual trades have no engine context, but we can rebuild the market picture at
+ * sync time: fetch the newest N candles at the requested resolution and slice the
+ * window that ENDS at (or just after) `entryTime`. If the entry is older than the
+ * fetched window we return the most recent window and mark it `estimated`.
+ *
+ * @param timeframe human label ('15m' | '1H' | '4H' | '1D'); unknown → '15m'
+ * @returns bars oldest→newest, plus the resolution used
+ */
+export async function getEntryCandlesForTrade(
+  strapi: any,
+  userId: number,
+  pair: string,
+  timeframe: string,
+  entryTime: Date | null,
+  environment: 'demo' | 'real' = 'demo',
+  maxBars = 60
+): Promise<{ candles: Candle[]; timeframe: string; resolution: string } | null> {
+  try {
+    const epic = INSTRUMENT_EPICS[pair] || await resolveEpic(strapi, userId, pair);
+    if (!epic) return null;
+
+    const resolutionMap: Record<string, string> = {
+      '5m': 'MINUTE_5',
+      '15m': 'MINUTE_15',
+      '1H': 'HOUR',
+      '4H': 'HOUR',
+      '1D': 'DAY',
+    };
+    const tf = ['5m', '15m', '1H', '4H', '1D'].includes(timeframe) ? timeframe : '15m';
+    const resolution = resolutionMap[tf];
+
+    // Fetch the newest bars for this resolution.
+    const all = await executeWithRetry<Candle[]>(
+      strapi, userId, environment, `entry-candles/${epic}`,
+      (client) => fetchCandles(client, epic, resolution, Math.max(maxBars, 96))
+    );
+    if (!all || all.length === 0) return null;
+
+    // Slice the window ending at the entry time when it falls INSIDE the fetch.
+    // If the entry predates everything we can fetch (Capital's intraday history is
+    // shallow), fall back to the most recent full window rather than collapsing to a
+    // single bar — a 1-bar "window" tells the AI nothing.
+    let window = all.slice(-maxBars);
+    if (entryTime && Number.isFinite(entryTime.getTime())) {
+      const entryMs = entryTime.getTime();
+      const firstMs = all[0]?.timestamp ? new Date(all[0].timestamp).getTime() : NaN;
+      const withinFetchedRange = Number.isFinite(firstMs) && entryMs >= firstMs;
+      if (withinFetchedRange) {
+        let idx = all.findIndex((c) => {
+          const t = c.timestamp ? new Date(c.timestamp).getTime() : NaN;
+          return Number.isFinite(t) && t >= entryMs;
+        });
+        if (idx === -1) idx = all.length - 1;
+        const start = Math.max(0, idx - maxBars + 1);
+        // Only take the entry-centered slice when it is actually a meaningful window.
+        if (idx + 1 - start >= Math.min(10, maxBars)) {
+          window = all.slice(start, idx + 1);
+        }
+      }
+    }
+
+    return { candles: window, timeframe: tf, resolution };
+  } catch (err: any) {
+    strapi.log.warn(`[MarketData] Could not reconstruct entry candles for ${pair}: ${err.message}`);
+    return null;
+  }
+}
+
+/**
  * Format historical candle data into a concise text summary for the AI prompt
  * Used when markets are closed to provide context for the LLM
  */

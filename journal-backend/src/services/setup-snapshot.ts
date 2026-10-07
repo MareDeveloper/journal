@@ -16,7 +16,7 @@
  */
 
 /** Which engine approved and opened the position. */
-export type SetupSource = 'ai-monitor' | 'auto-trader' | 'price-engine';
+export type SetupSource = 'ai-monitor' | 'auto-trader' | 'price-engine' | 'manual';
 
 export interface SetupSnapshotInput {
   source: SetupSource;
@@ -209,6 +209,101 @@ export function buildEntryCandles(
 }
 
 /**
+ * Build a setup snapshot for a MANUALLY opened trade (no engine context).
+ *
+ * A hand-opened trade has no approving thesis, but we can still give the review AI
+ * real market context by reconstructing it at sync time:
+ *   - contract spec from the broker (sizing verification),
+ *   - the current account balance (approximate — labelled as such),
+ *   - the entry candle window AT THE TRADE'S TIMEFRAME, reconstructed around the
+ *     entry time from historical candles.
+ *
+ * Everything is best-effort: a failure in any part must never block the trade.
+ */
+export async function buildManualTradeSnapshot(
+  strapi: any,
+  input: {
+    userId: number;
+    environment: 'demo' | 'real';
+    pair: string;
+    direction?: string | null;
+    entryPrice?: number | null;
+    stopLoss?: number | null;
+    takeProfit?: number | null;
+    size?: number | null;
+    entryTime?: Date | null;
+    timeframe?: string;
+  }
+): Promise<Record<string, unknown> | null> {
+  const timeframe = input.timeframe || '15m';
+
+  let accountBalance: number | null = null;
+  let currency = 'USD';
+  try {
+    const { getAccountInfo } = await import('../api/ai-trader/services/ai-trader.js');
+    const info = await getAccountInfo(strapi, input.userId, input.environment);
+    accountBalance = info.balance ?? null;
+    currency = info.currency || 'USD';
+  } catch {
+    accountBalance = null;
+  }
+
+  let contractSpec: Record<string, unknown> | null = null;
+  try {
+    const { resolveEpic } = await import('../api/agent/services/market-data.js');
+    const { getDealingRules } = await import('../api/ai-trader/services/ai-trader.js');
+    const epic = (await resolveEpic(strapi, input.userId, input.pair)) || input.pair;
+    const dr = await getDealingRules(strapi, input.userId, input.environment, epic);
+    contractSpec = {
+      minDealSize: dr.minDealSize,
+      increment: dr.increment,
+      pip: dr.pip,
+      pipValue: dr.pipValue,
+    };
+  } catch {
+    contractSpec = null;
+  }
+
+  let entryCandles: Record<string, unknown> | null = null;
+  try {
+    const { getEntryCandlesForTrade } = await import('../api/agent/services/market-data.js');
+    const res = await getEntryCandlesForTrade(
+      strapi, input.userId, input.pair, timeframe, input.entryTime || null, input.environment, 40
+    );
+    if (res && res.candles.length > 0) {
+      const precision = Math.abs(Number(input.entryPrice) || 0) >= 100 ? 2 : 5;
+      entryCandles = buildEntryCandles(res.candles, res.timeframe, res.resolution, 40, precision);
+    }
+  } catch {
+    entryCandles = null;
+  }
+
+  const snapshot = buildSetupSnapshot({
+    source: 'manual',
+    reasoning: 'No approving thesis was recorded — this position was opened by hand on the broker, not by an engine.',
+    entryPrice: input.entryPrice ?? null,
+    stopLoss: input.stopLoss ?? null,
+    takeProfit: input.takeProfit ?? null,
+    size: input.size ?? null,
+    accountBalance,
+    pair: input.pair,
+    timeframe,
+    direction: input.direction ?? null,
+    decisionTrigger: 'Manual entry (detected by trade sync)',
+    contractSpec,
+    entryCandles,
+    extra: {
+      // Make the approximate nature explicit so the AI does not treat the balance
+      // as a precise at-entry figure (it is read at sync/close time).
+      balanceIsApproximate: true,
+      currency,
+    },
+  });
+
+  return snapshot;
+}
+
+/**
  * Human-readable description of who approved a trade, for UI provenance
  * (e.g. "AI Monitor (78% confidence)").
  */
@@ -222,7 +317,9 @@ export function describeSetupSource(snapshot: any): string {
         ? 'Auto-Trader'
         : snapshot.source === 'price-engine'
           ? 'Price Engine'
-          : 'Unknown';
+          : snapshot.source === 'manual'
+            ? 'Manual (opened by the trader)'
+            : 'Unknown';
 
   const confidence =
     typeof snapshot.confidence === 'number' && Number.isFinite(snapshot.confidence)

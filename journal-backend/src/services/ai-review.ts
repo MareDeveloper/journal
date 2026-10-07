@@ -212,7 +212,9 @@ function buildApprovingThesisSection(trade: any): string {
         ? 'Auto-Trader'
         : snapshot.source === 'price-engine'
           ? 'Price Engine'
-          : 'an automated engine';
+          : snapshot.source === 'manual'
+            ? 'Manual (the trader opened this by hand)'
+            : 'an automated engine';
 
   lines.push(`- **Approved by:** ${sourceLabel}`);
   add('Confidence at approval', snapshot.confidence, '%');

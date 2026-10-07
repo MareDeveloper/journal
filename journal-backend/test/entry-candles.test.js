@@ -46,3 +46,27 @@ test('accepts shorthand o/h/l/c field names too', () => {
   const ec = buildEntryCandles([{ o: 1.1, h: 2.2, l: 0.9, c: 1.8 }], '1D', 'DAY', 40, 5);
   assert.deepStrictEqual(ec.bars[0], { o: 1.1, h: 2.2, l: 0.9, c: 1.8 });
 });
+
+test('describeSetupSource labels a manual trade', () => {
+  const { describeSetupSource } = require(
+    path.join(__dirname, '..', 'dist', 'src', 'services', 'setup-snapshot.js')
+  );
+  assert.match(describeSetupSource({ source: 'manual' }), /Manual/);
+});
+
+test('buildSetupSnapshot keeps a snapshot when only the source is present', () => {
+  const { buildSetupSnapshot } = require(
+    path.join(__dirname, '..', 'dist', 'src', 'services', 'setup-snapshot.js')
+  );
+  // A manual snapshot carries `source`, so it is kept (the AI can still see the
+  // provenance even without a thesis).
+  const snap = buildSetupSnapshot({ source: 'manual', reasoning: '' });
+  assert.ok(snap && snap.source === 'manual');
+});
+
+test('buildSetupSnapshot returns null when there is neither source nor reasoning', () => {
+  const { buildSetupSnapshot } = require(
+    path.join(__dirname, '..', 'dist', 'src', 'services', 'setup-snapshot.js')
+  );
+  assert.strictEqual(buildSetupSnapshot({ reasoning: '' }), null);
+});
