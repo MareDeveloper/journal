@@ -65,6 +65,53 @@ async function isUserAllowedAutoExecute(strapi: any, userId: number): Promise<bo
 }
 
 /**
+ * Daily auto-trade limit for a user (Trading Settings → `ai_trader_max_daily_trades`).
+ *
+ * MIRRORS price-engine.hasReachedDailyTradeLimit() and auto-trader.getUserTodayTradeCount()
+ * so ALL auto-execution paths share ONE daily budget. Without this the AI Monitor
+ * auto-executed on top of the Price Engine / Auto-Trader and blew past the limit
+ * (e.g. 7 trades when the user set 5) — because the AI Monitor alerts never counted
+ * toward the limit (they were not marked `isAutoExecuted`), and this path never
+ * checked the limit at all.
+ *
+ * Counts every auto-executed alert since local midnight with status `executed` or
+ * `pending_review` (the latter reserves a slot while a trade is mid-flight).
+ * A limit that is unset / <= 0 means "no limit". Fails OPEN on DB errors so a
+ * transient query failure can never silently halt trading.
+ *
+ * Exported for tests (see test/daily-trade-limit.test.js).
+ */
+export async function hasReachedDailyTradeLimit(strapi: any, userId: number): Promise<{ reached: boolean; count: number; limit: number }> {
+  try {
+    const user = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userId },
+    });
+    const limit = typeof user?.ai_trader_max_daily_trades === 'number' ? user.ai_trader_max_daily_trades : 0;
+    if (!limit || limit <= 0) return { reached: false, count: 0, limit: 0 };
+
+    const now = new Date();
+    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+
+    const count = await strapi.db.query('api::ai-monitor.ai-monitor').count({
+      where: {
+        user: userId,
+        isAutoExecuted: true,
+        publishedAt: { $gte: startOfDay.toISOString() },
+        $or: [
+          { status: 'executed' },
+          { status: 'pending_review' },
+        ],
+      },
+    });
+
+    return { reached: count >= limit, count, limit };
+  } catch (err: any) {
+    strapi.log.warn(`[AI Monitor] Failed to check daily trade limit for user ${userId}: ${err.message}`);
+    return { reached: false, count: 0, limit: 0 }; // fail open — never block on a DB hiccup
+  }
+}
+
+/**
  * For users who are allowed (via the owner's ai_monitor_auto_execute_users list),
  * schedule an auto-execution of a trade alert if the user does not respond within 1 minute.
  */
@@ -161,12 +208,36 @@ function scheduleAutoExecute(
         strapi.log.warn(`[AI Monitor] Trading-session gate skipped: ${gateErr?.message}`);
       }
 
+      // Daily auto-trade limit — SHARED with Price Engine / Auto-Trader (one budget
+      // per user, per day). Without this the AI Monitor auto-executed on top of the
+      // PE/Auto-Trader and exceeded the configured limit. If the budget is spent we
+      // leave the alert pending_review (publishedAt refreshed) so the user can still
+      // execute it MANUALLY — the limit only governs AUTOMATIC execution.
+      try {
+        const limitCheck = await hasReachedDailyTradeLimit(strapi, userId);
+        if (limitCheck.reached) {
+          strapi.log.warn(
+            `[AI Monitor] ⏸️ Auto-execute SKIPPED for alert #${alertId} (${pair}): ` +
+            `daily limit reached (${limitCheck.count}/${limitCheck.limit}). Alert left pending for manual review.`
+          );
+          await strapi.db.query('api::ai-monitor.ai-monitor').update({
+            where: { id: alertId },
+            data: { status: 'pending_review', publishedAt: new Date() },
+          });
+          return;
+        }
+      } catch (limitErr: any) {
+        // hasReachedDailyTradeLimit already fails open — this is belt-and-braces.
+        strapi.log.warn(`[AI Monitor] Daily-limit check skipped: ${limitErr?.message}`);
+      }
+
       strapi.log.info(`[AI Monitor] 🚀 Auto-executing trade for alert #${alertId}: ${direction} ${pair}`);
 
-      // 2. Mark the alert as executed
+      // 2. Mark the alert as executed. `isAutoExecuted: true` is what makes this
+      //    auto-trade count toward the shared daily limit (the counter keys on it).
       await strapi.db.query('api::ai-monitor.ai-monitor').update({
         where: { id: alertId },
-        data: { status: 'executed' },
+        data: { status: 'executed', isAutoExecuted: true, executedAt: new Date() },
       });
 
       // 3. Fetch user's trading environment & risk settings
@@ -240,10 +311,11 @@ function scheduleAutoExecute(
 
       if (!entryPrice || entryPrice <= 0) {
         strapi.log.warn(`[AI Monitor] Auto-execute: Could not determine entry price for ${pair}, aborting.`);
-        // Update publishedAt to prevent the recovery loop from picking this up again
+        // Update publishedAt to prevent the recovery loop from picking this up again.
+        // Also release the daily-limit slot — no trade was executed.
         await strapi.db.query('api::ai-monitor.ai-monitor').update({
           where: { id: alertId },
-          data: { status: 'pending_review', publishedAt: new Date() },
+          data: { status: 'pending_review', publishedAt: new Date(), isAutoExecuted: false },
         });
         return;
       }
@@ -326,7 +398,7 @@ function scheduleAutoExecute(
           );
           await strapi.db.query('api::ai-monitor.ai-monitor').update({
             where: { id: alertId },
-            data: { status: 'pending_review', publishedAt: new Date() },
+            data: { status: 'pending_review', publishedAt: new Date(), isAutoExecuted: false },
           });
           return;
         }
@@ -337,7 +409,7 @@ function scheduleAutoExecute(
         );
         await strapi.db.query('api::ai-monitor.ai-monitor').update({
           where: { id: alertId },
-          data: { status: 'pending_review', publishedAt: new Date() },
+          data: { status: 'pending_review', publishedAt: new Date(), isAutoExecuted: false },
         });
         return;
       }
@@ -569,10 +641,11 @@ function scheduleAutoExecute(
         );
         // Revert alert status back to pending_review.
         // Update publishedAt to prevent the recovery loop from re-scheduling this alert
-        // on every subsequent cron cycle.
+        // on every subsequent cron cycle. Release the daily-limit slot too — the trade
+        // did not execute, so it must not consume one of the day's auto-trade slots.
         await strapi.db.query('api::ai-monitor.ai-monitor').update({
           where: { id: alertId },
-          data: { status: 'pending_review', publishedAt: new Date() },
+          data: { status: 'pending_review', publishedAt: new Date(), isAutoExecuted: false },
         });
       }
     } catch (err: any) {
