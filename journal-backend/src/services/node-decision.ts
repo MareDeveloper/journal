@@ -318,15 +318,24 @@ function assessMarketRegime(
 
   const trend = (ctx?.trend || '').toLowerCase();
 
+  // Pragovi EMA separacije (u % cene).
+  // `trending` = EMA dovoljno razdvojene za čitanje trenda. Ranije 0.25% je bilo
+  // previsoko — na 5m (i za kripto) EMA20/50 su često razdvojene < 0.25% i u
+  // pravom trendu, pa je gate sve svodio na `unknown` i blokirao trejdove.
+  // 0.12% je realniji prag (i dalje zahteva jasnu separaciju, ali ne traži
+  // ekstrem). `flat` prag je ispod njega da ne postoji mrtva zona.
+  const TRENDING_EMA_SEP_PCT = 0.12;
+  const FLAT_EMA_SEP_PCT = 0.08;
+
   // Jasno trending: EMA dobro razdvojene i bez izraženog whipsaw-a.
-  if (emaSepPct !== null && emaSepPct >= 0.25 && (chopRatio === null || chopRatio < 0.55)) {
+  if (emaSepPct !== null && emaSepPct >= TRENDING_EMA_SEP_PCT && (chopRatio === null || chopRatio < 0.55)) {
     return {
       regime: 'trending',
       reason: `EMA20/50 separated ${emaSepPct.toFixed(3)}% of price, no whipsaw`,
     };
   }
 
-  const flatEma = emaSepPct !== null && emaSepPct < 0.10;
+  const flatEma = emaSepPct !== null && emaSepPct < FLAT_EMA_SEP_PCT;
   const choppy =
     chopRatio !== null && chopRatio >= 0.55 && (emaSepPct === null || emaSepPct < 0.22);
   const neutralFlat = trend === 'neutral' && (emaSepPct === null || emaSepPct < 0.15);
@@ -339,7 +348,9 @@ function assessMarketRegime(
     return { regime: 'ranging', reason: bits.join(', ') || 'flat/choppy context' };
   }
 
-  return { regime: 'unknown', reason: 'insufficient/neutral context' };
+  // Nije potvrđeno ni trending ni ranging (EMA separacija između pragova, bez
+  // whipsaw-a) — tretira se kao 'unknown', što gate NE odbija (vidi ispod).
+  return { regime: 'unknown', reason: `inconclusive EMA separation ${emaSepPct === null ? 'n/a' : emaSepPct.toFixed(3) + '%'}` };
 }
 
 // ================================================
@@ -514,16 +525,23 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   }
 
   // 7. Avoid ranging/choppy market — per-strategy opt-in.
-  //    FAIL-CLOSED: only an explicitly TRENDING regime passes. 'ranging' is rejected as
-  //    expected, and 'unknown' is rejected as well (missing EMA/candle context or an
-  //    inconclusive separation) — a range-averse strategy must not trade blind, and
-  //    silence must never be read as "trending".
+  //    REJECT only a CONFIRMED ranging/choppy regime; 'unknown' (inconclusive
+  //    EMA separation) passes (fail-open). See the gate block below.
+  // ================================================
+  // GATE: avoidRangingMarket (per-strategy opt-in)
+  // ================================================
+  //    REJECT only a CONFIRMED ranging/choppy regime. An 'unknown' regime
+  //    (inconclusive EMA separation, no whipsaw) is NOT ranging — it is simply
+  //    unproven either way. Reading 'unknown' as ranging made this gate reject
+  //    almost every entry (esp. on 5m and for crypto, where EMA20/50 separation
+  //    is naturally small), so a range-averse strategy effectively never traded.
+  //    We now fail-OPEN on 'unknown': only actual flat/choppy structure blocks.
   if (input.avoidRangingMarket) {
     const regime = assessMarketRegime(input.marketCtx, entryPrice);
-    if (regime.regime !== 'trending') {
+    if (regime.regime === 'ranging') {
       return {
         classification: 'reject',
-        reason: `Avoid-ranging ON: market regime is not confirmed trending (${regime.regime}: ${regime.reason}). Waiting for a trending market.`,
+        reason: `Avoid-ranging ON: market regime is ranging/choppy (${regime.reason}). Waiting for a trending market.`,
         rejectCategory: 'ranging_market',
         confidence: 0,
         actualRR,

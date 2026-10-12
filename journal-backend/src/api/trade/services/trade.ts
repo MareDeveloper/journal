@@ -847,6 +847,32 @@ export default factories.createCoreService('api::trade.trade', ({ strapi }) => (
                 // Trade Manager nije dostupan — preskoči snapshot (soft-degrade).
             }
 
+            // MANUAL trades: no engine snapshot → build one at sync time so the AI
+            // review still has real context (account balance now, contract spec,
+            // and the entry candle window reconstructed around the entry time).
+            if (!tradeData.setup_snapshot) {
+                try {
+                    const { buildManualTradeSnapshot } = await import('../../../services/setup-snapshot.js');
+                    const manual = await buildManualTradeSnapshot(strapi, {
+                        userId: user.id,
+                        environment: accountType as 'demo' | 'real',
+                        pair: pairName,
+                        direction: tradeData.direction,
+                        entryPrice: tradeData.entry_price,
+                        stopLoss: tradeData.stop_loss ?? null,
+                        takeProfit: tradeData.take_profit ?? null,
+                        size: tradeData.lot_size,
+                        entryTime: tradeData.entry_time ? new Date(tradeData.entry_time) : null,
+                        // Timeframe is unknown for a hand-opened trade; '15m' is the
+                        // app-wide default and is recorded in the snapshot as such.
+                        timeframe: '15m',
+                    });
+                    if (manual) tradeData.setup_snapshot = manual;
+                } catch (manualSnapErr: any) {
+                    strapi.log.warn(`[Sync] Manual setup snapshot skipped: ${manualSnapErr.message}`);
+                }
+            }
+
             // Best-effort: copy strategy / planned R:R / SL / TP from the alert that
             // generated this trade so the AI review can reason about them.
             // Only FILL missing values — the broker/activity values always win, and a

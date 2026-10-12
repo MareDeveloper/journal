@@ -51,7 +51,7 @@ export function seedCryptoCache(cryptoInstrumentNames: string[]): void {
  * that is NOT a known fiat (EUR, GBP, JPY, etc.) and NOT a known commodity
  * (XAU/Gold, XAG/Silver) is treated as a 24/7 market instrument.
  */
-function isCryptoPair(instrumentName: string): boolean {
+export function isCryptoPair(instrumentName: string): boolean {
   if (!instrumentName) return false;
 
   const normalized = instrumentName.toUpperCase().replace(/\s/g, '');
@@ -107,6 +107,73 @@ function isCryptoPair(instrumentName: string): boolean {
     // than incorrectly mark it as closed on weekends
     return true;
   }
+
+  return false;
+}
+
+/**
+ * Da li je instrument FUTURES ili WALLET varijanta kripto para?
+ *
+ * Capital.com za kripto nudi TRI proizvoda po kovanici:
+ *   - BTC/USD  → spot CFD (OVO želimo — prati spot cenu, bez isteka)
+ *   - BTCF/USD → futures (F) — drugačija cena (premija), ima datum isteka
+ *   - BTCW/USD → wallet (W) — fizički ownership, nije za CFD trgovanje
+ *
+ * Futures/Wallet varijante su zbunjujuće u izboru parova (korisnik misli da
+ * bira BTC a dobije fjučers sa drugom cenom), pa ih izbacujemo iz liste i iz
+ * praćenja.
+ *
+ * VAŽNO: ne smemo koristiti naivan regex tipa `base[FW]quote`, jer to lažno
+ * hvata prave kovanice koje se završavaju na F/W (npr. "WIF/USD", "FIL/USD").
+ * Zato F/W varijantu prepoznajemo samo kad je baza (bez F/W) POZNATA spot
+ * kovanica — u suprotnom ne diramo instrument.
+ */
+const KNOWN_SPOT_CRYPTO_BASES = new Set([
+  'BTC', 'ETH', 'LTC', 'XRP', 'ADA', 'SOL', 'DOT', 'LINK', 'DOGE', 'AVAX',
+  'MATIC', 'XLM', 'TRX', 'XMR', 'EOS', 'DASH', 'XTZ', 'NEO', 'IOTA', 'VET',
+  'ALGO', 'UNI', 'PEPE', 'APT', 'SUI', 'ARB', 'OP', 'NEAR', 'ATOM', 'FIL',
+  'AAVE', 'CRV', 'SHIB', 'WBTC', 'BCH', 'ETC', 'BTT', 'GTC', 'WIF', 'FLOW',
+]);
+
+export function isFuturesOrWalletCrypto(rawName: string, epic?: string, instrumentType?: string): boolean {
+  const name = String(rawName || '').toUpperCase();
+  const ep = String(epic || '').toUpperCase();
+  const type = String(instrumentType || '').toLowerCase();
+
+  // Ako je tip eksplicitno poznat i nije kripto → nije F/W crypto.
+  const typeKnown = type.length > 0;
+  const isCryptoType = type === 'cryptocurrencies' || type === 'crypto' || type === 'cryptocurrency';
+  if (typeKnown && !isCryptoType) return false;
+
+  // 1. Eksplicitni marketere u nazivu — najpouzdaniji signal.
+  if (name.includes('(WALLET)') || name.includes(' WALLET') || name.includes('(FUTURES)') || name.includes(' FUTURES')) {
+    return true;
+  }
+
+  // 2. Izvuci bazni ticker iz naziva ("BTCF/USD" → "BTCF") ili iz epica
+  //    ("CS.D.BTCFUSD.TODAY.IP" → "BTCFUSD").
+  const tickerFromName = name.replace(/\s/g, '').split('/')[0]; // "BTCF"
+  const epCore = ep.replace(/^CS\.D\./, '').replace(/\.(TODAY|SPOT|WEEKLY|MONTHLY)\..*$/, ''); // "BTCFUSD"
+
+  const QUOTES = ['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'NZD', 'CAD', 'CHF', 'USDT', 'BUSD', 'DAI'];
+
+  // Provera za "base+F/W" gde je base POZNATA spot kovanica.
+  const isFwVariant = (candidate: string): boolean => {
+    if (!candidate) return false;
+    for (const q of QUOTES) {
+      if (!candidate.endsWith(q)) continue;
+      const base = candidate.slice(0, -q.length); // npr. "BTCF" ili "BTC"
+      if (base.length < 3) continue;
+      const last = base.slice(-1);
+      if (last !== 'F' && last !== 'W') continue;
+      const underlying = base.slice(0, -1); // "BTC"
+      if (KNOWN_SPOT_CRYPTO_BASES.has(underlying)) return true;
+    }
+    return false;
+  };
+
+  if (isFwVariant(tickerFromName)) return true;
+  if (isFwVariant(epCore)) return true;
 
   return false;
 }

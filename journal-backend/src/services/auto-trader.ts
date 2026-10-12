@@ -22,6 +22,7 @@ import type { TrendMode } from './node-decision';
 import { isInAnyInactiveSession, resolveActiveStrategyInactiveSessions } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
+import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
 // ================================================
@@ -298,6 +299,11 @@ export class AutoTrader {
 
   async refresh(): Promise<void> {
     this.strapi.log.info('[AutoTrader] 🔄 Refreshing auto-trade configs...');
+    // Obriši keširani market context — strategija je možda promenjena
+    // (style/timeframe/pair), pa stari kontekst/zone ne smeju da se koriste.
+    // Bez ovoga bi do 30s (TTL) AutoTrader koristio zone građene po STAROM stilu
+    // dok se ne uradi prvi svež fetch.
+    this.marketContextCache.clear();
     const oldEpics = new Set(Array.from(this.configs.values()).map(c => c.epic));
     await this.loadConfigs();
     const newEpics = new Set(Array.from(this.configs.values()).map(c => c.epic));
@@ -717,7 +723,11 @@ export class AutoTrader {
 
     // ⚡ Keširan MarketContext — izbegava Capital.com API rate limit (429)
     // Sveće se formiraju na 5-15 minuta, dovoljno je da ih osvežimo na 30s.
-    const marketCtxKey = `${config.userId}:${config.pair}:${config.timeframe}`;
+    // NAPOMENA: style je deo ključa — promena trading style-a menja
+    // `getStyleCandleCount` (prozor sveća za S/D zone), pa keš sa starim stilom
+    // NE sme da se iskoristi posle save-a nove strategije. Bez ovoga bi do 30s
+    // mogao da se koristi kontekst/zone građene po STAROM stilu.
+    const marketCtxKey = `${config.userId}:${config.pair}:${config.timeframe}:${config.style || ''}`;
     const cachedCtx = this.marketContextCache.get(marketCtxKey);
     let marketCtx: MarketContext | null = null;
 
@@ -965,6 +975,11 @@ export class AutoTrader {
       // Dijagnostika: mašinski čitljiva kategorija (dnevni rezime u UI)
       rejectCategory: nodeFunnel.rejectCategory,
       rejectSource: nodeFunnel.classification === 'reject' ? 'node' : null,
+      // Dijagnostika: smer zone, stil i izvor zone — da se u logu vidi
+      // OD KOJE zone i KOG smera dolazi odbijanje (npr. "SELL supply_demand vs bullish").
+      direction: matchedZone.direction,
+      style: config.style,
+      zoneSource: (matchedZone as any).source,
       pair: config.pair,
       timeframe: config.timeframe,
       message: `[Auto] Node ${nodeFunnel.classification === 'reject' ? 'rejected' : nodeFunnel.classification === 'accept' ? 'accepted' : 'gray zone'} \
@@ -979,6 +994,11 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         userId: config.userId,
         phase: 'phase3',
         status: 'llm_rejected',
+        rejectCategory: nodeFunnel.rejectCategory,
+        rejectSource: 'node',
+        direction: matchedZone.direction,
+        style: config.style,
+        zoneSource: (matchedZone as any).source,
         pair: config.pair,
         timeframe: config.timeframe,
         message: `[Auto] Node rejected ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
@@ -1372,6 +1392,40 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
     const candleCount = STYLE_ZONE_LOOKBACK[userStyle] || DEFAULT_ZONE_LOOKBACK;
     const relevantCandles = candles.slice(-Math.min(candleCount, candles.length));
 
+    // ================================================
+    // TREND-AWARE SMER ZONE
+    // ================================================
+    // Strukturne zone imaju PRIRODAN smer nezavisan od trenda (supply/resistance
+    // → SELL, demand/support → BUY). U trend-following režimu (`trendMode` !== 'off')
+    // takva counter-trend zona nikada ne može da prođe node funnel — `primary_trend_against`
+    // odbija je na SVAKOM tick-u, dok bot istovremeno nema nijednu zonu u smeru trenda
+    // (jer se zaustavio na supply/resistance grani). Rezultat: „bot čeka SELL u uptrendu“.
+    //
+    // Zato counter-trend zone PRESKAČEMO pre nego što uopšte uđu u funnel. Time se
+    // oslobađa fallback lanac (EMA20 → high/low) koji gradi zonu U SMERU trenda.
+    // `trendMode: 'off'` (ili legacy `trendFollowingOnly: false`) zadržava staro
+    // ponašanje — counter-trend zone se dozvoljavaju (break & retest / mean-reversion).
+    const trendMode: TrendMode =
+      config.trendMode === 'strict' || config.trendMode === 'soft' || config.trendMode === 'off'
+        ? config.trendMode
+        : config.trendFollowingOnly === false
+          ? 'off'
+          : 'soft';
+    const trendFollowOnly = trendMode !== 'off';
+    const primaryTrend = marketCtx.trend;
+    // Da li je zona counter-trend obzirom na primarni trend?
+    // 'neutral'/'unknown' NISU protiv (isto kao node-decision.isTrendAgainst) — prolaze.
+    const isCounterTrend = (direction: 'BUY' | 'SELL'): boolean => {
+      const t = (primaryTrend || '').toLowerCase();
+      if (t === 'unknown' || t === 'neutral' || t === '') return false;
+      if (direction === 'BUY') return t === 'bearish';
+      return t === 'bullish';
+    };
+    const allowDirection = (direction: 'BUY' | 'SELL'): boolean =>
+      !trendFollowOnly || !isCounterTrend(direction);
+
+    const skippedCounterTrend: string[] = [];
+
     // 1. Supply/Demand zone iz market context-a
     if (marketCtx.supplyZones && marketCtx.supplyZones.length > 0) {
       for (const sz of marketCtx.supplyZones) {
@@ -1379,6 +1433,10 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         const zoneMax = Math.max(sz.min, sz.max);
         const priceRange = currentPrice * 0.01;
         if (Math.abs(currentPrice - zoneMin) < priceRange || Math.abs(currentPrice - zoneMax) < priceRange) {
+          if (!allowDirection('SELL')) {
+            skippedCounterTrend.push(`supply ${zoneMin.toFixed(4)}-${zoneMax.toFixed(4)} (SELL vs ${primaryTrend})`);
+            continue;
+          }
           zones.push({
             min: zoneMin,
             max: zoneMax,
@@ -1398,6 +1456,10 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         const zoneMax = Math.max(dz.min, dz.max);
         const priceRange = currentPrice * 0.01;
         if (Math.abs(currentPrice - zoneMin) < priceRange || Math.abs(currentPrice - zoneMax) < priceRange) {
+          if (!allowDirection('BUY')) {
+            skippedCounterTrend.push(`demand ${zoneMin.toFixed(4)}-${zoneMax.toFixed(4)} (BUY vs ${primaryTrend})`);
+            continue;
+          }
           zones.push({
             min: zoneMin,
             max: zoneMax,
@@ -1411,12 +1473,19 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       }
     }
 
+    if (skippedCounterTrend.length > 0) {
+      this.strapi.log.info(
+        `[AutoTrader] 🧭 Skipped ${skippedCounterTrend.length} counter-trend zone(s) for ` +
+        `${config.pair} (trendMode=${trendMode}): ${skippedCounterTrend.join('; ')}`
+      );
+    }
+
     // 2. Support/Resistance nivoi
     if (zones.length === 0) {
       if (marketCtx.supportLevels && marketCtx.supportLevels.length > 0) {
         const nearestSupport = marketCtx.supportLevels[marketCtx.supportLevels.length - 1];
         const priceRange = currentPrice * 0.005;
-        if (Math.abs(currentPrice - nearestSupport) < priceRange) {
+        if (Math.abs(currentPrice - nearestSupport) < priceRange && allowDirection('BUY')) {
           zones.push({
             min: nearestSupport,
             max: nearestSupport + priceRange,
@@ -1431,7 +1500,7 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       if (marketCtx.resistanceLevels && marketCtx.resistanceLevels.length > 0) {
         const nearestResistance = marketCtx.resistanceLevels[0];
         const priceRange = currentPrice * 0.005;
-        if (Math.abs(currentPrice - nearestResistance) < priceRange) {
+        if (Math.abs(currentPrice - nearestResistance) < priceRange && allowDirection('SELL')) {
           zones.push({
             min: nearestResistance - priceRange,
             max: nearestResistance,
@@ -1445,7 +1514,7 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       }
     }
 
-    // 3. EMA-20 zona (sa prilagođenim brojem sveća za kalkulaciju)
+    // 3. EMA-20 zona (sa prilagođenim brojem sveća za kalkulaciju) — već je trend-aware
     if (zones.length === 0 && marketCtx.ema20) {
       const emaRange = marketCtx.ema20 * 0.002;
       if (marketCtx.trend === 'bullish') {
@@ -1477,7 +1546,7 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
       const resistance = Math.max(...relevantCandles.map((c: any) => c.high));
       const range = resistance - support;
 
-      if (currentPrice - support < range * 0.2) {
+      if (currentPrice - support < range * 0.2 && allowDirection('BUY')) {
         zones.push({
           min: support,
           max: support + range * 0.1,
@@ -1488,7 +1557,7 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
           source: 'high_low',
         });
       }
-      if (resistance - currentPrice < range * 0.2) {
+      if (resistance - currentPrice < range * 0.2 && allowDirection('SELL')) {
         zones.push({
           min: resistance - range * 0.1,
           max: resistance,
@@ -1567,6 +1636,7 @@ ${ctx.higherTimeframeTrend ? `Higher TF (${ctx.higherTimeframeTrend.timeframe}):
               marketCtx: ctx,
               riskRewardRatio: rr,
               tradingStyle: config.style, // Stil iz strategije — upravlja SL cap (× ATR)
+              instrumentName: config.pair, // Crypto-aware cap (kripto ima veći ATR)
             });
 
             // Ako je SL/TP "rastegnut" za dati stil — ne predlažemo setup LLM-u,
@@ -2084,6 +2154,7 @@ ${checklistStr}
       marketCtx: marketCtxForSL || undefined,
       riskRewardRatio: rrMultiplier,
       tradingStyle: config.style, // Stil iz strategije — upravlja SL cap (× ATR)
+      instrumentName: config.pair, // Crypto-aware cap (kripto ima veći ATR)
     });
 
     // 🔴 REJECT Ako je SL/TP "rastegnut" (ne pristaje timeframu/stilu) —
@@ -2146,6 +2217,10 @@ ${checklistStr}
     // 3. Izračunaj koliko lotova = željeni rizik
     // 4. Prilagodi dealing rules (minDealSize, increment)
     let finalSize: number;
+    // Captured for the setup snapshot (post-trade review context). Hoisted so the
+    // values computed inside the dealing-rules try are visible after it.
+    let dealingRulesForSnapshot: any = null;
+    let sizeMathSnapshot: any = null;
     try {
       const { resolveEpic } = await import('../api/agent/services/market-data.js');
       const epic = config.epic || await resolveEpic(this.strapi, config.userId, config.pair);
@@ -2211,6 +2286,16 @@ ${checklistStr}
       }
 
       finalSize = adjustedSize;
+
+      // Capture spec + size math for the setup snapshot.
+      dealingRulesForSnapshot = rules;
+      sizeMathSnapshot = {
+        riskAmount: Math.round(riskAmount * 100) / 100,
+        priceRisk: Number(priceRisk.toFixed(6)),
+        calculatedSize: Number(calculatedSize.toFixed(6)),
+        cappedSize,
+        finalSize,
+      };
       
       this.strapi.log.info(
         `[AutoTrader] 📐 Position size: balance=$${accountBalance.toFixed(2)}, ` +
@@ -2368,19 +2453,50 @@ ${checklistStr}
               partialTpEnabled: config.partialTpEnabled !== false,
               size: result.actualSize || finalSize,
               partialDone: false,
-              setupSnapshot: {
-                patternType: 'live_setup',
+              // ATR(14) at entry — drives the volatility-aware trailing stop.
+              atr: atr > 0 ? atr : undefined,
+              setupSnapshot: buildSetupSnapshot({
+                source: 'auto-trader',
+                reasoning: llmResult.reasoning,
+                confidence: llmResult.confidence,
                 strategyName: config.strategyName,
-                pair: config.pair,
-                timeframe: config.timeframe,
-                direction: llmResult.direction,
+                strategyDescription: config.strategyDescription,
                 entryPrice: trackedEntry,
                 stopLoss: trackedSl,
                 takeProfit: trackedTp,
-                confidence: llmResult.confidence,
-                rationale: llmResult.reasoning,
+                riskRewardRatio: config.riskRewardRatio,
+                size: result.actualSize || finalSize,
+                riskPercent,
+                riskAmount: Math.round(riskAmount * 100) / 100,
+                accountBalance,
+                pair: config.pair,
+                timeframe: config.timeframe,
+                direction: llmResult.direction,
+                decisionTrigger: `Auto-Trader: node accepted ${config.pair} (${config.timeframe}); LLM confirmed ${llmResult.confidence}%`,
                 signature: entrySignature,
-              },
+                entryCandles: buildEntryCandles(
+                  (marketCtx?.candles && marketCtx.candles.length > 0) ? marketCtx.candles : [],
+                  config.timeframe,
+                  undefined,
+                  40,
+                  Math.abs(entryPrice) >= 100 ? 2 : 5
+                ),
+                contractSpec: {
+                  minDealSize: dealingRulesForSnapshot?.minDealSize ?? null,
+                  increment: dealingRulesForSnapshot?.increment ?? null,
+                  pip: dealingRulesForSnapshot?.pip ?? null,
+                  pipValue: dealingRulesForSnapshot?.pipValue ?? null,
+                },
+                sizeMath: {
+                  riskAmount: Math.round(riskAmount * 100) / 100,
+                  priceRisk: Number(priceRisk.toFixed(6)),
+                  ...(sizeMathSnapshot || {}),
+                  submittedSize: result.actualSize || finalSize,
+                },
+                spreadAtEntry: typeof (marketCtx as any)?.price?.spread === 'number'
+                  ? (marketCtx as any).price.spread
+                  : undefined,
+              }),
             });
             this.strapi.log.info(
               `[AutoTrader] 🎯 Tracked position ${result.positionId} for partial TP + BE (partialTpEnabled=${config.partialTpEnabled !== false})`

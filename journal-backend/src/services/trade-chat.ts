@@ -111,16 +111,44 @@ function buildApprovingThesis(trade: any): string {
   add('Confidence at approval', s.confidence, '%');
   add('Decision trigger', s.decisionTrigger);
   add('Strategy', s.strategy);
+  add('Strategy description', s.strategyDescription);
   add('Entry zone', s.entryZone);
   add('Planned Risk:Reward', s.riskReward, s.riskReward ? ' (1:N)' : '');
   add('Risk at approval', s.riskPercent, s.riskPercent ? '% of balance' : '');
+  add('Account balance at entry', s.accountBalance, s.accountBalance != null ? ' USD' : '');
+  add('Risk amount at entry', s.riskAmount, s.riskAmount != null ? ' USD' : '');
+  add('Position size at entry', s.size);
+  add('Timeframe', s.timeframe);
   add('Model', s.model);
   add('Captured at', s.capturedAt);
+
+  if (s.contractSpec && typeof s.contractSpec === 'object') {
+    const parts = Object.entries(s.contractSpec)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]) => `${k}=${v}`);
+    if (parts.length) lines.push(`- Contract spec: ${parts.join(', ')}`);
+  }
+
+  if (s.sizeMath && typeof s.sizeMath === 'object') {
+    const parts = Object.entries(s.sizeMath)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]) => `${k}=${v}`);
+    if (parts.length) lines.push(`- Size math: ${parts.join(', ')}`);
+  }
 
   if (s.marketContext && typeof s.marketContext === 'object') {
     for (const [k, val] of Object.entries(s.marketContext)) {
       if (val === null || val === undefined || val === '') continue;
       lines.push(`- Context — ${k}: ${typeof val === 'object' ? JSON.stringify(val) : val}`);
+    }
+  }
+
+  // Entry candles at the trade's own timeframe (verify the entry rule).
+  const ec = s.entryCandles;
+  if (ec && Array.isArray(ec.bars) && ec.bars.length > 0) {
+    lines.push(`- Entry candles (${ec.timeframe || 'n/a'}, last ${ec.bars.length}, oldest→newest):`);
+    for (const b of ec.bars) {
+      lines.push(`    O=${b.o} H=${b.h} L=${b.l} C=${b.c}${b.v != null ? ` V=${b.v}` : ''}`);
     }
   }
 

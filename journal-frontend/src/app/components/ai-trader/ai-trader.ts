@@ -184,22 +184,33 @@ export class AiTrader implements OnInit, OnDestroy {
     no_setup: 'No setup',
   };
 
-  get rejectionSummary(): Array<{ category: string; label: string; node: number; llm: number; total: number }> {
+  get rejectionSummary(): Array<{ category: string; label: string; node: number; llm: number; total: number; directions: string; styles: string; sources: string }> {
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
     const since = todayStart.getTime();
 
-    const byCategory = new Map<string, { node: number; llm: number }>();
+    const byCategory = new Map<string, { node: number; llm: number; dir: Map<string, number>; style: Map<string, number>; src: Map<string, number> }>();
     for (const log of this.engineLogs) {
       if ((log?.timestamp ?? 0) < since) continue;
       const category = log?.rejectCategory;
       if (!category || category === 'none') continue;
-      const entry = byCategory.get(category) || { node: 0, llm: 0 };
+      let entry = byCategory.get(category);
+      if (!entry) {
+        entry = { node: 0, llm: 0, dir: new Map(), style: new Map(), src: new Map() };
+        byCategory.set(category, entry);
+      }
       if (log.rejectSource === 'node') entry.node++;
       else if (log.rejectSource === 'llm') entry.llm++;
       else entry.node++; // legacy log bez rejectSource
-      byCategory.set(category, entry);
+      if (log.direction) entry.dir.set(log.direction, (entry.dir.get(log.direction) || 0) + 1);
+      if (log.style) entry.style.set(log.style, (entry.style.get(log.style) || 0) + 1);
+      if (log.zoneSource) entry.src.set(log.zoneSource, (entry.src.get(log.zoneSource) || 0) + 1);
     }
+
+    const topKeys = (m: Map<string, number>): string => {
+      const sorted = Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+      return sorted.slice(0, 3).map(([k, v]) => `${k} (${v})`).join(', ');
+    };
 
     return Array.from(byCategory.entries())
       .map(([category, counts]) => ({
@@ -208,6 +219,9 @@ export class AiTrader implements OnInit, OnDestroy {
         node: counts.node,
         llm: counts.llm,
         total: counts.node + counts.llm,
+        directions: topKeys(counts.dir),
+        styles: topKeys(counts.style),
+        sources: topKeys(counts.src),
       }))
       .sort((a, b) => b.total - a.total);
   }

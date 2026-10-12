@@ -2,6 +2,7 @@ import { getAccountInfo, executeTrade, getOpenPositions, closePosition, modifyPo
 import { MAX_REQUESTED_SIZE } from '../../../services/position-sizing';
 import { executeWithRetry } from '../../agent/services/capital-auth';
 import { resolveEpic } from '../../agent/services/market-data';
+import { isFuturesOrWalletCrypto } from '../../agent/services/market-hours';
 
 // Default instrument pairs (shown as fallback if Capital API is unreachable)
 const DEFAULT_PAIRS = [
@@ -10,6 +11,7 @@ const DEFAULT_PAIRS = [
   { epic: 'USDJPY', name: 'USD/JPY', category: 'forex' },
   { epic: 'GOLD', name: 'XAU/USD', category: 'commodities' },
 ];
+
 
 /**
  * Check if a user has AI Trader access.
@@ -649,7 +651,22 @@ export default ({ strapi }) => ({
           return upper;
         };
 
-        const mapped = allMarkets.map((m: any) => {
+        // Odbaci futures/wallet kripto varijante (BTCF/USD, BTCW/USD, ...) —
+        // zbunjujuće su u izboru parova i nepotrebne za praćenje.
+        const filteredMarkets = allMarkets.filter((m: any) => {
+          const rawName = m.instrumentName || m.name || '';
+          const epic = m.epic || m.instrumentId || '';
+          const type = m.instrumentType || m.marketType || '';
+          return !isFuturesOrWalletCrypto(rawName, epic, type);
+        });
+        const droppedCryptoCount = allMarkets.length - filteredMarkets.length;
+        if (droppedCryptoCount > 0) {
+          strapi.log.info(
+            `[AITrader] Filtered out ${droppedCryptoCount} futures/wallet crypto instrument(s) from the pairs list`
+          );
+        }
+
+        const mapped = filteredMarkets.map((m: any) => {
           const rawName = m.instrumentName || m.name || m.epic;
           const normalizedName = normalizeDisplayName(rawName);
           

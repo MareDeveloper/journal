@@ -230,15 +230,53 @@ export class Settings implements OnInit {
     });
   }
 
+  /**
+   * Defensive: da li je par futures/wallet kripto varijanta (BTCF/USD, BTCW/USD)?
+   * Spot varijanta (BTC/USD) prolazi. Ogledalo backend filtera — ne koristi
+   * naivan regex, da ne bi lažno odbacio prave kovanice (npr. WIF/USD, FIL/USD).
+   */
+  private isFuturesOrWalletCrypto(name: string, epic?: string): boolean {
+    const n = String(name || '').toUpperCase().replace(/\s/g, '');
+    const ep = String(epic || '').toUpperCase();
+    if (n.includes('(WALLET)') || n.includes('WALLET') || n.includes('(FUTURES)') || n.includes('FUTURES')) {
+      return true;
+    }
+    const knownBases = new Set([
+      'BTC', 'ETH', 'LTC', 'XRP', 'ADA', 'SOL', 'DOT', 'LINK', 'DOGE', 'AVAX',
+      'MATIC', 'XLM', 'TRX', 'XMR', 'EOS', 'DASH', 'XTZ', 'NEO', 'IOTA', 'VET',
+      'ALGO', 'UNI', 'PEPE', 'APT', 'SUI', 'ARB', 'OP', 'NEAR', 'ATOM', 'FIL',
+      'AAVE', 'CRV', 'SHIB', 'WBTC', 'BCH', 'ETC', 'BTT', 'GTC', 'WIF', 'FLOW',
+    ]);
+    const quotes = ['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'NZD', 'CAD', 'CHF', 'USDT', 'BUSD', 'DAI'];
+    const isFwVariant = (candidate: string): boolean => {
+      if (!candidate) return false;
+      for (const q of quotes) {
+        if (!candidate.endsWith(q)) continue;
+        const base = candidate.slice(0, -q.length);
+        if (base.length < 3) continue;
+        const last = base.slice(-1);
+        if (last !== 'F' && last !== 'W') continue;
+        if (knownBases.has(base.slice(0, -1))) return true;
+      }
+      return false;
+    };
+    const tickerFromName = n.split('/')[0];
+    const epCore = ep.replace(/^CS\.D\./, '').replace(/\.(TODAY|SPOT|WEEKLY|MONTHLY)\..*$/, '');
+    return isFwVariant(tickerFromName) || isFwVariant(epCore);
+  }
+
   loadAvailablePairs() {
     this.loadingPairs = true;
     this.pairsError = '';
 
     this.aiTraderService.getAvailablePairs(this.traderEnvironment).subscribe({
       next: (response) => {
-        this.availablePairs = response.data;
+        // Defensive filter: ukloni futures/wallet kripto varijante (BTCF/USD,
+        // BTCW/USD, ...) čak i ako backend iz bilo kog razloga vrati stari keš.
+        // Spot varijante (BTC/USD) prolaze.
+        this.availablePairs = (response.data || []).filter(p => !this.isFuturesOrWalletCrypto(p.name, p.epic));
         // Build allPairs string list from available pairs
-        this.allPairs = response.data.map(p => p.name);
+        this.allPairs = this.availablePairs.map(p => p.name);
         this.loadingPairs = false;
         this.cdr.detectChanges();
       },
@@ -368,6 +406,13 @@ export class Settings implements OnInit {
   addCustomPair(customName: string) {
     const raw = customName.trim().toUpperCase();
     if (!raw || this.monitorSettings.pairs.includes(raw)) return;
+
+    // Odbij futures/wallet kripto varijante (BTCF/USD, BTCW/USD, ...) — koristi
+    // spot par (npr. BTC/USD umesto BTCF/USD).
+    if (this.isFuturesOrWalletCrypto(raw)) {
+      this.pairsError = `"${raw}" is a futures/wallet crypto pair — use the spot pair instead (e.g. BTC/USD), not BTCF/BTCW.`;
+      return;
+    }
 
     // Normalize the input first: try to match against already-loaded availablePairs
     // This handles the case where the user types "BTC/USD" and it already exists
