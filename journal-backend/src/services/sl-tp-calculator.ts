@@ -18,6 +18,9 @@
  *   4. Zaokruživanje na "lepe" brojeve (psychološki nivoi)
  */
 
+import { isCryptoPair } from '../api/agent/services/market-hours';
+
+
 // ================================================
 // INTERFEJSI
 // ================================================
@@ -56,6 +59,13 @@ export interface SLTPInput {
    * pozivajućem kodu — ovde se NIKAD ne hardkoduje).
    */
   maxStructuralSLDistance?: number;
+  /**
+   * Naziv instrumenta/pair-a (npr. "BTC/USD", "EUR/USD"). Koristi se za
+   * crypto-aware stil-cap: kripto ima mnogo veći ATR u apsolutnim poenima,
+   * pa mu treba širi SL cap da strukturne zone ne bi bile lažno odbijene
+   * kao "previše rastegnute" za dati stil.
+   */
+  instrumentName?: string;
 }
 
 export interface SLTPResult {
@@ -109,6 +119,23 @@ const STYLE_SL_CAP_MULTIPLIER: Record<string, number> = {
   combined: 3.0,      // Kombinovano
   swing: 4.0,         // Najširi — drži pozicije danima
 };
+
+/**
+ * Crypto-aware faktor za SL cap.
+ *
+ * Kripto (BTC/ETH/...) ima daleko veći ATR u APSOLUTNIM poenima od forexa na
+ * istoj ceni (BTC ~83.000 sa ATR ~25 na 15m vs EUR/USD ~1.08 sa ATR ~0.0008).
+ * Strukturne S/D zone na kriptu su zato prirodno desetine poena daleko od
+ * entry-ja — što bi uz forex-kalibrisan stil-cap (2.5× ATR) bilo lažno
+ * odbijeno kao "trade would be stretched" iako je za kripto to normalna
+ * udaljenost.
+ *
+ * Zato kriptu dozvoljavamo širi cap (× faktor) da struktura može da prođe.
+ * Faktor je primenjen samo kao GORNJA granica — ako je struktura blizu,
+ * trejd i dalje koristi uži SL (nikad se ne širi silom).
+ */
+const CRYPTO_SL_CAP_FACTOR = 1.6;
+
 
 /** Default cap ako stil nije poznat */
 const DEFAULT_SL_CAP_MULTIPLIER = 3.0;
@@ -184,7 +211,11 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   // zatvoriti ceo dan). ATR je specifičan za timeframe, pa isti multiplikator
   // radi ispravno na svim timeframe-ovima (5m ATR mali → mali cap, 4H ATR veliki → veliki cap).
   const styleKey = (tradingStyle || '').trim().toLowerCase();
-  const slCapMultiplier = STYLE_SL_CAP_MULTIPLIER[styleKey] || DEFAULT_SL_CAP_MULTIPLIER;
+  let slCapMultiplier = STYLE_SL_CAP_MULTIPLIER[styleKey] || DEFAULT_SL_CAP_MULTIPLIER;
+  // Crypto-aware: kripto ima veći ATR u apsolutnim poenima → širi cap da
+  // strukturne zone ne budu lažno odbijene kao "previše rastegnute".
+  const isCrypto = input.instrumentName ? isCryptoPair(input.instrumentName) : false;
+  if (isCrypto) slCapMultiplier = slCapMultiplier * CRYPTO_SL_CAP_FACTOR;
   // Ako je pozivalac eksplicitno prosledio granicu (npr. kroz stil-okvir
   // koliko sveća LLM/backend sme da koristi za strukturu), poštujemo je.
   // U suprotnom padamo na interni stil-cap (`atr × multiplikator`).
@@ -249,6 +280,27 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   }
 
   // ================================================
+  // 2a. CLAMP na stil-cap (pre reject-a)
+  // ================================================
+  // Struktura je već prošla `withinOkvir` (nivo unutar cap-a), ali:
+  //   - buffer (0.3×ATR za atr_structural, ili 0.03% levela) može pogurati SL
+  //     malo PREKO cap-a (za scalping je 0.3×ATR = 20% cap-a!), i
+  //   - float roundoff može učiniti da distanca bude mikronski > cap.
+  // Bilo bi besmisleno odbiti ovakav trejd (struktura JE validna). Zato SL
+  // ograničavamo na cap umesto da odbijemo — trejd ulazi sa malo uužim SL-om.
+  // PRAVI reject („rastegnut“ trejd) je onda samo kad distanca premaši cap
+  // ZNATNO (vidi SL_CAP_TOLERANCE ispod — poziva se samo kad je struktura bila
+  // izvan okvira, što se ovde ne može dogoditi jer `withinOkvir` filtrira).
+  if (maxSlDistance > 0) {
+    const dist = Math.abs(entryPrice - stopLoss);
+    if (dist > maxSlDistance) {
+      stopLoss = direction === 'BUY'
+        ? entryPrice - maxSlDistance
+        : entryPrice + maxSlDistance;
+    }
+  }
+
+  // ================================================
   // 2a. SL RANGE CHECK — odbij trejd ako je SL "rastegnut" preko stil-okvira
   // ================================================
   // Ako bi SL distance premašila maksimalnu dozvoljenu za dati trading stil
@@ -260,8 +312,19 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   //
   // Ovo je GLOBALNO za sve stilove (scalping/day_trading/s_and_r/s_and_d/
   // combined/swing) i za sve timeframove, bez hardkodovanja user-set risk %.
+  //
+  // TOLERANCIJA (0.5% relativno): reject samo ako distanca REALNO premašuje cap.
+  // Bez ovoga je granični slučaj lažno odbijao trejd:
+  //   - Kad nema strukture, fallback SL = 1.5×ATR; za `scalping` je cap TAKOĐE
+  //     1.5×ATR → float roundoff (`0.4066100000000006 > 0.40661`) je pravio
+  //     "SL distance 0.40661 exceeds max 0.40661" (identične brojke) i odbijao
+  //     svaki trejd bez strukture. Isto važi za 0.03% buffer na granici cap-a.
+  // Ta razlika je mikronska i NIJE "trade would be stretched" — zato je
+  // ignorišemo.
+  const SL_CAP_TOLERANCE = 0.005; // 0.5% relativno
   const rawSlDistance = Math.abs(entryPrice - stopLoss);
-  if (maxSlDistance > 0 && rawSlDistance > maxSlDistance) {
+  const exceedsCap = maxSlDistance > 0 && rawSlDistance > maxSlDistance * (1 + SL_CAP_TOLERANCE);
+  if (exceedsCap) {
     try {
       // eslint-disable-next-line no-console
       console.log(

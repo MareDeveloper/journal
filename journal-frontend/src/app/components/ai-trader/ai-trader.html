@@ -55,6 +55,11 @@
                   </span>
                   <span class="reject-total">{{ r.total }}×</span>
                 </span>
+                <span class="reject-detail" *ngIf="r.directions || r.sources || r.styles">
+                  <span class="reject-detail-item" *ngIf="r.directions" title="Entry smer zone koja je odbijena">dir: {{ r.directions }}</span>
+                  <span class="reject-detail-item" *ngIf="r.sources" title="Odakle zona dolazi">src: {{ r.sources }}</span>
+                  <span class="reject-detail-item" *ngIf="r.styles" title="Trading style">style: {{ r.styles }}</span>
+                </span>
               </div>
             </div>
           </div>

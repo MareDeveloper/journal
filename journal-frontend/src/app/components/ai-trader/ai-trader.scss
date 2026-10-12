@@ -237,8 +237,25 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 0.5rem;
     font-size: 0.74rem;
+  }
+
+  .reject-detail {
+    flex-basis: 100%;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    font-size: 0.66rem;
+    color: var(--text-secondary, #94a3b8);
+  }
+
+  .reject-detail-item {
+    background: rgba(148, 163, 184, 0.12);
+    border-radius: 4px;
+    padding: 0.05rem 0.35rem;
+    white-space: nowrap;
   }
 
   .reject-cat {

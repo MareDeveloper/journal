@@ -2620,6 +2620,11 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         // Dijagnostika: mašinski čitljiva kategorija (dnevni rezime u UI)
         rejectCategory: nodeFunnel.rejectCategory,
         rejectSource: nodeFunnel.classification === 'reject' ? 'node' : null,
+        // Dijagnostika: smer zone, stil i izvor zone — da se u logu vidi
+        // OD KOJE zone i KOG smera dolazi odbijanje (npr. "SELL user vs bullish").
+        direction: zone.zoneDirection,
+        style: zone.style,
+        zoneSource: (zone as any).source || 'user',
         pair: zone.pair,
         timeframe: zone.timeframe,
         message: `Node ${nodeFunnel.classification === 'reject' ? 'rejected' : nodeFunnel.classification === 'accept' ? 'accepted' : 'gray zone'} \
@@ -3093,7 +3098,7 @@ requirements that are literally listed in the strategy description or the checkl
     );
 
     // Izračunaj Stop Loss — strukturalni (iza candle) ili ATR-based
-    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style, llmResult.marketCtx);
+    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style, llmResult.marketCtx, zone.pair);
 
     // Odredi Risk:Reward ratio — dinamički, na osnovu prioriteta:
     //   1. zone.riskRewardRatio (manual, user-set)
@@ -3598,7 +3603,8 @@ requirements that are literally listed in the strategy description or the checkl
     atr: number,
     candle?: CandleCloseEvent,
     tradingStyle?: string,
-    structuralCtx?: any
+    structuralCtx?: any,
+    instrumentName?: string
   ): number {
     // Prefer the FULL live market context (candles + support/resistance + S/D
     // zones) so the SL is placed BEYOND real structure. Fall back to the single
@@ -3618,6 +3624,7 @@ requirements that are literally listed in the strategy description or the checkl
       atr,
       marketCtx: marketCtxForSL,
       tradingStyle, // Stil iz zone/strategije — upravlja SL cap (× ATR)
+      instrumentName, // Crypto-aware cap (kripto ima veći ATR)
     });
 
     // PE koristi uski kontekst (poslednja sveća), pa reject ovde praktično nikad

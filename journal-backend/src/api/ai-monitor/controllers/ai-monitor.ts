@@ -3,6 +3,8 @@
  * Manages AI-powered market monitoring settings and alerts
  */
 
+import { isFuturesOrWalletCrypto } from '../../agent/services/market-hours';
+
 export default ({ strapi }: { strapi: any }) => ({
   async getSettings(ctx: any) {
     const user = ctx.state.user;
@@ -17,7 +19,13 @@ export default ({ strapi }: { strapi: any }) => ({
 
     // JSON polja mogu doci kao string iz baze, osiguraj da su pravi array
     const rawPairs = dbUser.ai_monitor_pairs;
-    const pairs: string[] = Array.isArray(rawPairs) ? rawPairs : [];
+    // Ukloni futures/wallet kripto varijante (BTCF/USD, BTCW/USD, ...) iz
+    // sačuvanih parova — zbunjujuće su i nepotrebne za praćenje. Ovo čisti i
+    // parove koje je korisnik ranije sačuvao pre nego što je filter uveden,
+    // pa i Discipline (koja čita ove parove) automatski prikazuje čistu listu.
+    const pairs: string[] = (Array.isArray(rawPairs) ? rawPairs : []).filter(
+      (p: any) => !isFuturesOrWalletCrypto(String(p))
+    );
 
     return {
       data: {
@@ -42,7 +50,11 @@ export default ({ strapi }: { strapi: any }) => ({
     if (interval !== undefined) updateData.ai_monitor_interval = interval;
     if (pairs !== undefined) {
       // Osiguraj da se array cuva kao proper JSON za PostgreSQL
-      updateData.ai_monitor_pairs = Array.isArray(pairs) ? pairs : JSON.parse(pairs);
+      const incoming = Array.isArray(pairs) ? pairs : JSON.parse(pairs);
+      // Odbaci futures/wallet kripto pre čuvanja — nikad ih ne perzistiraj.
+      updateData.ai_monitor_pairs = (Array.isArray(incoming) ? incoming : []).filter(
+        (p: any) => !isFuturesOrWalletCrypto(String(p))
+      );
     }
     if (timeframe !== undefined) updateData.ai_monitor_timeframe = timeframe;
     if (soundEnabled !== undefined) updateData.ai_monitor_sound = soundEnabled;

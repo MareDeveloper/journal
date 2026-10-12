@@ -82,6 +82,10 @@ export interface PriceEngineLogEvent {
    */
   rejectSource?: 'node' | 'llm' | null;
   rejectCategory?: string | null;
+  /** Trading style strategije (scalping/swing/day_trading/...). */
+  style?: string;
+  /** Odakle zona dolazi: 'user' | 'supply_demand' | 'support_resistance' | 'ema20' | 'high_low'. */
+  zoneSource?: string;
   message: string;
   timestamp: number;
 }
