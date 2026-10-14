@@ -154,14 +154,11 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       return;
     }
 
-    // Kick the account/positions fetches off immediately instead of chaining them
-    // behind loadUserSettings(). `settings.environment` defaults to 'demo', so the
-    // first paint has a usable environment; loadUserSettings() re-fetches if the
-    // server says otherwise. Chaining them meant the balance card stayed empty
-    // until an unrelated HTTP round-trip finished (and stayed 0 if it failed).
-    this.loadAccountInfo();
-    this.loadOpenPositions();
-
+    // Environment-dependent data (account balance, positions, today's trades) MUST
+    // be fetched only after we know the user's real ai_trader_environment — fetching
+    // first with the default 'demo' showed demo balances on a real account and then
+    // flickered to real (or vice-versa) depending on the cache. loadUserSettings()
+    // now owns those fetches, so they always run with the correct environment.
     this.loadUserSettings();
     this.loadMonitorPairs();
     this.loadMarketData();
@@ -170,7 +167,6 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     if (layoutEl) {
       layoutEl.style.setProperty('--left-col-width', `${this.leftColumnWidth}px`);
     }
-    this.loadTodaysLog();
 
     // Subscribe na engine logove (samo auto-trader)
     this.engineLogSub = this.socketService.onPriceEngineLog().subscribe((log) => {
@@ -298,27 +294,31 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   }
 
   loadUserSettings() {
-    this.authService.getCurrentUser().subscribe({
+    // Force a fresh read of the user so we never act on a stale
+    // `ai_trader_environment` from the 60s cache (which mixed demo/real data).
+    this.authService.getCurrentUser(true).subscribe({
       next: (user) => {
         // Osiguraj da environment bude validan string, čak i ako je null iz baze
         const nextEnv: 'demo' | 'real' =
           user.ai_trader_environment === 'real' ? 'real' : 'demo';
-        const envChanged = nextEnv !== this.settings.environment;
         this.settings.environment = nextEnv;
         if (user.ai_trader_risk_percent !== undefined) this.settings.riskPercent = user.ai_trader_risk_percent;
         if (user.ai_trader_max_daily_trades !== undefined) this.settings.maxDailyTrades = user.ai_trader_max_daily_trades;
 
-        // Only refetch when the environment actually differs — ngOnInit() already
-        // requested account/positions for the default environment, so an
-        // unconditional refetch here would double every call on page load.
-        if (envChanged) {
-          this.loadAccountInfo();
-          this.loadOpenPositions();
-        }
+        // Fetch ALL environment-dependent data now that the environment is known.
+        // This is the single entry point for account/positions/trades so they can
+        // never be requested with the wrong (default 'demo') environment.
+        this.loadAccountInfo();
+        this.loadOpenPositions();
+        this.loadTodaysLog();
         this.cdr.detectChanges();
       },
       error: () => {
-        // Keep whatever ngOnInit() already loaded; nothing to recover here.
+        // Could not read the environment — fall back to the current (default) one so
+        // the page is not stuck on a spinner forever.
+        this.loadAccountInfo();
+        this.loadOpenPositions();
+        this.loadTodaysLog();
         this.cdr.detectChanges();
       }
     });

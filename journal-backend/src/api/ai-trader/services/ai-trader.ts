@@ -19,7 +19,7 @@ import {
 import { resolveEpic } from '../../agent/services/market-data';
 
 // In-memory cache for dealing rules per epic (survives the session lifetime)
-const dealingRulesCache = new Map<string, { minDealSize: number; increment: number; pipValue: number; pip: number }>();
+const dealingRulesCache = new Map<string, { minDealSize: number; increment: number; pipValue: number; pip: number; minStopDistance: number; maxStopDistance: number }>();
 
 /**
  * Check if the user is the app owner
@@ -71,7 +71,7 @@ export async function getDealingRules(
   userId: number,
   environment: 'demo' | 'real',
   epic: string
-): Promise<{ minDealSize: number; increment: number; pipValue: number; pip: number }> {
+): Promise<{ minDealSize: number; increment: number; pipValue: number; pip: number; minStopDistance: number; maxStopDistance: number }> {
   const cacheKey = epic.toUpperCase();
   const cached = dealingRulesCache.get(cacheKey);
   if (cached) return cached;
@@ -92,6 +92,14 @@ export async function getDealingRules(
     // increment (step size) – not always present in dealingRules,
     // so default to 0.01 which covers most instruments
     const increment = dealingRules.increment?.value ?? 0.01;
+
+    // Minimum / maximum STOP distance (in price units) the broker accepts.
+    // Capital rejects an order with `error.invalid.stoploss.minvalue` when the
+    // stop sits closer to the market than this. We read it so we can nudge the
+    // SL (and, proportionally, the TP) to a level the broker will accept instead
+    // of having the whole trade rejected. 0 = unknown → no correction applied.
+    const minStopDistance = Number(dealingRules.minStopDistance?.value) || 0;
+    const maxStopDistance = Number(dealingRules.maxStopDistance?.value) || 0;
 
     // pip — Capital.com API vraća pip vrednost instrumenta direktno
     // (npr. 0.0001 za EUR/USD, 0.01 za USD/JPY, 0.01 za XAU/USD)
@@ -157,16 +165,17 @@ export async function getDealingRules(
 
     strapi.log.info(
       `[AITrader] Dealing rules for ${epic}: minDealSize=${minDealSize}, ` +
-      `increment=${increment}, pip=${pip}, pipValue=${pipValue.toFixed(2)}, type=${instrumentType}`
+      `increment=${increment}, pip=${pip}, pipValue=${pipValue.toFixed(2)}, ` +
+      `minStopDistance=${minStopDistance}, maxStopDistance=${maxStopDistance}, type=${instrumentType}`
     );
 
-    const result = { minDealSize, increment, pipValue, pip };
+    const result = { minDealSize, increment, pipValue, pip, minStopDistance, maxStopDistance };
     dealingRulesCache.set(cacheKey, result);
     return result;
   } catch (error: any) {
     // Cannot reach Capital or market not found — use safe defaults
     strapi.log.warn(`[AITrader] Failed to fetch dealing rules for ${epic}: ${error.message}. Using safe defaults.`);
-    const defaults = { minDealSize: 0.01, increment: 0.01, pipValue: 10.0, pip: 0.0001 };
+    const defaults = { minDealSize: 0.01, increment: 0.01, pipValue: 10.0, pip: 0.0001, minStopDistance: 0, maxStopDistance: 0 };
     dealingRulesCache.set(cacheKey, defaults);
     return defaults;
   }
@@ -500,6 +509,77 @@ export function mapDealConfirm(confirmBody: any): {
 }
 
 /**
+ * Pure: nudge SL (and, proportionally, TP) so the stop is at least
+ * `minStopDistance` (× safety margin) away from the entry the broker will see.
+ *
+ * WHY: Capital.com rejects an order with `error.invalid.stoploss.minvalue` when the
+ * stop sits closer to the market than the instrument's minimum stop distance — which
+ * happens whenever the planned SL distance (from structure/ATR) is smaller than the
+ * broker minimum, or when the market drifts between our calculation and the order.
+ * Rather than let the whole trade fail, we widen BOTH levels so:
+ *   - the SL is a valid distance from the ENTRY (still on the correct side), and
+ *   - the TP keeps the SAME R:R (its distance is scaled by the same factor).
+ *
+ * Only ever WIDENS (never tightens) and only when a positive `minStopDistance` is
+ * known. `safetyMargin` (default 1.10 = +10%) covers a little further drift.
+ *
+ * @returns the adjusted { stopLoss, takeProfit, adjusted } — `adjusted` is false
+ *          when nothing changed (so callers can log/skip accordingly).
+ */
+export function adjustSltpForMinStopDistance(params: {
+  direction: 'BUY' | 'SELL';
+  entryPrice: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  minStopDistance: number;
+  safetyMargin?: number;
+}): { stopLoss?: number; takeProfit?: number; adjusted: boolean } {
+  const { direction, entryPrice, minStopDistance } = params;
+  const safetyMargin = params.safetyMargin ?? 1.10;
+
+  if (!(entryPrice > 0) || !(minStopDistance > 0) || params.stopLoss === undefined) {
+    return { stopLoss: params.stopLoss, takeProfit: params.takeProfit, adjusted: false };
+  }
+
+  const plannedRisk = Math.abs(entryPrice - params.stopLoss);
+  if (!(plannedRisk > 0)) {
+    return { stopLoss: params.stopLoss, takeProfit: params.takeProfit, adjusted: false };
+  }
+
+  const requiredRisk = minStopDistance * safetyMargin;
+  if (plannedRisk >= requiredRisk) {
+    return { stopLoss: params.stopLoss, takeProfit: params.takeProfit, adjusted: false };
+  }
+
+  // Scale factor ≥ 1 keeps the R:R identical while widening both legs.
+  const scale = requiredRisk / plannedRisk;
+  const isBuy = direction === 'BUY';
+  const stopLoss = isBuy ? entryPrice - requiredRisk : entryPrice + requiredRisk;
+
+  let takeProfit = params.takeProfit;
+  if (params.takeProfit !== undefined) {
+    const plannedReward = Math.abs(params.takeProfit - entryPrice);
+    const requiredReward = plannedReward * scale;
+    takeProfit = isBuy ? entryPrice + requiredReward : entryPrice - requiredReward;
+  }
+
+  const round = (v: number) => Math.round(v * 100000) / 100000;
+  return { stopLoss: round(stopLoss), takeProfit: takeProfit !== undefined ? round(takeProfit) : undefined, adjusted: true };
+}
+
+/**
+ * Parse the minimum allowed stop price out of Capital's
+ * `error.invalid.stoploss.minvalue: <price>` error code (used for the one-shot
+ * retry when the pre-send correction was not enough). Returns 0 when absent.
+ */
+export function parseMinStopPriceFromError(errorCode: string | undefined | null): number {
+  const s = String(errorCode || '');
+  const m = s.match(/error\.invalid\.stoploss\.minvalue:\s*([\d.]+)/i);
+  return m ? Number(m[1]) || 0 : 0;
+}
+
+
+/**
  * Resolve a freshly-placed order's REAL position id (and actual fill level) via
  * Capital.com's async deal confirmation.
  *
@@ -587,7 +667,7 @@ export async function executeTrade(
   // ---------------------------------------------------------------
   // 1. Fetch dealing rules for this instrument and validate/adjust size
   // ---------------------------------------------------------------
-  const { minDealSize, increment } = await getDealingRules(strapi, userId, environment, epic);
+  const { minDealSize, increment, minStopDistance } = await getDealingRules(strapi, userId, environment, epic);
   const { adjustedSize, wasAdjusted, belowMinimum } = adjustSizeForDealingRules(params.size, minDealSize, increment);
 
   // 🔴 SAFETY: never upsize a trade to the broker minimum. Doing so would risk
@@ -606,6 +686,36 @@ export async function executeTrade(
   }
 
   // ---------------------------------------------------------------
+  // 1b. Pre-send guard: respect the broker's MINIMUM stop distance.
+  // ---------------------------------------------------------------
+  // If the planned SL sits closer to the entry than the instrument allows, Capital
+  // rejects the whole order (`error.invalid.stoploss.minvalue`). Widen the SL (and,
+  // proportionally, the TP to keep the same R:R) BEFORE sending, so a valid setup is
+  // not lost. Uses the entry we expect the broker to see (the live price supplied by
+  // the caller) as the anchor; no live call needed.
+  let finalStopLoss = params.stopLoss;
+  let finalTakeProfit = params.takeProfit;
+  const entryAnchor = params.expectedEntryPrice;
+  if (entryAnchor && entryAnchor > 0) {
+    const fix = adjustSltpForMinStopDistance({
+      direction: params.direction,
+      entryPrice: entryAnchor,
+      stopLoss: finalStopLoss,
+      takeProfit: finalTakeProfit,
+      minStopDistance,
+    });
+    if (fix.adjusted) {
+      strapi.log.warn(
+        `[AITrader] 🛡️ SL closer than the broker minimum stop distance (${minStopDistance}) — ` +
+        `widened SL ${finalStopLoss}→${fix.stopLoss} and TP ${finalTakeProfit ?? '-'}→${fix.takeProfit ?? '-'} ` +
+        `(same R:R) to avoid error.invalid.stoploss.minvalue.`
+      );
+      finalStopLoss = fix.stopLoss;
+      finalTakeProfit = fix.takeProfit;
+    }
+  }
+
+  // ---------------------------------------------------------------
   // 2. Build payload for POST /positions (Capital.com API)
   // ---------------------------------------------------------------
   const orderPayload: any = {
@@ -615,24 +725,69 @@ export async function executeTrade(
   };
 
   // SL/TP are set as stopLevel and profitLevel (price-level based), per Capital.com API spec
-  if (params.stopLoss !== undefined) {
-    orderPayload.stopLevel = params.stopLoss;
+  if (finalStopLoss !== undefined) {
+    orderPayload.stopLevel = finalStopLoss;
   }
-  if (params.takeProfit !== undefined) {
-    orderPayload.profitLevel = params.takeProfit;
+  if (finalTakeProfit !== undefined) {
+    orderPayload.profitLevel = finalTakeProfit;
   }
 
   try {
-    strapi.log.info(`[AITrader] Sending order: epic=${epic}, dir=${params.direction}, size=${adjustedSize} (requested=${params.size}), SL=${params.stopLoss}, TP=${params.takeProfit}`);
+    strapi.log.info(`[AITrader] Sending order: epic=${epic}, dir=${params.direction}, size=${adjustedSize} (requested=${params.size}), SL=${finalStopLoss}, TP=${finalTakeProfit}`);
     strapi.log.info(`[AITrader] Order payload: ${JSON.stringify(orderPayload)}`);
 
-    const response = await executeWithRetry<any>(
-      strapi, userId, environment, `positions/${params.pair}`,
-      (client) => {
-        strapi.log.info(`[AITrader] POST ${client.defaults?.baseURL}/positions`);
-        return client.post('/positions', orderPayload);
+    // POST the order. Kept in a closure so the min-stop retry below can re-send a
+    // corrected payload without duplicating the executeWithRetry call.
+    const postOrder = (payload: any) =>
+      executeWithRetry<any>(
+        strapi, userId, environment, `positions/${params.pair}`,
+        (client) => {
+          strapi.log.info(`[AITrader] POST ${client.defaults?.baseURL}/positions`);
+          return client.post('/positions', payload);
+        }
+      );
+
+    let response: any;
+    try {
+      response = await postOrder(orderPayload);
+    } catch (firstErr: any) {
+      const firstCode = firstErr?.response?.data?.errorCode || firstErr?.message;
+      const minStopPrice = parseMinStopPriceFromError(firstCode);
+      // One-shot retry: widen the stop to the exact price the broker demands
+      // (+ a tiny buffer) and scale the TP to keep the same R:R. Only when the
+      // broker told us the minimum AND the corrected level still leaves SL above
+      // (BUY) / below (SELL) the entry on the correct side.
+      if (minStopPrice > 0 && params.stopLoss !== undefined && entryAnchor && entryAnchor > 0) {
+        const isBuy = params.direction === 'BUY';
+        const buffer = Math.abs(entryAnchor) * 0.0002 || 0; // +0.02% drift guard
+        const correctedSl = isBuy ? minStopPrice - buffer : minStopPrice + buffer;
+        const plannedRisk = Math.abs(entryAnchor - params.stopLoss);
+        if (plannedRisk > 0) {
+          const scale = Math.abs(entryAnchor - correctedSl) / plannedRisk;
+          let correctedTp = finalTakeProfit;
+          if (finalTakeProfit !== undefined) {
+            const reward = Math.abs(finalTakeProfit - entryAnchor) * scale;
+            correctedTp = isBuy ? entryAnchor + reward : entryAnchor - reward;
+          }
+          const round = (v: number) => Math.round(v * 100000) / 100000;
+          const retryPayload = { ...orderPayload, stopLevel: round(correctedSl) };
+          if (correctedTp !== undefined) retryPayload.profitLevel = round(correctedTp);
+
+          strapi.log.warn(
+            `[AITrader] 🛡️ ${firstCode} — retrying with SL ${orderPayload.stopLevel}→${retryPayload.stopLevel} ` +
+            `and TP ${orderPayload.profitLevel ?? '-'}→${retryPayload.profitLevel ?? '-'} (same R:R).`
+          );
+          response = await postOrder(retryPayload);
+          // Reflect the levels we actually sent for the re-anchor step below.
+          finalStopLoss = retryPayload.stopLevel;
+          finalTakeProfit = retryPayload.profitLevel;
+        } else {
+          throw firstErr;
+        }
+      } else {
+        throw firstErr;
       }
-    );
+    }
 
     // axios client.post() returns AxiosResponse — need to access .data
     const payload = response.data;
@@ -666,8 +821,8 @@ export async function executeTrade(
         epic,
         direction: params.direction,
         expectedEntryPrice: expectedEntry,
-        stopLoss: params.stopLoss,
-        takeProfit: params.takeProfit,
+        stopLoss: finalStopLoss,
+        takeProfit: finalTakeProfit,
       });
     }
 
