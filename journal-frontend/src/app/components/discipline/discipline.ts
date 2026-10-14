@@ -96,11 +96,70 @@ export class Discipline implements OnInit {
   strategyFormPartialTp: boolean = true;
 
   readonly sessionOptions: { value: string; label: string }[] = [
-    { value: 'asia', label: 'Asia (00:00–09:00 UTC)' },
-    { value: 'australia', label: 'Australia (21:00–06:00 UTC)' },
-    { value: 'london', label: 'London (07:00–16:00 UTC)' },
-    { value: 'newyork', label: 'New York (12:00–21:00 UTC)' },
+    { value: 'asia', label: 'Asia' },
+    { value: 'australia', label: 'Australia' },
+    { value: 'london', label: 'London' },
+    { value: 'newyork', label: 'New York' },
   ];
+
+  /** Session windows in UTC (canonical definition — mirrors the backend). */
+  private readonly sessionWindowsUtc: Record<string, { label: string; from: number; to: number; crosses: boolean }> = {
+    asia: { label: 'Asia', from: 0, to: 540, crosses: false },
+    australia: { label: 'Australia', from: 1260, to: 360, crosses: true },
+    london: { label: 'London', from: 420, to: 960, crosses: false },
+    newyork: { label: 'New York', from: 720, to: 1260, crosses: false },
+  };
+
+  /** This browser's IANA timezone (e.g. "Europe/Zagreb"). */
+  readonly browserTimeZone: string = (() => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; }
+    catch { return 'UTC'; }
+  })();
+
+  /** Offset (minutes) of a zone vs UTC for `at` (DST-aware). */
+  private zoneOffsetMinutes(timeZone: string, at: Date = new Date()): number {
+    const dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone, hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+    const parts = dtf.formatToParts(at);
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value);
+    const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'));
+    return Math.round((asUtc - Math.floor(at.getTime() / 1000) * 1000) / 60000);
+  }
+
+  private fmtMinutes(m: number): string {
+    const norm = ((m % 1440) + 1440) % 1440;
+    const hh = Math.floor(norm / 60).toString().padStart(2, '0');
+    const mm = (norm % 60).toString().padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+
+  /** A session window rendered in the browser's LOCAL time, e.g. "02:00–11:00". */
+  sessionLocalWindow(id: string): { fromLabel: string; toLabel: string; crosses: boolean } | null {
+    const s = this.sessionWindowsUtc[id];
+    if (!s) return null;
+    const off = this.zoneOffsetMinutes(this.browserTimeZone);
+    const from = s.from + off;
+    const to = s.to + off;
+    return { fromLabel: this.fmtMinutes(from), toLabel: this.fmtMinutes(to), crosses: ((from % 1440) + 1440) % 1440 > ((to % 1440) + 1440) % 1440 };
+  }
+
+  /** "Asia (02:00–11:00 local)" — used in the session checkbox table. */
+  sessionOptionLabel(id: string): string {
+    const label = this.sessionWindowsUtc[id]?.label || id;
+    const w = this.sessionLocalWindow(id);
+    return w ? `${label} (${w.fromLabel}–${w.toLabel} local)` : label;
+  }
+
+  /** The canonical UTC window label, e.g. "00:00–09:00 UTC". */
+  sessionUtcLabel(id: string): string {
+    const s = this.sessionWindowsUtc[id];
+    if (!s) return '';
+    return `${this.fmtMinutes(s.from)}–${this.fmtMinutes(s.to)} UTC`;
+  }
+
 
   // Upload state
   isUploading: boolean = false;
@@ -555,27 +614,28 @@ export class Discipline implements OnInit {
   }
 
   // ============================================================
-  // Inactive trading sessions (soft gate) — UTC windows
+  // Inactive trading sessions (soft gate) — evaluated in LOCAL time
   // ============================================================
 
-  private readonly sessionWindows: Record<string, { label: string; from: number; to: number; crosses: boolean }> = {
-    asia: { label: 'Asia', from: 0, to: 540, crosses: false },
-    australia: { label: 'Australia', from: 1260, to: 360, crosses: true },
-    london: { label: 'London', from: 420, to: 960, crosses: false },
-    newyork: { label: 'New York', from: 720, to: 1260, crosses: false },
-  };
-
-  /** Label of the currently-active inactive session, or '' if none. */
+  /**
+   * Label of the currently-active inactive session, or '' if none.
+   * Evaluated in the browser's LOCAL timezone (matching the backend, which now reads
+   * the session window as the user's local wall clock). Returns e.g. "Asia".
+   */
   getActiveInactiveSession(strategy: Strategy): string {
     if (!strategy.inactiveSessions || strategy.inactiveSessions.length === 0) return '';
-    const now = new Date();
-    const nowUtcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+    const nowUtcMinutes = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
+    const off = this.zoneOffsetMinutes(this.browserTimeZone);
     for (const id of strategy.inactiveSessions) {
-      const s = this.sessionWindows[id];
+      const s = this.sessionWindowsUtc[id];
       if (!s) continue;
-      const inSession = s.crosses
-        ? nowUtcMinutes >= s.from || nowUtcMinutes < s.to
-        : nowUtcMinutes >= s.from && nowUtcMinutes < s.to;
+      // Shift the (local) boundaries into UTC minutes and recompute wrapping.
+      const from = (((s.from - off) % 1440) + 1440) % 1440;
+      const to = (((s.to - off) % 1440) + 1440) % 1440;
+      const crosses = from > to;
+      const inSession = crosses
+        ? nowUtcMinutes >= from || nowUtcMinutes < to
+        : nowUtcMinutes >= from && nowUtcMinutes < to;
       if (inSession) return s.label;
     }
     return '';

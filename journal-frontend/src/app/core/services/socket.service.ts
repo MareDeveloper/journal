@@ -42,10 +42,15 @@ export interface TradeAlertEvent {
 
 export interface PriceEngineLogEvent {
   userId: number;
-  phase: 'phase1' | 'phase2' | 'phase3' | 'phase4' | 'session' | 'cooldown' | 'circuit_breaker' | 'heartbeat' | 'daily_limit' | 'market_closed';
+  phase: 'phase1' | 'phase2' | 'phase3' | 'phase4' | 'session' | 'cooldown' | 'circuit_breaker' | 'heartbeat' | 'daily_limit' | 'market_closed' | 'session_gate';
   status: string;
   pair: string;
   timeframe?: string;
+  /** Session pause metadata (phase === 'session_gate', status === 'paused'). */
+  sessionNames?: string;
+  resumeAtLocal?: string;
+  resumeAtUtc?: string;
+  timeZone?: string | null;
   price?: number;
   close?: number;
   zoneMin?: number;
@@ -300,6 +305,19 @@ export class SocketService implements OnDestroy {
       filter(data => {
         return this.userId === null || data.userId === this.userId;
       })
+    );
+  }
+
+  /**
+   * Observable za "session gate" pauze — strategija je pauzirana jer je u toku
+   * neaktivna trading sesija. UI prikazuje crveni baner. Filtrira po korisniku i
+   * emituje samo `session_gate`/`paused` događaje.
+   */
+  onSessionGate(): Observable<PriceEngineLogEvent> {
+    return this.priceEngineLogSubject.asObservable().pipe(
+      filter(data => (data.userId === 0 || this.userId === null || data.userId === this.userId)
+        && data.phase === 'session_gate'
+        && data.status === 'paused')
     );
   }
 

@@ -18,6 +18,26 @@ export default {
         middlewares: ['global::rate-limiter'],
       },
     },
+    // Lightweight: capture the browser timezone on app load / login
+    {
+      method: 'POST',
+      path: '/user-settings/timezone',
+      handler: 'user-settings.setTimezone',
+      config: {
+        policies: [],
+        middlewares: ['global::rate-limiter'],
+      },
+    },
+    // Session windows (UTC + the caller's LOCAL windows) for the UI
+    {
+      method: 'GET',
+      path: '/user-settings/sessions',
+      handler: 'user-settings.getSessions',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
     // Owner-only: Get all registered users
     {
       method: 'GET',

@@ -299,6 +299,10 @@ export default {
         // Custom API
         'api::user-settings.user-settings.updateMe',
         'api::user-settings.user-settings.getMe',
+        // Session windows (UTC + local) + current session-gate status for the UI,
+        // and the lightweight timezone sync called on app load.
+        'api::user-settings.user-settings.getSessions',
+        'api::user-settings.user-settings.setTimezone',
         // AI Config (regular users can read their own config)
         'api::ai-config.ai-config.getConfig',
         // Agent AI Mentor

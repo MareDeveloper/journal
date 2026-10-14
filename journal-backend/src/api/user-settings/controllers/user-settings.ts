@@ -1,5 +1,6 @@
 import { encrypt } from '../../../utils/encryption';
 import { isNewsProviderConfigured } from '../../../services/news-filter';
+import { TRADING_SESSIONS, sessionLocalWindow, isInAnyInactiveSession, getTradingSession } from '../../../services/trading-sessions';
 
 /**
  * Normalize an incoming `news_guard_events` value (array | JSON-encoded array |
@@ -22,6 +23,64 @@ function normalizeEventList(raw: any): string[] {
     }
   }
   return list.map((e) => String(e).trim().toUpperCase()).filter(Boolean);
+}
+
+/**
+ * Validate an incoming IANA timezone (e.g. "Europe/Zagreb"). Returns the trimmed
+ * string only when `Intl` accepts it; otherwise `null` (so the field is cleared and
+ * the session gate safely falls back to UTC). Never throws.
+ */
+function normalizeTimeZone(raw: any): string | null {
+  if (typeof raw !== 'string') return null;
+  const tz = raw.trim();
+  if (!tz || tz.length > 64) return null;
+  try {
+    // Throws for an unknown IANA zone → we drop it.
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return tz;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Which of the user's ACTIVE strategies are currently paused by a session window?
+ * Pure over the stored plan + timezone; used to show the "paused" banner on load
+ * (independent of any socket emit). Returns one entry per gated strategy.
+ */
+function resolveCurrentlyGatedStrategies(
+  dbUser: any,
+  timeZone: string | null
+): Array<{ strategyId: string; strategyName: string; sessionNames: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null }> {
+  const out: Array<{ strategyId: string; strategyName: string; sessionNames: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null }> = [];
+  try {
+    const strategies = dbUser?.trading_plan?.strategies;
+    if (!Array.isArray(strategies)) return out;
+    const now = new Date();
+    for (const s of strategies) {
+      if (!s || s.active === false) continue;
+      const ids = Array.isArray(s.inactiveSessions)
+        ? s.inactiveSessions.filter((x: any) => typeof x === 'string' && getTradingSession(x.trim().toLowerCase()))
+        : [];
+      if (ids.length === 0) continue;
+      if (!isInAnyInactiveSession(ids.map((x: string) => x.trim().toLowerCase()), now, timeZone)) continue;
+
+      const names = ids.map((id: string) => getTradingSession(id)?.label || id).join(', ');
+      const w = sessionLocalWindow(ids[0], timeZone);
+      const utcWin = getTradingSession(ids[0]);
+      out.push({
+        strategyId: typeof s.id === 'string' ? s.id : '',
+        strategyName: s.title || 'Strategy',
+        sessionNames: names,
+        resumeAt: w?.toLabel || '',
+        resumeAtUtc: utcWin?.toLabel || '',
+        timeZone,
+      });
+    }
+  } catch {
+    // best-effort
+  }
+  return out;
 }
 
 /**
@@ -148,7 +207,7 @@ export default {
       return ctx.unauthorized('You must be logged in');
     }
 
-    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_max_daily_trades, ai_trader_environment, ai_monitor_auto_execute, auto_trade_runs_logged_out, partial_tp_default, news_guard_enabled, news_guard_events, validated_entry_mode } = ctx.request.body;
+    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_max_daily_trades, ai_trader_environment, ai_monitor_auto_execute, auto_trade_runs_logged_out, partial_tp_default, news_guard_enabled, news_guard_events, validated_entry_mode, timezone } = ctx.request.body;
 
     // Only allow updating specific fields
     const updateData: any = {};
@@ -171,6 +230,9 @@ export default {
       updateData.news_guard_events = normalizeEventList(news_guard_events);
     }
     if (validated_entry_mode !== undefined) updateData.validated_entry_mode = !!validated_entry_mode;
+    // Browser-reported IANA timezone (e.g. "Europe/Zagreb"). Validated so a bad
+    // value can never reach Intl and break the session gate.
+    if (timezone !== undefined) updateData.timezone = normalizeTimeZone(timezone);
 
     if (Object.keys(updateData).length === 0) {
       return ctx.badRequest('No valid fields to update');
@@ -297,9 +359,118 @@ export default {
   },
 
   /**
+   * POST /user-settings/timezone
+   * Lightweight endpoint the frontend calls on app load / login with the browser's
+   * IANA timezone (Intl...timeZone). Kept separate from updateMe so a page visit
+   * does not require sending the whole settings payload. No-op when unchanged.
+   */
+  async setTimezone(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in');
+    }
+
+    const tz = normalizeTimeZone(ctx.request.body?.timezone);
+
+    try {
+      let numericId: number;
+      if (typeof user.id === 'number') {
+        numericId = user.id;
+      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
+        numericId = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id },
+        });
+        if (!userByDocId) return ctx.notFound('User not found');
+        numericId = userByDocId.id;
+      }
+
+      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: numericId },
+      });
+      if (!dbUser) return ctx.notFound('User not found');
+
+      // Only write when it actually changed — avoids needless DB writes on load.
+      if ((dbUser.timezone || null) !== (tz || null)) {
+        await strapi.db.query('plugin::users-permissions.user').update({
+          where: { id: numericId },
+          data: { timezone: tz },
+        });
+        strapi.log.info(`[UserSettings] Timezone for user ${numericId} set to ${tz || '(none)'}`);
+      }
+
+      return { ok: true, timezone: tz };
+    } catch (error) {
+      strapi.log.error('Failed to set user timezone:', error);
+      return ctx.badRequest(error.message);
+    }
+  },
+
+  /**
+   * GET /user-settings/sessions
+   * Returns every trading-session window in BOTH UTC (canonical) and the caller's
+   * local timezone, so the UI can display "Asia (02:00–11:00 local)" next to the
+   * UTC label. `timeZone` is echoed so the client knows which zone was used.
+   */
+  async getSessions(ctx) {
+    const user = ctx.state.user;
+    if (!user) {
+      return ctx.unauthorized('You must be logged in');
+    }
+
+    try {
+      let numericId: number | null = null;
+      if (typeof user.id === 'number') {
+        numericId = user.id;
+      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
+        numericId = parseInt(user.id, 10);
+      } else {
+        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { documentId: user.id },
+        });
+        numericId = userByDocId?.id ?? null;
+      }
+
+      let timeZone: string | null = null;
+      let dbUser: any = null;
+      if (numericId != null) {
+        dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: { id: numericId },
+        });
+        timeZone = typeof dbUser?.timezone === 'string' && dbUser.timezone.trim()
+          ? dbUser.timezone.trim()
+          : null;
+      }
+
+      const sessions = TRADING_SESSIONS.map((s) => {
+        const local = sessionLocalWindow(s.id, timeZone);
+        return {
+          id: s.id,
+          label: s.label,
+          utc: { from: s.fromLabel, to: s.toLabel },
+          // null when no timezone is known → the UI shows UTC only.
+          local: local
+            ? { from: local.fromLabel, to: local.toLabel, crossesMidnight: local.crossesMidnight }
+            : null,
+        };
+      });
+
+      // Which ACTIVE strategies are currently paused by a session window? Lets the UI
+      // show the "paused" banner deterministically on load, without waiting for a
+      // socket emit (which only fires while an engine tick is processing).
+      const activeGate = resolveCurrentlyGatedStrategies(dbUser, timeZone);
+
+      return { ok: true, timeZone, sessions, activeGate };
+    } catch (error) {
+      strapi.log.error('Failed to read sessions:', error);
+      return ctx.badRequest(error.message);
+    }
+  },
+
+  /**
    * GET /user-settings/users
    * Returns all registered users (only for the app owner).
-   * Used by the AI Settings page to let the owner manage auto-execute permissions.
    */
   async getAllUsers(ctx) {
     const user = ctx.state.user;

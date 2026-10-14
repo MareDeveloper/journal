@@ -531,17 +531,41 @@
                 <div class="form-group">
                     <label>Inactive trading sessions</label>
                     <p class="text-hint">
-                        Pick the sessions (UTC) during which this strategy will be paused. It turns back on automatically when the session ends.
+                        Pick the sessions during which this strategy will be paused. Times are shown in your
+                        <strong>local time</strong> ({{ browserTimeZone }}); the UTC window is in the right column.
+                        It turns back on automatically when the session ends.
                     </p>
-                    <div class="session-checkboxes">
-                        <label class="checkbox-label" *ngFor="let opt of sessionOptions">
-                            <input type="checkbox"
-                                   [checked]="strategyFormInactiveSessions.includes(opt.value)"
-                                   (change)="toggleInactiveSession(opt.value, $event)">
-                            <span class="checkbox-custom"></span>
-                            <span>{{ opt.label }}</span>
-                        </label>
-                    </div>
+                    <table class="session-table">
+                        <thead>
+                            <tr>
+                                <th class="session-col-on">OFF</th>
+                                <th>Session</th>
+                                <th>Local ({{ browserTimeZone }})</th>
+                                <th>UTC</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr *ngFor="let opt of sessionOptions">
+                                <td class="session-col-on">
+                                    <label class="checkbox-label">
+                                        <input type="checkbox"
+                                               [checked]="strategyFormInactiveSessions.includes(opt.value)"
+                                               (change)="toggleInactiveSession(opt.value, $event)">
+                                        <span class="checkbox-custom"></span>
+                                    </label>
+                                </td>
+                                <td class="session-name">{{ opt.label }}</td>
+                                <td class="session-local">
+                                    <ng-container *ngIf="sessionLocalWindow(opt.value) as w">
+                                        {{ w.fromLabel }}–{{ w.toLabel }}
+                                    </ng-container>
+                                </td>
+                                <td class="session-utc">
+                                    {{ sessionUtcLabel(opt.value) }}
+                                </td>
+                            </tr>
+                        </tbody>
+                    </table>
                 </div>
             </div>
 

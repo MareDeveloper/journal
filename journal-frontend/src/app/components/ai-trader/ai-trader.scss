@@ -3025,3 +3025,33 @@ body.col-resizing {
 }
 
 
+
+/* Trading-session pause banner (red) — explains a silent "nothing is trading". */
+.session-gate-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0.75rem 1rem 0;
+  padding: 0.7rem 0.9rem;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  border-left: 4px solid #ef4444;
+  color: #ef4444;
+  font-size: 0.85rem;
+  line-height: 1.35;
+
+  i {
+    font-size: 1rem;
+    flex-shrink: 0;
+  }
+
+  .session-gate-text {
+    color: var(--text-primary, #e5e7eb);
+
+    strong {
+      color: #ef4444;
+    }
+  }
+}
+

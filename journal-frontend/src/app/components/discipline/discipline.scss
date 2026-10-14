@@ -1481,6 +1481,61 @@ textarea.add-input {
     margin-top: 0.25rem;
 }
 
+/* Inactive session TABLE (local + UTC times) */
+.session-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 0.35rem;
+    font-size: 0.85rem;
+
+    th {
+        text-align: left;
+        font-weight: 600;
+        color: var(--text-secondary);
+        font-size: 0.72rem;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+        padding: 0.35rem 0.5rem;
+        border-bottom: 1px solid var(--border-color, rgba(148, 163, 184, 0.25));
+    }
+
+    td {
+        padding: 0.35rem 0.5rem;
+        border-bottom: 1px solid var(--border-color, rgba(148, 163, 184, 0.12));
+        vertical-align: middle;
+    }
+
+    tr:last-child td {
+        border-bottom: none;
+    }
+
+    .session-col-on {
+        width: 42px;
+        text-align: center;
+    }
+
+    .session-name {
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+
+    .session-local {
+        color: var(--primary-color, #3b82f6);
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .session-utc {
+        color: var(--text-secondary);
+        font-variant-numeric: tabular-nums;
+    }
+
+    .checkbox-label {
+        margin: 0;
+        justify-content: center;
+    }
+}
+
 /* Auto-Trade toggle switch in card-actions */
 .auto-trade-toggle {
     position: relative;
