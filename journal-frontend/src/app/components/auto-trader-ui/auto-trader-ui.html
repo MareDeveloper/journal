@@ -6,6 +6,16 @@
     {{ errorMessage }}
   </div>
 
+  <!-- Trading-session pause banner (red) -->
+  <div class="session-gate-banner" *ngIf="sessionGate">
+    <i class="fa-solid fa-clock"></i>
+    <span class="session-gate-text">
+      <strong>Trading paused</strong> — {{ sessionGate.names }} session active.
+      <ng-container *ngIf="sessionGate.resumeAt">Resumes at {{ sessionGate.resumeAt }} local<ng-container *ngIf="sessionGate.timeZone"> ({{ sessionGate.timeZone }})</ng-container><ng-container *ngIf="sessionGate.resumeAtUtc"> / {{ sessionGate.resumeAtUtc }} UTC</ng-container>.</ng-container>
+      The Auto-Trader will resume automatically when the session ends.
+    </span>
+  </div>
+
   <div class="auto-trader-layout" *ngIf="!errorMessage" [class.left-collapsed]="leftColumnCollapsed">
 
     <button class="left-reveal-btn" *ngIf="leftColumnCollapsed" (click)="toggleLeftColumn()" title="Expand left panel">

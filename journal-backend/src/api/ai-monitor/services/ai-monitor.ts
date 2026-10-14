@@ -183,6 +183,9 @@ function scheduleAutoExecute(
           ? (gateUser as any).trading_plan.strategies
           : [];
         const pairUpperGate = String(pair).toUpperCase();
+        const gateTimeZone = typeof (gateUser as any)?.timezone === 'string' && (gateUser as any).timezone.trim()
+          ? (gateUser as any).timezone.trim()
+          : null;
         const applicableGate = gateStrategies.filter((s: any) => {
           if (!s || s.active === false) return false;
           const sPairs = Array.isArray(s.pairs) ? s.pairs : [];
@@ -192,7 +195,7 @@ function scheduleAutoExecute(
         if (
           applicableGate.length > 0 &&
           applicableGate.every((s: any) =>
-            isInAnyInactiveSession(normalizeInactiveSessions(s.inactiveSessions))
+            isInAnyInactiveSession(normalizeInactiveSessions(s.inactiveSessions), new Date(), gateTimeZone)
           )
         ) {
           strapi.log.info(
@@ -1030,6 +1033,9 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
           ? (dbUser as any).trading_plan.strategies
           : [];
         const pairUpper = String(pair).toUpperCase();
+        const monitorTimeZone = typeof (dbUser as any)?.timezone === 'string' && (dbUser as any).timezone.trim()
+          ? (dbUser as any).timezone.trim()
+          : null;
         const applicableStrategies = strategies.filter((s: any) => {
           if (!s || s.active === false) return false;
           const pairs = Array.isArray(s.pairs) ? s.pairs : [];
@@ -1039,7 +1045,7 @@ export async function checkPairForSetup(strapi: any, userId: number, pair: strin
         if (
           applicableStrategies.length > 0 &&
           applicableStrategies.every((s: any) =>
-            isInAnyInactiveSession(normalizeInactiveSessions(s.inactiveSessions))
+            isInAnyInactiveSession(normalizeInactiveSessions(s.inactiveSessions), new Date(), monitorTimeZone)
           )
         ) {
           strapi.log.info(

@@ -92,6 +92,11 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   // Engine logs
   engineLogs: PriceEngineLogEvent[] = [];
   engineLogsCollapsed: boolean = false;
+
+  /** Active "paused by trading session" banner (red). null = not paused. */
+  sessionGate: { names: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null } | null = null;
+  private sessionGateSub: Subscription | null = null;
+  private sessionGateExpiryTimer: any = null;
   private readonly MAX_ENGINE_LOGS = 500;
   /** localStorage key so engine logs survive page changes / refresh / logout. */
   private readonly ENGINE_LOG_STORAGE_KEY = 'auto_trader_engine_logs';
@@ -206,6 +211,17 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       this.cdr.detectChanges();
     });
 
+    // Red "paused by trading session" banner.
+    this.sessionGateSub = this.socketService.onSessionGate().subscribe((log) => {
+      if ((log as any).source && (log as any).source !== 'auto-trader') return;
+      this.showSessionGate(log.sessionNames || 'market', log.resumeAtLocal || '', log.resumeAtUtc || '', log.timeZone ?? null);
+    });
+    // Also surface a gate already present in the restored logs (page just opened).
+    this.restoreSessionGateFromLogs();
+    // Deterministic: ask the server which strategies are paused right now, so the
+    // banner shows on load even if no socket emit happens (e.g. no tick yet).
+    this.checkSessionGate();
+
     this.tradeLogRefreshTimer = setInterval(() => {
       this.loadTodaysLog();
     }, this.TRADE_LOG_REFRESH_INTERVAL);
@@ -216,6 +232,8 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   ngOnDestroy() {
     if (this.engineLogSub) this.engineLogSub.unsubscribe();
     if (this.aiReasoningSub) this.aiReasoningSub.unsubscribe();
+    if (this.sessionGateSub) this.sessionGateSub.unsubscribe();
+    if (this.sessionGateExpiryTimer) { clearTimeout(this.sessionGateExpiryTimer); this.sessionGateExpiryTimer = null; }
     this.persistAiReasoningLogs();
     if (this.tradeLogRefreshTimer) {
       clearInterval(this.tradeLogRefreshTimer);
@@ -226,6 +244,57 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   /** Vraća validan environment string ('demo' ili 'real'), nikad null/undefined */
   private getValidEnvironment(): 'demo' | 'real' {
     return this.settings.environment === 'real' ? 'real' : 'demo';
+  }
+
+  /**
+   * Ask the server which strategies are paused right now and show the banner.
+   * Deterministic fallback for the socket emit (fires only while a tick runs).
+   */
+  private checkSessionGate(): void {
+    this.authService.getSessionStatus().subscribe({
+      next: (res) => {
+        // If the server has no timezone on record yet (banner would show UTC for
+        // "local"), push ours now (forced, bypassing the localStorage marker) and
+        // re-check once so the local time is correct.
+        if (!res?.timeZone) {
+          this.authService.syncTimezone(true);
+          return;
+        }
+        const gate = res?.activeGate && res.activeGate[0];
+        if (gate) {
+          this.showSessionGate(gate.sessionNames || 'market', gate.resumeAt || '', gate.resumeAtUtc || '', gate.timeZone ?? null);
+        }
+      },
+      error: () => { /* non-fatal */ },
+    });
+  }
+
+  /**
+   * Show the red "paused by trading session" banner. Auto-hides after the TTL
+   * (the backend re-emits every 5 min while the session is active, refreshing it).
+   */
+  private showSessionGate(names: string, resumeAt: string, resumeAtUtc: string, timeZone: string | null): void {
+    this.sessionGate = { names, resumeAt, resumeAtUtc, timeZone };
+    if (this.sessionGateExpiryTimer) clearTimeout(this.sessionGateExpiryTimer);
+    // 6 minutes > the backend's 5-minute re-emit interval.
+    this.sessionGateExpiryTimer = setTimeout(() => {
+      this.sessionGate = null;
+      this.cdr.detectChanges();
+    }, 6 * 60 * 1000);
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * On page open, if the most recent restored engine log is a session-gate pause,
+   * surface the banner immediately (instead of waiting for the next 5-min re-emit).
+   */
+  private restoreSessionGateFromLogs(): void {
+    const latest = this.engineLogs.find(
+      (l) => l.phase === 'session_gate' && l.status === 'paused'
+    );
+    if (latest) {
+      this.showSessionGate(latest.sessionNames || 'market', latest.resumeAtLocal || '', latest.resumeAtUtc || '', latest.timeZone ?? null);
+    }
   }
 
   loadUserSettings() {
@@ -442,6 +511,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
       case 'market_closed': return 'fa-moon';
       case 'daily_limit': return 'fa-ban';
       case 'circuit_breaker': return 'fa-shield-halved';
+      case 'session_gate': return 'fa-clock';
       default: return 'fa-circle';
     }
   }
@@ -459,6 +529,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     if (log.status === 'spread_warning') return 'fa-triangle-exclamation';
     if (log.status === 'reset') return 'fa-circle-check';
     if (log.status === 'skipped_spread') return 'fa-circle-xmark';
+    if (log.status === 'paused') return 'fa-pause';
     return 'fa-circle';
   }
 
@@ -475,6 +546,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     if (log.status === 'activated' || log.status === 'spread_warning') return 'log-warning';
     if (log.status === 'reset') return 'log-success';
     if (log.status === 'skipped_spread') return 'log-fail';
+    if (log.phase === 'session_gate' || log.status === 'paused') return 'log-fail';
     return 'log-info';
   }
 

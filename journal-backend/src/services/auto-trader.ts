@@ -19,7 +19,7 @@ import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
 import { nodeDecisionFunnel } from './node-decision';
 import type { TrendMode } from './node-decision';
-import { isInAnyInactiveSession, resolveActiveStrategyInactiveSessions } from './trading-sessions';
+import { resolveSessionGateContext, normalizeInactiveSessions, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
@@ -190,6 +190,20 @@ export class AutoTrader {
   private readonly DAILY_TRADE_COUNT_FAILURE_BACKOFF_MS = 15 * 1000; // 15 sekundi
 
   /**
+   * Cache of each user's LIVE session-gate context (timezone + per-strategy inactive
+   * sessions), short TTL. The tick handler runs many times/second per config, so one
+   * DB read per TTL per user is plenty; edits still reach the gate within the TTL.
+   */
+  private sessionGateCache: Map<number, { timeZone: string | null; byStrategyId: Map<string, string[]>; at: number }> = new Map();
+  private readonly SESSION_GATE_CACHE_TTL_MS = 15 * 1000; // 15 sekundi
+
+  /** Throttle for the visible "paused by session" engine log (ms since epoch). */
+  private sessionPausedLogAt: Map<string, number> = new Map();
+
+  /** In-flight refresh promise — serializes concurrent refresh() calls. */
+  private refreshInFlight: Promise<void> | null = null;
+
+  /**
    * Keš za MarketContext (cene, sveće, trend) — izbegava Capital.com API rate limit.
    * Pošto se sveće formiraju na 5-15 minuta, nema potrebe za dohvatanjem češće od 30s.
    * key: `${userId}:${pair}:${timeframe}`, value: { marketCtx, timestamp }
@@ -298,6 +312,20 @@ export class AutoTrader {
   }
 
   async refresh(): Promise<void> {
+    // Serialize concurrent refreshes (a plan save + a settings save can land at the
+    // same time). Without this, two interleaved loadConfigs()/unsubscribe/subscribe
+    // passes could leave configs and WS subscriptions inconsistent.
+    if (this.refreshInFlight) {
+      this.strapi.log.info('[AutoTrader] 🔄 Refresh already in progress — coalescing.');
+      return this.refreshInFlight;
+    }
+    this.refreshInFlight = this.doRefresh().finally(() => {
+      this.refreshInFlight = null;
+    });
+    return this.refreshInFlight;
+  }
+
+  private async doRefresh(): Promise<void> {
     this.strapi.log.info('[AutoTrader] 🔄 Refreshing auto-trade configs...');
     // Obriši keširani market context — strategija je možda promenjena
     // (style/timeframe/pair), pa stari kontekst/zone ne smeju da se koriste.
@@ -400,18 +428,23 @@ export class AutoTrader {
       const state = this.states.get(key);
       if (!state || !state.active) continue;
 
-      // Trading session soft gate: preskoči config ako je strategija trenutno u
-      // neaktivnoj sesiji (runtime provera — čim sesija prođe, ponovo radi).
+      // Trading session soft gate: preskoči config ako je NJEGOVA strategija trenutno
+      // u neaktivnoj sesiji (runtime provera — čim sesija prođe, ponovo radi).
       //
       // The list is resolved LIVE from the stored plan instead of `config.inactiveSessions`
       // (which is only as fresh as the last loadConfigs()/refresh()). A strategy edited
       // while the server is up used to keep trading through a session the user had just
       // marked inactive. `risk-settings.ts` does the same for the risk %.
-      const liveInactiveSessions = await resolveActiveStrategyInactiveSessions(
-        this.strapi,
-        config.userId
-      );
-      if (isInAnyInactiveSession(liveInactiveSessions)) {
+      //
+      // PER-STRATEGY + TIMEZONE: gated on `config.strategyId`'s own list, evaluated in
+      // the user's local timezone when set — so pausing Asia on one strategy never
+      // silences another, and the window matches the user's wall clock.
+      const gateContext = await this.getSessionGateContext(config.userId);
+      if (isStrategyGatedBySessions(gateContext.byStrategyId, config.strategyId, config.inactiveSessions, gateContext.timeZone)) {
+        const liveSessions = gateContext.byStrategyId.get(config.strategyId);
+        const inactiveSessions =
+          liveSessions !== undefined ? liveSessions : normalizeInactiveSessions(config.inactiveSessions);
+        this.emitSessionPaused(config, inactiveSessions, gateContext.timeZone);
         continue;
       }
 
@@ -2801,6 +2834,75 @@ ${checklistStr}
       this.dailyTradeCountCache.set(cacheKey, { count: 0, timestamp: Date.now(), failed: true });
       return 0; // fail-safe — ne blokiramo na grešci
     }
+  }
+
+  /**
+   * Read a user's LIVE session-gate context (timezone + per-strategy inactive
+   * sessions), with a short TTL cache. Keeps the tick loop from hitting the DB on
+   * every tick while still reflecting plan edits within the TTL.
+   */
+  private async getSessionGateContext(
+    userId: number
+  ): Promise<{ timeZone: string | null; byStrategyId: Map<string, string[]> }> {
+    const now = Date.now();
+    const cached = this.sessionGateCache.get(userId);
+    if (cached && now - cached.at < this.SESSION_GATE_CACHE_TTL_MS) {
+      return { timeZone: cached.timeZone, byStrategyId: cached.byStrategyId };
+    }
+    const ctx = await resolveSessionGateContext(this.strapi, userId);
+    this.sessionGateCache.set(userId, { ...ctx, at: now });
+    return ctx;
+  }
+
+  /**
+   * Emit a throttled, visible reason why a strategy is paused by the session gate —
+   * the UI shows this as a red banner. Keyed per strategy, at most once per 5 min.
+   */
+  private emitSessionPaused(
+    config: AutoTradeConfig,
+    inactiveSessions: string[],
+    timeZone: string | null
+  ): void {
+    if (inactiveSessions.length === 0) return;
+    const key = `session_paused:${config.userId}:${config.strategyId}`;
+    const last = this.sessionPausedLogAt.get(key) || 0;
+    if (Date.now() - last < 300_000) return;
+    this.sessionPausedLogAt.set(key, Date.now());
+
+    const names = inactiveSessions.map((id) => getTradingSession(id)?.label || id).join(', ');
+    let resume = '';
+    let resumeUtc = '';
+    for (const id of inactiveSessions) {
+      const win = sessionLocalWindow(id, timeZone);
+      if (win) { resume = win.toLabel; }
+      const utcWin = getTradingSession(id);
+      if (utcWin) { resumeUtc = utcWin.toLabel; }
+      if (win || utcWin) break;
+    }
+
+    this.strapi.log.info(
+      `[AutoTrader] ⏸️ Paused (${names} session) — ${config.pair} / ${config.strategyName}` +
+      `${resume ? `, resumes ${resume}${timeZone ? ' local' : ' UTC'}` : ''}`
+    );
+
+    this.emitSocketEvent('price-engine:log', {
+      userId: config.userId,
+      phase: 'session_gate',
+      status: 'paused',
+      pair: config.pair,
+      timeframe: config.timeframe,
+      strategyName: config.strategyName,
+      source: 'auto-trader',
+      sessionNames: names,
+      resumeAtLocal: resume,
+      resumeAtUtc: resumeUtc,
+      timeZone,
+      message:
+        `⏸️ Paused — ${names} session${inactiveSessions.length > 1 ? 's' : ''} active` +
+        `${resume ? ` (resumes ${resume} local${resumeUtc ? ` / ${resumeUtc} UTC` : ''})` : ''}. ` +
+        `Strategy "${config.strategyName}" is not trading.`,
+      timestamp: Date.now(),
+    });
   }
 
   private resetDailyCounterIfNeeded(state: AutoTradeState): void {

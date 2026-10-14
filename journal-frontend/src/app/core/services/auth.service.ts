@@ -116,6 +116,8 @@ export class AuthService {
         this.storeToken(response.jwt);
         // Posle logovanja, učitaj account_type sa servera
         this.loadAccountTypeFromServer();
+        // Capture the browser timezone for the current session.
+        this.syncTimezone();
 
         if (!rememberMe) {
           this.clearRefreshToken();
@@ -146,6 +148,7 @@ export class AuthService {
         if (jwt) this.storeToken(jwt);
         this.storeRefreshToken(res?.data?.refreshToken, res?.data?.expiresAt);
         this.loadAccountTypeFromServer();
+        this.syncTimezone();
       }),
       map(() => true),
       catchError(() => {
@@ -422,6 +425,18 @@ export class AuthService {
     return this.http.post(`${this.apiUrl}/user-settings/toggle-auto-trade-access`, { userId, allow });
   }
 
+  /**
+   * GET /user-settings/sessions — session windows (UTC + local) plus the list of
+   * strategies currently paused by an inactive session (`activeGate`). Lets the UI
+   * show the "paused" banner deterministically on load.
+   */
+  getSessionStatus(): Observable<{
+    timeZone: string | null;
+    activeGate: Array<{ strategyId: string; strategyName: string; sessionNames: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null }>;
+  }> {
+    return this.http.get<any>(`${this.apiUrl}/user-settings/sessions`);
+  }
+
   private loadAccountTypeFromServer(): void {
     this.getCurrentUser().subscribe({
       next: () => {
@@ -437,7 +452,42 @@ export class AuthService {
   private loadInitialAccountType(): void {
     if (this.isLoggedIn()) {
       this.loadAccountTypeFromServer();
+      // Capture the browser's IANA timezone on every app load (first visit / refresh)
+      // so a device/timezone change is picked up without an explicit re-login.
+      this.syncTimezone();
     }
+  }
+
+  /**
+   * POST the browser's IANA timezone to the backend so the session gate can be
+   * evaluated/displayed in the user's LOCAL time. Called on app load and after
+   * login/refresh. Best-effort — never blocks or throws.
+   *
+   * NOTE: `Intl...timeZone` reflects the DEVICE zone, so moving to another country
+   * (new zone) is picked up automatically on the next app load.
+   */
+  syncTimezone(force: boolean = false): void {
+    if (!this.isLoggedIn()) return;
+    let tz: string | undefined;
+    try {
+      tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch {
+      tz = undefined;
+    }
+    if (!tz) return;
+
+    // Skip ONLY when unchanged since the last successful sync AND not forced.
+    // `force` is used when we learn the server has no timezone (e.g. the banner
+    // showed UTC because `user.timezone` was empty), so a stale localStorage marker
+    // can never permanently prevent the server from learning the zone.
+    if (!force && localStorage.getItem('synced_timezone') === tz) return;
+
+    this.http.post(`${this.apiUrl}/user-settings/timezone`, { timezone: tz }).subscribe({
+      next: () => localStorage.setItem('synced_timezone', tz!),
+      error: () => {
+        // Non-fatal — the server keeps its previous value (or UTC fallback).
+      },
+    });
   }
 
   private storeToken(token: string): void {

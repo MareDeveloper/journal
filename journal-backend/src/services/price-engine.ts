@@ -31,7 +31,7 @@ import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-c
 import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK, STYLE_LLM_CANDLE_COUNT, DEFAULT_LLM_CANDLE_COUNT } from './sl-tp-calculator';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
-import { isInAnyInactiveSession, resolveActiveStrategyInactiveSessions } from './trading-sessions';
+import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions } from './trading-sessions';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 
@@ -175,15 +175,22 @@ export class PriceEngine {
   /** Key: epic (npr. "EURUSD"), Value: niz zona za taj epic */
 
   /**
-   * Cache of each user's LIVE `inactiveSessions`, with a short TTL.
+   * Cache of each user's LIVE session-gate context, with a short TTL:
+   *   { timeZone, byStrategyId }  (see resolveSessionGateContext).
    *
    * Zones bake `inactiveSessions` in at parse time, so an edit made while the
    * server runs would not reach the gate until the next re-parse. We re-read the
-   * value from the DB instead — but the tick loop fires many times per second per
-   * epic, so a per-user TTL keeps that to at most one query every `TTL` ms.
+   * value LIVE from the DB instead — but the tick loop fires many times per second
+   * per epic, so a per-user TTL keeps that to at most one query every `TTL` ms.
+   *
+   * The gate is PER-STRATEGY: a session marked inactive on strategy A must not
+   * silence strategy B (zones carry their own `strategyId`).
    */
-  private inactiveSessionsCache: Map<number, { ids: string[]; at: number }> = new Map();
+  private sessionGateCache: Map<number, { timeZone: string | null; byStrategyId: Map<string, string[]>; at: number }> = new Map();
   private static readonly INACTIVE_SESSIONS_TTL_MS = 30_000;
+
+  /** Throttle for the visible "paused by session gate" engine log (ms since epoch). */
+  private sessionGateLogAt: Map<string, number> = new Map();
 
   /** Zadnje poznate cene po epic-u */
   private lastPrices: Map<string, PriceTick> = new Map();
@@ -918,16 +925,36 @@ export class PriceEngine {
     // provera — čim sesija prođe, zona ponovo postaje aktivna bez re-parse.
     //
     // Zones cache `inactiveSessions` from parse time, so a strategy edited while the
-    // server is up would keep its OLD list until a re-parse. Resolve the CURRENT list
+    // server is up would keep its OLD list until a re-parse. Resolve the CURRENT state
     // per user (cached for a short TTL — a tick loop runs many times per second and a
     // DB hit per tick per zone would be wasteful).
-    const sessionGateByUser = new Map<number, string[]>();
+    //
+    // PER-STRATEGY: the gate is keyed on the ZONE's own strategy (not the user), so a
+    // session marked inactive on strategy A no longer silences strategy B. The
+    // evaluation is done in the USER's local timezone when one is on record.
+    const gateByUser = new Map<number, { timeZone: string | null; byStrategyId: Map<string, string[]> }>();
     for (const zoneUserId of new Set(allZones.map(z => z.userId))) {
-      sessionGateByUser.set(zoneUserId, await this.getLiveInactiveSessions(zoneUserId));
+      gateByUser.set(zoneUserId, await this.getSessionGateContext(zoneUserId));
     }
-    const zones = allZones.filter(
-      z => !isInAnyInactiveSession(sessionGateByUser.get(z.userId) || [])
-    );
+    const isZoneGated = (z: any): boolean => {
+      const gate = gateByUser.get(z.userId);
+      if (!gate) return false;
+      // Prefer the LIVE per-strategy list; fall back to the zone's parsed copy when
+      // the strategy id is unknown (legacy zone) so we never fail-open unexpectedly.
+      return isStrategyGatedBySessions(gate.byStrategyId, z.strategyId, z.inactiveSessions, gate.timeZone);
+    };
+
+    // Emit a visible "paused" log for zones hidden by the session gate (throttled per
+    // strategy), so the UI can explain why nothing is happening instead of going dark.
+    const hiddenBySession: any[] = [];
+    const zones = allZones.filter(z => {
+      if (isZoneGated(z)) {
+        hiddenBySession.push(z);
+        return false;
+      }
+      return true;
+    });
+    if (hiddenBySession.length > 0) this.emitSessionGateLogs(hiddenBySession, gateByUser);
     if (zones.length === 0) return;
 
     // ============================================
@@ -3858,23 +3885,87 @@ requirements that are literally listed in the strategy description or the checkl
    * Ako limit nije postavljen ili je 0, smatra se da nema ograničenja.
    */
   /**
-   * Read a user's CURRENT `inactiveSessions` for the strategy that owns auto-trading,
-   * with a short TTL cache (see `inactiveSessionsCache`).
+   * Read a user's CURRENT session-gate context (timezone + per-strategy inactive
+   * sessions), with a short TTL cache (see `sessionGateCache`).
    *
    * Zones store `inactiveSessions` from parse time, so relying on the zone copy meant
    * an edit made while the server was running would not take effect until the next
    * re-parse — the strategy kept trading through a session the user had just paused.
+   *
+   * PER-STRATEGY: the context maps each strategy id to its own list, so pausing Asia
+   * on one strategy no longer mutes the user's other strategies.
    */
-  private async getLiveInactiveSessions(userId: number): Promise<string[]> {
+  private async getSessionGateContext(
+    userId: number
+  ): Promise<{ timeZone: string | null; byStrategyId: Map<string, string[]> }> {
     const now = Date.now();
-    const cached = this.inactiveSessionsCache.get(userId);
+    const cached = this.sessionGateCache.get(userId);
     if (cached && now - cached.at < PriceEngine.INACTIVE_SESSIONS_TTL_MS) {
-      return cached.ids;
+      return { timeZone: cached.timeZone, byStrategyId: cached.byStrategyId };
     }
 
-    const ids = await resolveActiveStrategyInactiveSessions(this.strapi, userId);
-    this.inactiveSessionsCache.set(userId, { ids, at: now });
-    return ids;
+    const ctx = await resolveSessionGateContext(this.strapi, userId);
+    this.sessionGateCache.set(userId, { ...ctx, at: now });
+    return ctx;
+  }
+
+  /**
+   * Emit a throttled `session_paused` engine log for zones hidden by the session
+   * gate, so the UI can show WHY a strategy is not trading (instead of going silent).
+   * Keyed per user+strategy, at most once per 5 minutes.
+   */
+  private emitSessionGateLogs(
+    zones: any[],
+    gateByUser: Map<number, { timeZone: string | null; byStrategyId: Map<string, string[]> }>
+  ): void {
+    const seen = new Set<string>();
+    for (const z of zones) {
+      const gate = gateByUser.get(z.userId);
+      if (!gate) continue;
+      const live = z.strategyId ? gate.byStrategyId.get(z.strategyId) : undefined;
+      const sessions = live !== undefined ? live : (Array.isArray(z.inactiveSessions) ? z.inactiveSessions : []);
+      if (sessions.length === 0) continue;
+      if (!isStrategyGatedBySessions(gate.byStrategyId, z.strategyId, z.inactiveSessions, gate.timeZone)) continue;
+
+      const key = `session_gate:${z.userId}:${z.strategyId || z.strategyName || '?'}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const last = this.sessionGateLogAt.get(key) || 0;
+      if (Date.now() - last < 300_000) continue;
+      this.sessionGateLogAt.set(key, Date.now());
+
+      const names = sessions.map((id: string) => getTradingSession(id)?.label || id).join(', ');
+      // Compute the local + UTC resume time (first matching session's end).
+      let resume = '';
+      let resumeUtc = '';
+      for (const id of sessions) {
+        const s = getTradingSession(id);
+        if (!s) continue;
+        const win = sessionLocalWindow(id, gate.timeZone);
+        if (win) { resume = win.toLabel; }
+        if (s) { resumeUtc = s.toLabel; }
+        if (win || s) break;
+      }
+
+      this.emitSocketEvent('price-engine:log', {
+        userId: z.userId,
+        phase: 'session_gate',
+        status: 'paused',
+        pair: z.pair,
+        timeframe: z.timeframe,
+        strategyName: z.strategyName,
+        sessionNames: names,
+        resumeAtLocal: resume,
+        resumeAtUtc: resumeUtc,
+        timeZone: gate.timeZone,
+        message:
+          `⏸️ Paused — ${names} session${sessions.length > 1 ? 's' : ''} active` +
+          `${resume ? ` (resumes ${resume} local${resumeUtc ? ` / ${resumeUtc} UTC` : ''})` : ''}. ` +
+          `Strategy "${z.strategyName || 'n/a'}" is not trading.`,
+        timestamp: Date.now(),
+      });
+    }
   }
 
   private async hasReachedDailyTradeLimit(userId: number): Promise<boolean> {

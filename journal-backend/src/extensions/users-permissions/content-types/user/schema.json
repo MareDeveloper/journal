@@ -184,6 +184,10 @@
       "type": "boolean",
       "default": true
     },
+    "timezone": {
+      "type": "string",
+      "description": "IANA timezone of the user (e.g. Europe/Zagreb), captured from the browser. Drives the display + evaluation of inactive trading-session windows in the user's LOCAL time. Empty → UTC fallback."
+    },
     "ai_reasoning_logs": {
       "type": "text",
       "private": false

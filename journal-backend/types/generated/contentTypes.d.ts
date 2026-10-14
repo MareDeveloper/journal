@@ -1378,6 +1378,7 @@ export interface PluginUsersPermissionsUser
     tags: Schema.Attribute.Relation<'oneToMany', 'api::tag.tag'>;
     terms_accepted_at: Schema.Attribute.DateTime;
     terms_version: Schema.Attribute.String;
+    timezone: Schema.Attribute.String;
     token_version: Schema.Attribute.Integer &
       Schema.Attribute.Private &
       Schema.Attribute.DefaultTo<0>;

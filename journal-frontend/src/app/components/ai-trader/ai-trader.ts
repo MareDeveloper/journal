@@ -167,6 +167,11 @@ export class AiTrader implements OnInit, OnDestroy {
   engineLogsCollapsed: boolean = false;
   private readonly MAX_ENGINE_LOGS = 500;
 
+  /** Active "paused by trading session" banner (red). null = not paused. */
+  sessionGate: { names: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null } | null = null;
+  private sessionGateSub: Subscription | null = null;
+  private sessionGateExpiryTimer: any = null;
+
   /**
    * Dnevni rezime odbijanja po kategoriji (od lokalnog ponoća).
    * Služi da se vidi KOJI sloj i ZAŠTO odbija setup-e najčešće
@@ -380,6 +385,15 @@ export class AiTrader implements OnInit, OnDestroy {
       }
     });
 
+    // Red "paused by trading session" banner (any engine).
+    this.sessionGateSub = this.socketService.onSessionGate().subscribe((log) => {
+      // On the AI Trader page, only surface PRICE-ENGINE gates (no auto-trader source).
+      if ((log as any).source === 'auto-trader') return;
+      this.showSessionGate(log.sessionNames || 'market', log.resumeAtLocal || '', log.resumeAtUtc || '', log.timeZone ?? null);
+    });
+    this.restoreSessionGateFromLogs();
+    this.checkSessionGate();
+
     // Auto-refresh today's trade log every 60 seconds so closed trades
     // (synced via Trade Sync CRON) appear without requiring a manual page refresh.
     this.tradeLogRefreshTimer = setInterval(() => {
@@ -402,9 +416,60 @@ export class AiTrader implements OnInit, OnDestroy {
     }
     // Save AI reasoning logs before leaving
     this.persistAiReasoningLogs();
+    if (this.sessionGateSub) {
+      this.sessionGateSub.unsubscribe();
+    }
+    if (this.sessionGateExpiryTimer) {
+      clearTimeout(this.sessionGateExpiryTimer);
+      this.sessionGateExpiryTimer = null;
+    }
     if (this.tradeLogRefreshTimer) {
       clearInterval(this.tradeLogRefreshTimer);
       this.tradeLogRefreshTimer = null;
+    }
+  }
+
+  /**
+   * Ask the server which strategies are paused right now and show the banner.
+   * Deterministic fallback for the socket emit (fires only while a tick runs).
+   */
+  private checkSessionGate(): void {
+    this.authService.getSessionStatus().subscribe({
+      next: (res) => {
+        if (!res?.timeZone) {
+          this.authService.syncTimezone(true);
+          return;
+        }
+        const gate = res?.activeGate && res.activeGate[0];
+        if (gate) {
+          this.showSessionGate(gate.sessionNames || 'market', gate.resumeAt || '', gate.resumeAtUtc || '', gate.timeZone ?? null);
+        }
+      },
+      error: () => { /* non-fatal */ },
+    });
+  }
+
+  /**
+   * Show the red "paused by trading session" banner. Auto-hides after the TTL
+   * (the backend re-emits every 5 min while the session is active, refreshing it).
+   */
+  private showSessionGate(names: string, resumeAt: string, resumeAtUtc: string, timeZone: string | null): void {
+    this.sessionGate = { names, resumeAt, resumeAtUtc, timeZone };
+    if (this.sessionGateExpiryTimer) clearTimeout(this.sessionGateExpiryTimer);
+    this.sessionGateExpiryTimer = setTimeout(() => {
+      this.sessionGate = null;
+      this.cdr.detectChanges();
+    }, 6 * 60 * 1000);
+    this.cdr.detectChanges();
+  }
+
+  /** On page open, surface a gate already present in the restored logs. */
+  private restoreSessionGateFromLogs(): void {
+    const latest = this.engineLogs.find(
+      (l) => l.phase === 'session_gate' && l.status === 'paused' && (l as any).source !== 'auto-trader'
+    );
+    if (latest) {
+      this.showSessionGate(latest.sessionNames || 'market', latest.resumeAtLocal || '', latest.resumeAtUtc || '', latest.timeZone ?? null);
     }
   }
 
