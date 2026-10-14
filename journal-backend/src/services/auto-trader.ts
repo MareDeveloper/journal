@@ -2397,6 +2397,29 @@ ${checklistStr}
           }
         );
 
+        // Guard: only treat the trade as executed when the broker ACCEPTED it.
+        // A REJECTED result (e.g. `error.invalid.stoploss.minvalue` that even the
+        // retry could not fix) must NOT be logged/surfaced as EXECUTED, and the
+        // alert must not be marked 'executed' — otherwise the journal shows a trade
+        // that never opened.
+        if (result.status !== 'ACCEPTED') {
+          this.strapi.log.warn(
+            `[AutoTrader] ❌ Trade REJECTED for ${config.pair}: ${result.reason || 'unknown reason'} — ` +
+            `alert #${alertId} left pending (not marked executed).`
+          );
+          this.emitSocketEvent('price-engine:log', {
+            userId: config.userId,
+            phase: 'phase4',
+            status: 'execution_failed',
+            pair: config.pair,
+            timeframe: config.timeframe,
+            strategyName: config.strategyName,
+            message: `[Auto] ❌ ${llmResult.direction} ${config.pair} rejected by broker: ${result.reason || 'unknown reason'}`,
+            timestamp: Date.now(),
+          });
+          return;
+        }
+
         // Ažuriraj alert na "executed"
         await this.strapi.db.query('api::ai-monitor.ai-monitor').update({
           where: { id: alertId },

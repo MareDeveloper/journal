@@ -287,13 +287,17 @@ export class AuthService {
     return this.userRoleSubject.getValue();
   }
 
-  getCurrentUser(): Observable<any> {
+  getCurrentUser(forceRefresh: boolean = false): Observable<any> {
     // Bandwidth cache: ako imamo svež keš (učitano pre manje od TTL), vrati ga
     // odmah bez HTTP poziva. Svi BehaviorSubjects (account_type, role, owner,
     // access flags) su već ažurirani iz te iste poslednje uspešne fetche.
+    //
+    // `forceRefresh` zaobilazi keš — koristi se pri ulasku na stranicu koja zavisi
+    // od `ai_trader_environment` (demo/real), jer bi 60s keš inače mogao da vrati
+    // STARI environment i pomeša demo/real podatke.
     const now = Date.now();
     const cached = this.cachedUserSubject.getValue();
-    if (cached && now - this.lastUserFetchTime < this.USER_CACHE_TTL_MS) {
+    if (!forceRefresh && cached && now - this.lastUserFetchTime < this.USER_CACHE_TTL_MS) {
       return of(cached);
     }
 

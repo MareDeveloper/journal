@@ -3345,6 +3345,28 @@ requirements that are literally listed in the strategy description or the checkl
           zone.strategyName
         );
 
+        // Guard: only proceed (re-anchor / track / log EXECUTED) when the broker
+        // ACCEPTED the order. A REJECTED result (e.g. error.invalid.stoploss.minvalue)
+        // must not be marked 'executed' or surfaced as a trade — otherwise the journal
+        // shows a position that never opened.
+        if (orderResult?.status !== 'ACCEPTED') {
+          this.strapi.log.warn(
+            `[PriceEngine] ❌ Order REJECTED for ${zone.pair}: ${(orderResult as any)?.reason || 'unknown reason'} — ` +
+            `alert #${alertId} left pending.`
+          );
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase4',
+            status: 'execution_failed',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            strategyName: zone.strategyName,
+            message: `❌ ${direction} ${zone.pair} rejected by broker: ${(orderResult as any)?.reason || 'unknown reason'}`,
+            timestamp: Date.now(),
+          });
+          return;
+        }
+
         // ============================================
         // RE-ANCHOR SL/TP TO THE ACTUAL FILL
         // ============================================
@@ -3797,26 +3819,102 @@ requirements that are literally listed in the strategy description or the checkl
     try {
       const client = await getAuthenticatedClient(this.strapi, userId, environment);
 
-      const payload: any = {
-        epic,
-        direction: direction,
-        size: String(size),
-        orderType: 'MARKET',
-        guaranteedStop: false,
-        forceOpen: true,
-      };
+      // ---------------------------------------------------------------
+      // Pre-send guard: respect the broker's MINIMUM stop distance.
+      // ---------------------------------------------------------------
+      // Same protection as the shared executeTrade() path so a valid setup is not
+      // rejected with `error.invalid.stoploss.minvalue`. Uses the live snapshot price
+      // (already fetched by getDealingRules) as the entry anchor; no extra call.
+      let finalStopLoss = stopLoss;
+      let finalTakeProfit = takeProfit;
+      let entryAnchor = 0;
+      let parseMinStopPriceFromError: ((c: string | undefined | null) => number) | null = null;
+      try {
+        const { getDealingRules, adjustSltpForMinStopDistance, parseMinStopPriceFromError: parseMinStop } =
+          await import('../api/ai-trader/services/ai-trader.js');
+        parseMinStopPriceFromError = parseMinStop;
+        const dr = await getDealingRules(this.strapi, userId, environment, epic);
+        // Live snapshot for the entry anchor (best-effort).
+        try {
+          const snap = await client.get(`/markets/${epic}`);
+          const snapData = snap.data?.snapshot || {};
+          const bid = Number(snapData.bid) || 0;
+          const offer = Number(snapData.offer) || 0;
+          entryAnchor = direction === 'BUY' ? (offer || (bid + offer) / 2) : (bid || (bid + offer) / 2);
+        } catch { /* anchor unknown → skip the widening guard */ }
 
-      // Dodaj SL i TP ako su validni — Capital.com API format: stopLevel, profitLevel
-      if (stopLoss > 0) {
-        payload.stopLevel = stopLoss;
+        const fix = adjustSltpForMinStopDistance({
+          direction,
+          entryPrice: entryAnchor,
+          stopLoss: finalStopLoss > 0 ? finalStopLoss : undefined,
+          takeProfit: finalTakeProfit > 0 ? finalTakeProfit : undefined,
+          minStopDistance: dr.minStopDistance,
+        });
+        if (fix.adjusted) {
+          this.strapi.log.warn(
+            `[PriceEngine] 🛡️ SL closer than the broker minimum stop distance (${dr.minStopDistance}) — ` +
+            `widened SL ${finalStopLoss}→${fix.stopLoss} and TP ${finalTakeProfit}→${fix.takeProfit ?? '-'} (same R:R).`
+          );
+          if (fix.stopLoss !== undefined) finalStopLoss = fix.stopLoss;
+          if (fix.takeProfit !== undefined) finalTakeProfit = fix.takeProfit;
+        }
+      } catch (guardErr: any) {
+        this.strapi.log.warn(`[PriceEngine] min-stop guard skipped: ${guardErr.message}`);
       }
-      if (takeProfit > 0) {
-        payload.profitLevel = takeProfit;
-      }
+
+      const buildPayload = (sl: number, tp: number) => {
+        const payload: any = {
+          epic,
+          direction: direction,
+          size: String(size),
+          orderType: 'MARKET',
+          guaranteedStop: false,
+          forceOpen: true,
+        };
+        // Dodaj SL i TP ako su validni — Capital.com API format: stopLevel, profitLevel
+        if (sl > 0) payload.stopLevel = sl;
+        if (tp > 0) payload.profitLevel = tp;
+        return payload;
+      };
 
       // ⚠️ Rate-limited order execution
       await capitalRateLimiter.acquire(10000);
-      const response = await client.post('/positions', payload);
+      let response: any;
+      try {
+        response = await client.post('/positions', buildPayload(finalStopLoss, finalTakeProfit));
+      } catch (firstErr: any) {
+        const firstCode = firstErr?.response?.data?.errorCode || firstErr?.message;
+        const minStopPrice = parseMinStopPriceFromError ? parseMinStopPriceFromError(firstCode) : 0;
+        // One-shot retry with the exact price the broker demands (+ tiny buffer) and a
+        // TP scaled to keep the same R:R. Only when the broker told us the minimum.
+        if (minStopPrice > 0 && finalStopLoss > 0 && entryAnchor > 0) {
+          const isBuy = direction === 'BUY';
+          const buffer = Math.abs(entryAnchor) * 0.0002 || 0;
+          const correctedSl = isBuy ? minStopPrice - buffer : minStopPrice + buffer;
+          const plannedRisk = Math.abs(entryAnchor - finalStopLoss);
+          if (plannedRisk > 0) {
+            const scale = Math.abs(entryAnchor - correctedSl) / plannedRisk;
+            let correctedTp = finalTakeProfit;
+            if (finalTakeProfit > 0) {
+              const reward = Math.abs(finalTakeProfit - entryAnchor) * scale;
+              correctedTp = isBuy ? entryAnchor + reward : entryAnchor - reward;
+            }
+            const round = (v: number) => Math.round(v * 100000) / 100000;
+            this.strapi.log.warn(
+              `[PriceEngine] 🛡️ ${firstCode} — retrying with SL ${finalStopLoss}→${round(correctedSl)} ` +
+              `and TP ${finalTakeProfit}→${correctedTp > 0 ? round(correctedTp) : '-'} (same R:R).`
+            );
+            await capitalRateLimiter.acquire(10000);
+            response = await client.post('/positions', buildPayload(round(correctedSl), correctedTp > 0 ? round(correctedTp) : 0));
+            finalStopLoss = round(correctedSl);
+            finalTakeProfit = correctedTp > 0 ? round(correctedTp) : finalTakeProfit;
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
 
       this.strapi.log.info(
         `[PriceEngine] 📈 Market order executed: ${direction} ${size} ${epic} | ` +
