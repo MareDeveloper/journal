@@ -108,8 +108,11 @@ function ensureEpicSubscribed(strapi: any, epic: string): void {
   const next = (epicSubRefCount.get(key) || 0) + 1;
   epicSubRefCount.set(key, next);
   if (next === 1) {
+    // Always take OUR OWN reference on the stream (even if it is already subscribed
+    // by an engine) so our later release cannot drop someone else's subscription.
+    // The stream ref-counts, so a duplicate subscribe here is safe.
     const stream = getCapitalStream();
-    if (stream && !stream.getSubscribedEpics().includes(key)) {
+    if (stream) {
       const ok = stream.subscribe(key);
       log(strapi, `📡 Subscribed to ${key} so the monitor receives its ticks (ok=${ok}).`);
     }
@@ -126,57 +129,15 @@ function releaseEpicSubscription(strapi: any, epic: string): void {
   }
   epicSubRefCount.delete(key);
 
-  // SAFETY: the subscription set is shared with the engines. Never unsubscribe an
-  // epic that the Auto-Trader (or the Price Engine) still needs — otherwise we'd
-  // blind THEM. Only release epics nobody else is watching.
-  if (isEpicNeededByEngines(strapi, key)) {
-    log(strapi, `📡 Keeping ${key} subscribed — still used by an engine.`);
-    return;
-  }
-
+  // Release exactly the reference we took. The stream keeps the EPIC subscribed for
+  // the Price Engine / Auto-Trader if they still hold their own reference — no need
+  // to probe them separately (that check used to compensate for a non-ref-counted
+  // stream and could otherwise drop a subscription the engines were using).
   const stream = getCapitalStream();
   if (stream) {
     stream.unsubscribe(key);
     log(strapi, `📡 Released tick subscription for ${key} (no more tracked positions).`);
   }
-}
-
-/**
- * True when the Auto-Trader or the Price Engine still needs this epic's tick feed.
- * Checked before the monitor unsubscribes, so we never steal a subscription the
- * engines depend on.
- */
-function isEpicNeededByEngines(strapi: any, epicKey: string): boolean {
-  try {
-    // Auto-Trader active configs.
-    const { getAutoTrader } = require('./auto-trader');
-    const at = getAutoTrader?.();
-    if (at?.getActiveConfigs) {
-      const needed = at.getActiveConfigs().some(
-        (c: any) => normalizeEpic(c?.epic) === epicKey
-      );
-      if (needed) return true;
-    }
-  } catch {
-    // If we cannot tell, be conservative: assume it may be needed.
-    return true;
-  }
-
-  try {
-    // Price Engine zones (it subscribes per epic from active zones).
-    const { getPriceEngine } = require('./price-engine');
-    const pe = getPriceEngine?.();
-    if (pe?.getActiveZoneEpics) {
-      const needed = pe.getActiveZoneEpics().some(
-        (e: string) => normalizeEpic(e) === epicKey
-      );
-      if (needed) return true;
-    }
-  } catch {
-    // best-effort
-  }
-
-  return false;
 }
 
 // ---------------------------------------------------------------
