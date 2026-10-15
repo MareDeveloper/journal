@@ -144,6 +144,53 @@ const REFRESH_REUSE_WINDOW_MS = 10_000;
 const SESSION_MIN_INTERVAL_MS = 1100;
 
 /**
+ * Get SHARED session tokens for the given user + environment, for use by the
+ * WebSocket stream.
+ *
+ * ⚠️ WHY THIS EXISTS (critical):
+ * Capital.com allows only ONE active session per API key. The websocket stream used
+ * to mint its OWN `POST /session`, while every REST call (account-info, positions,
+ * market data…) went through THIS module's separate session. The two sessions share
+ * the same key, so each new one INVALIDATES the other. Result: after any REST auth
+ * refresh, the WS session died — the socket stayed "open" and subscriptions kept
+ * answering "PROCESSED", but NO `quote` frames arrived, so the engines went silent.
+ *
+ * By handing the stream the SAME cached tokens every REST call uses, there is exactly
+ * one session for the whole process, and neither side can kill the other.
+ */
+export async function getSessionTokensForStream(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real'
+): Promise<CapitalAuth> {
+  const cacheKey = `${userId}:${environment}`;
+  const cached = authCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.auth;
+  }
+
+  // No fresh token — mint exactly one (coalesced) and cache it so REST reuses it too.
+  return getAuthenticatedClient(strapi, userId, environment).then(() => {
+    const fresh = authCache.get(cacheKey);
+    if (fresh && fresh.expiresAt > Date.now()) return fresh.auth;
+    throw new Error('Capital.com session unavailable for stream');
+  });
+}
+
+/**
+ * Invalidate the cached session for a user+env and mint a fresh one. Used by the
+ * websocket when Capital.com reports the shared session token as invalid, so the
+ * stream and REST both move to the new session together (instead of fighting).
+ */
+export async function refreshSessionForStream(
+  strapi: any,
+  userId: number,
+  environment: 'demo' | 'real'
+): Promise<CapitalAuth> {
+  return refreshAuth(strapi, userId, environment);
+}
+
+/**
  * Get the base URL for a given environment
  */
 export function getBaseUrl(environment: 'demo' | 'real'): string {

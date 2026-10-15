@@ -33,6 +33,7 @@ import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
 import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions } from './trading-sessions';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
+import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 
 /**
@@ -246,6 +247,9 @@ export class PriceEngine {
   /** Referenca na WebSocket stream (ako je aktivan) — da izbegnemo duple processTick pozive */
   private wsStream: any = null;
 
+  /** Svi WebSocket stream-ovi (po jedan za demo i real env). */
+  private wsStreams: any[] = [];
+
   /** Statistika */
   private stats = {
     totalTicks: 0,
@@ -325,34 +329,41 @@ export class PriceEngine {
       });
       this.circuitBreaker = circuitBreaker;
 
-      // Initialize CapitalStream WebSocket for real-time price feeds
+      // Initialize the CapitalStream WebSocket for real-time price feeds.
+      // Capital.com allows only ONE session per API key, so there is a SINGLE stream
+      // pinned to the active trading environment (`ai_trader_environment`). Switching
+      // that setting re-points the feed via `reconfigureCapitalStream()`.
       try {
-        const { initializeCapitalStream } = require('./capital-stream');
-        const stream = await initializeCapitalStream(this.strapi, async (tick: PriceTick) => {
+        const { initializeCapitalStream, getCapitalStreams } = require('./capital-stream');
+        await initializeCapitalStream(this.strapi, async (tick: PriceTick) => {
           // WebSocket tick → PriceEngine processing
           this.lastPrices.set(tick.epic, tick);
           await this.processTick(tick);
         });
 
-        if (stream) {
-          this.wsStream = stream; // sačuvaj referencu za provere u pollingu
+        const streams: any[] = getCapitalStreams();
+        if (streams.length > 0) {
+          this.wsStreams = streams;
+          this.wsStream = streams[0]; // legacy single ref (backward compat)
 
-          // Poveži SpreadCircuitBreaker sa CapitalStream-om
-          // Ovo je PRVA linija odbrane: tick se ispušta već u stream-u
-          // pre nego što stigne do PriceEngine.processTick().
-          stream.setCircuitBreaker(circuitBreaker);
+          for (const s of streams) {
+            try { s.setCircuitBreaker(circuitBreaker); } catch { /* best-effort */ }
+          }
 
-          this.strapi.log.info('[PriceEngine] ✅ WebSocket connection established');
-          // Subscribe to all tracked EPICs. NOTE: addZone() ran during
-          // loadAllUserZones() BEFORE the stream existed (getCapitalStream() returned
-          // null then), so it did NOT subscribe — this call is what actually opens the
-          // feed for the startup zones. From here on, zones added later (e.g. by
-          // refreshUserZones) subscribe themselves via addZone(). Each EPIC therefore
-          // holds exactly ONE Price Engine reference.
+          this.strapi.log.info(
+            `[PriceEngine] ✅ WebSocket connection established for: ${streams.map(s => s.getEnvironment()).join(', ')}`
+          );
+
+          // Subscribe each tracked EPIC on the stream of ITS environment (so demo and
+          // real instruments each get realtime ticks). Every EPIC holds exactly ONE PE
+          // reference. NOTE: addZone() ran before the streams existed, so it did not
+          // subscribe — this is what opens the feed for the startup zones.
           const epics = Array.from(this.activeZones.keys());
+          for (const epic of epics) {
+            this.subscribeEpicOnStream(epic);
+          }
           if (epics.length > 0) {
-            stream.subscribeMany(epics);
-            this.strapi.log.info(`[PriceEngine] 🔔 Subscribed to ${epics.length} EPICs on WebSocket`);
+            this.strapi.log.info(`[PriceEngine] 🔔 Subscribed to ${epics.length} EPICs across WS stream(s)`);
           }
         } else {
           this.strapi.log.warn('[PriceEngine] ⚠️ WebSocket not available — falling back to REST polling');
@@ -448,7 +459,7 @@ export class PriceEngine {
             continue;
           }
 
-          const accountType = user.account_type || 'demo';
+          const accountType = resolveTradingEnvironment(user);
           const { parseTradingPlan } = await import('./zone-parser.js');
           const parsed = parseTradingPlan(
             user,
@@ -525,7 +536,7 @@ export class PriceEngine {
           continue;
         }
 
-        const accountType = (user as any).account_type || 'demo';
+        const accountType = resolveTradingEnvironment(user);
         const result = parseTradingPlan(
           user,  // Prosleđujemo ceo user objekat da bi se povukla globalna podešavanja
           (user as any).trading_plan,
@@ -572,7 +583,7 @@ export class PriceEngine {
       return;
     }
 
-    const accountType = user.account_type || 'demo';
+    const accountType = resolveTradingEnvironment(user);
     const result = parseTradingPlan(user, user.trading_plan, accountType as 'demo' | 'real');
 
     for (const zone of result.zones) {
@@ -651,17 +662,8 @@ export class PriceEngine {
     const epic = normalizeEpic(zone.epic);
     if (!this.activeZones.has(epic)) {
       this.activeZones.set(epic, []);
-
-      // Subscribe to this EPIC on the WebSocket stream
-      try {
-        const { getCapitalStream } = require('./capital-stream');
-        const stream = getCapitalStream();
-        if (stream) {
-          stream.subscribe(epic);
-        }
-      } catch {
-        // WebSocket not available
-      }
+      // Subscribe on the stream of THIS zone's environment (demo vs real feed).
+      this.subscribeEpicOnStream(epic);
     }
     this.activeZones.get(epic)!.push(zone);
 
@@ -681,12 +683,14 @@ export class PriceEngine {
       const epic = normalizeEpic(epicRaw);
       const filtered = zones.filter(z => z.userId !== userId);
       if (filtered.length === 0) {
+        // Remember the environment BEFORE deleting, to release the right stream.
+        const env = this.resolveEpicEnvironment(epic, zones);
         this.activeZones.delete(epic);
 
-        // Unsubscribe from this EPIC — no more zones for it
+        // Unsubscribe from this EPIC's environment stream — no more zones for it.
         try {
-          const { getCapitalStream } = require('./capital-stream');
-          const stream = getCapitalStream();
+          const { getCapitalStreamForEnvironment } = require('./capital-stream');
+          const stream = getCapitalStreamForEnvironment(env);
           if (stream) {
             stream.unsubscribe(epic);
           }
@@ -704,6 +708,30 @@ export class PriceEngine {
    */
   getZonesForEpic(epic: string): ActiveZone[] {
     return this.activeZones.get(normalizeEpic(epic)) || [];
+  }
+
+  /**
+   * The environment an EPIC belongs to, taken from its zones (default 'demo').
+   * Used to route subscribe/unsubscribe to the correct per-environment stream.
+   */
+  private resolveEpicEnvironment(epic: string, zones?: ActiveZone[]): 'demo' | 'real' {
+    const list = zones && zones.length > 0 ? zones : this.activeZones.get(epic) || [];
+    return list.some(z => z.environment === 'real') ? 'real' : 'demo';
+  }
+
+  /**
+   * Subscribe an EPIC on the stream that carries ITS environment. If that stream is
+   * missing, nothing happens (the REST poll will cover it).
+   */
+  private subscribeEpicOnStream(epic: string): void {
+    try {
+      const env = this.resolveEpicEnvironment(epic);
+      const { getCapitalStreamForEnvironment } = require('./capital-stream');
+      const stream = getCapitalStreamForEnvironment(env);
+      if (stream) stream.subscribe(epic);
+    } catch {
+      // WebSocket not available
+    }
   }
 
   /**
@@ -785,11 +813,42 @@ export class PriceEngine {
       const ownerId = (ownerUser as any).id;
       this.strapi.log.info(`[PriceEngine] 🔄 Poll cycle starting for ${epics.length} EPICs...`);
 
-      // Jedan klijent po ciklusu — jedan DB upit za auth
-      let client = await getAuthenticatedClient(this.strapi, ownerId, 'demo');
-      let retried = false;
+      // Which environments are covered by a live websocket? Instruments whose zones
+      // belong to a DIFFERENT environment get NO realtime ticks, so the poll MUST
+      // process them (the old code skipped processing whenever ANY WS existed, which
+      // left the non-WS environment completely dark).
+      const wsEnvs = new Set<string>((this.wsStreams || []).map((s: any) => s.getEnvironment?.()).filter(Boolean));
+      if (wsEnvs.size === 0 && this.wsStream?.getEnvironment) wsEnvs.add(this.wsStream.getEnvironment());
+
+      // Group the EPICs by the ENVIRONMENT their zones belong to. The REST fallback
+      // used to hardcode 'demo', so on a REAL account it read DEMO prices (stale /
+      // wrong) — the poll must authenticate against the environment the zones trade.
+      const envByEpic = new Map<string, 'demo' | 'real'>();
+      for (const [epic, zones] of this.activeZones.entries()) {
+        const env = (zones.find(z => z.environment === 'real') ? 'real' : 'demo') as 'demo' | 'real';
+        envByEpic.set(epic, env);
+      }
+      const envs = new Set(envByEpic.values());
+
+      // One client per environment per cycle — one DB auth hit per env.
+      const clients = new Map<'demo' | 'real', any>();
+      for (const env of envs) {
+        try {
+          clients.set(env, await getAuthenticatedClient(this.strapi, ownerId, env));
+        } catch (authErr: any) {
+          this.strapi.log.warn(`[PriceEngine] Poll auth failed for ${env}: ${authErr.message}`);
+        }
+      }
+
+      const retriedEnv = new Set<'demo' | 'real'>();
 
       for (const epic of epics) {
+        const env = envByEpic.get(epic) || 'demo';
+        let client = clients.get(env);
+        if (!client) {
+          // Auth for this env failed earlier in the cycle — skip its EPICs this round.
+          continue;
+        }
         try {
           // ⚠️ Rate-limited API call to prevent flooding Capital.com
           await capitalRateLimiter.acquire(10000);
@@ -808,19 +867,24 @@ export class PriceEngine {
 
           this.lastPrices.set(epic, tick);
 
-          // Ako je WebSocket aktivan, REST polling samo čuva cene ali ne procesuira tick
-          // (WS već radi processTick preko onTick callback-a — izbegavamo duple logove)
-          if (!this.wsStream) {
+          // Process from REST only when the websocket is NOT feeding THIS environment.
+          // When the WS covers it, WS already calls processTick — processing here too
+          // would double-log.
+          if (!wsEnvs.has(env)) {
             await this.processTick(tick);
+            // The Auto-Trader consumes the SAME websocket tick feed (its own listener).
+            // When the WS does not cover this environment, feed it the REST tick too so
+            // it keeps evaluating setups on the non-WS account instead of going dark.
+            await this.feedAutoTraderTick(tick);
           }
         } catch (err: any) {
-          if (err.response?.status === 401 && !retried) {
-            // Sesija istekla — refresuj token i ponovi sve epic-e
-            retried = true;
-            this.strapi.log.warn('[PriceEngine] 401 detected — refreshing Capital.com session...');
-            const auth = await refreshAuth(this.strapi, ownerId, 'demo');
-            client = createClient(auth, 'demo');
-            // Ponovi trenutni epic sa novim klijentom
+          if (err.response?.status === 401 && !retriedEnv.has(env)) {
+            // Sesija istekla — refresuj token za TAJ env i ponovi trenutni epic
+            retriedEnv.add(env);
+            this.strapi.log.warn(`[PriceEngine] 401 detected (${env}) — refreshing Capital.com session...`);
+            const auth = await refreshAuth(this.strapi, ownerId, env);
+            client = createClient(auth, env);
+            clients.set(env, client);
             try {
               // ⚠️ Rate-limited retry
               await capitalRateLimiter.acquire(10000);
@@ -835,8 +899,9 @@ export class PriceEngine {
                   timestamp: Date.now(),
                 };
                 this.lastPrices.set(epic, tick);
-                if (!this.wsStream) {
+                if (!wsEnvs.has(env)) {
                   await this.processTick(tick);
+                  await this.feedAutoTraderTick(tick);
                 }
               }
             } catch (retryErr: any) {
@@ -2340,7 +2405,7 @@ Respond with this EXACT JSON structure. No other text:
           where: { id: userId },
         });
         if (freshUser) {
-          const accountType = freshUser.account_type || 'demo';
+          const accountType = resolveTradingEnvironment(freshUser);
           const freshResult = parseTradingPlan(freshUser, freshUser.trading_plan, accountType as 'demo' | 'real');
           this.removeUserZones(userId);
           for (const zone of freshResult.zones) {
@@ -3930,6 +3995,23 @@ requirements that are literally listed in the strategy description or the checkl
     } catch (err: any) {
       const errorMsg = err.response?.data?.errorCode || err.message;
       throw new Error(`Capital.com order failed: ${errorMsg}`);
+    }
+  }
+
+  /**
+   * Feed a tick (from the REST poll fallback) into the Auto-Trader, so accounts that
+   * the single websocket feed does NOT cover still get evaluated. Best-effort — never
+   * throws into the poll loop.
+   */
+  private async feedAutoTraderTick(tick: PriceTick): Promise<void> {
+    try {
+      const { getAutoTrader } = await import('./auto-trader.js');
+      const at = getAutoTrader?.();
+      if (at && typeof (at as any).processTick === 'function') {
+        await (at as any).processTick(tick);
+      }
+    } catch {
+      // Auto-Trader not ready — ignore.
     }
   }
 

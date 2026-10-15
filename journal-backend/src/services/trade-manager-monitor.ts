@@ -19,7 +19,7 @@
  *   - Reads partialTpEnabled from the tracked position's stored zone metadata.
  */
 
-import { getCapitalStream } from './capital-stream';
+import { getCapitalStream, getCapitalStreamForEnvironment, getCapitalStreams } from './capital-stream';
 
 /**
  * Normalize a Capital.com epic for comparison. The tracked position stores the
@@ -102,24 +102,24 @@ const log = (strapi: any, msg: string) => strapi?.log?.info?.(`[TradeManager] ${
 // epics WE add and never unsubscribe one another consumer still needs.
 const epicSubRefCount = new Map<string, number>();
 
-function ensureEpicSubscribed(strapi: any, epic: string): void {
+function ensureEpicSubscribed(strapi: any, epic: string, environment: 'demo' | 'real' = 'demo'): void {
   const key = normalizeEpic(epic);
   if (!key) return;
   const next = (epicSubRefCount.get(key) || 0) + 1;
   epicSubRefCount.set(key, next);
   if (next === 1) {
-    // Always take OUR OWN reference on the stream (even if it is already subscribed
-    // by an engine) so our later release cannot drop someone else's subscription.
-    // The stream ref-counts, so a duplicate subscribe here is safe.
-    const stream = getCapitalStream();
+    // Always take OUR OWN reference on the stream for THIS position's environment
+    // (even if an engine already subscribed) so our later release cannot drop someone
+    // else's subscription. The stream ref-counts, so a duplicate subscribe is safe.
+    const stream = getCapitalStreamForEnvironment(environment);
     if (stream) {
       const ok = stream.subscribe(key);
-      log(strapi, `📡 Subscribed to ${key} so the monitor receives its ticks (ok=${ok}).`);
+      log(strapi, `📡 Subscribed to ${key} on ${environment} so the monitor receives its ticks (ok=${ok}).`);
     }
   }
 }
 
-function releaseEpicSubscription(strapi: any, epic: string): void {
+function releaseEpicSubscription(strapi: any, epic: string, environment: 'demo' | 'real' = 'demo'): void {
   const key = normalizeEpic(epic);
   if (!key) return;
   const next = (epicSubRefCount.get(key) || 0) - 1;
@@ -129,15 +129,58 @@ function releaseEpicSubscription(strapi: any, epic: string): void {
   }
   epicSubRefCount.delete(key);
 
-  // Release exactly the reference we took. The stream keeps the EPIC subscribed for
-  // the Price Engine / Auto-Trader if they still hold their own reference — no need
-  // to probe them separately (that check used to compensate for a non-ref-counted
-  // stream and could otherwise drop a subscription the engines were using).
-  const stream = getCapitalStream();
+  // SAFETY: never drop the shared stream subscription while an ENGINE still needs
+  // this EPIC. The Trade Manager is the only consumer that releases on position
+  // close; the Price Engine / Auto-Trader keep their own reference for as long as
+  // they have a zone/config for the EPIC. If either still needs it, KEEP the feed
+  // (otherwise the engines go dark and their logs/trading silently stop).
+  if (isEpicNeededByEngines(strapi, key)) {
+    log(strapi, `📡 Keeping ${key} subscribed — still used by an engine.`);
+    return;
+  }
+
+  // Release exactly the reference we took, on this position's environment stream.
+  const stream = getCapitalStreamForEnvironment(environment) || getCapitalStream();
   if (stream) {
     stream.unsubscribe(key);
     log(strapi, `📡 Released tick subscription for ${key} (no more tracked positions).`);
   }
+}
+
+/**
+ * True when the Price Engine or the Auto-Trader still needs this EPIC's tick feed.
+ * Checked before the Trade Manager unsubscribes, so we never steal a subscription
+ * the engines depend on (which left the engines deaf after a position closed).
+ */
+function isEpicNeededByEngines(strapi: any, epicKey: string): boolean {
+  try {
+    const { getAutoTrader } = require('./auto-trader');
+    const at = getAutoTrader?.();
+    if (at?.getActiveConfigs) {
+      const needed = at.getActiveConfigs().some(
+        (c: any) => normalizeEpic(c?.epic) === epicKey
+      );
+      if (needed) return true;
+    }
+  } catch {
+    // If we cannot tell, be conservative: assume it may be needed.
+    return true;
+  }
+
+  try {
+    const { getPriceEngine } = require('./price-engine');
+    const pe = getPriceEngine?.();
+    if (pe?.getActiveZoneEpics) {
+      const needed = pe.getActiveZoneEpics().some(
+        (e: string) => normalizeEpic(e) === epicKey
+      );
+      if (needed) return true;
+    }
+  } catch {
+    // best-effort
+  }
+
+  return false;
 }
 
 // ---------------------------------------------------------------
@@ -233,7 +276,7 @@ export async function rehydrateTrackedPositions(strapi: any): Promise<number> {
         tracked.set(`${rule.userId}:${rule.positionId}:${rule.epic}`, rule as TrackedRule);
         // Re-subscribe so ticks flow after a restart (the WS set is rebuilt on
         // reconnect too, but this covers an already-connected stream).
-        if (rule.partialTpEnabled) ensureEpicSubscribed(strapi, rule.epic);
+        if (rule.partialTpEnabled) ensureEpicSubscribed(strapi, rule.epic, (rule as any).environment === 'real' ? 'real' : 'demo');
         // Remember this user so that untracking the last rule later writes an
         // EMPTY array (clearing the DB row) instead of being skipped.
         persistedUserIds.add(rule.userId);
@@ -337,14 +380,27 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
     // (closed by SL/TP/manually). Runs EVEN WHEN there are zero open positions, so
     // a stale persisted rule (ghost) is cleaned up on startup instead of firing a
     // doomed "hit 1R" against a dead dealId on the first tick.
+    //
+    // SAFETY: never untrack on a SUSPICIOUS response. A transient/partial broker
+    // reply that lists no positions while we DO have tracked rules for this user
+    // would otherwise wipe every rule (and unsubscribe their EPICs). We only trust an
+    // empty list when we have nothing to lose (no tracked rules for this user).
     const openIds = new Set(openPositions.map((p) => String(p.positionId || '')));
-    for (const rule of Array.from(tracked.values())) {
-      if (rule.userId === userId && !openIds.has(rule.positionId)) {
-        strapi.log.info(
-          `[TradeManager] 🧹 Position ${rule.positionId} (${rule.epic}) is no longer open — untracking.`
-        );
-        untrackPosition(rule.userId, rule.positionId, rule.epic);
-        alreadyTracked.delete(rule.positionId);
+    const trackedForUserBefore = Array.from(tracked.values()).filter(r => r.userId === userId);
+    if (trackedForUserBefore.length > 0 && openPositions.length === 0) {
+      strapi.log.warn(
+        `[TradeManager] ⚠️ Broker listed 0 open positions but ${trackedForUserBefore.length} rule(s) are tracked ` +
+        `— treating as a suspicious/transient response and SKIPPING reconcile this sweep.`
+      );
+    } else {
+      for (const rule of Array.from(tracked.values())) {
+        if (rule.userId === userId && !openIds.has(rule.positionId)) {
+          strapi.log.info(
+            `[TradeManager] 🧹 Position ${rule.positionId} (${rule.epic}) is no longer open — untracking.`
+          );
+          untrackPosition(rule.userId, rule.positionId, rule.epic);
+          alreadyTracked.delete(rule.positionId);
+        }
       }
     }
 
@@ -503,6 +559,8 @@ export function isTradeManagerEnabled(): boolean {
 }
 
 let removeListener: (() => void) | null = null;
+/** One tick-listener cleanup per stream (demo + real). */
+let removeListeners: Array<() => void> = [];
 
 /**
  * Register / replace the partial-TP state for an open position.
@@ -522,7 +580,7 @@ export function trackPosition(rule: TrackedRule): void {
   // Make sure we actually RECEIVE ticks for this epic — otherwise the monitor is
   // deaf and the 1R partial / breakeven never fires.
   if (rule.partialTpEnabled) {
-    ensureEpicSubscribed(strapiRef, rule.epic);
+    ensureEpicSubscribed(strapiRef, rule.epic, rule.environment);
   }
   // Persist so this survives a restart/redeploy (see rehydrateTrackedPositions).
   schedulePersist();
@@ -533,7 +591,7 @@ export function untrackPosition(userId: number, positionId: string, epic: string
   const key = `${userId}:${positionId}:${epic}`;
   const rule = tracked.get(key);
   tracked.delete(key);
-  if (rule?.partialTpEnabled) releaseEpicSubscription(strapiRef, rule.epic);
+  if (rule?.partialTpEnabled) releaseEpicSubscription(strapiRef, rule.epic, rule.environment);
   persistNow();
 }
 
@@ -583,7 +641,7 @@ export function untrackClosedPosition(userId: number, positionId: string, epic?:
     const rule = tracked.get(k);
     if (rule) {
       tracked.delete(k);
-      if (rule.partialTpEnabled) releaseEpicSubscription(strapiRef, rule.epic);
+      if (rule.partialTpEnabled) releaseEpicSubscription(strapiRef, rule.epic, rule.environment);
     }
   }
   persistNow();
@@ -609,21 +667,26 @@ export async function initializeTradeManager(strapi: any): Promise<void> {
   }
   startAdoptSweep(strapi);
 
-  const stream = getCapitalStream();
-  if (!stream) {
+  const streams = getCapitalStreams();
+  if (!streams || streams.length === 0) {
     strapi.log.warn('[TradeManager] CapitalStream not ready yet; deferred.');
     return;
   }
 
-  // Replace prior listener to avoid duplicates on re-init.
-  if (removeListener) {
-    removeListener();
-    removeListener = null;
+  // Replace prior listeners to avoid duplicates on re-init.
+  for (const rm of removeListeners) {
+    try { rm(); } catch { /* ignore */ }
   }
+  removeListeners = [];
 
-  removeListener = stream.addOnTickListener(async (tick: any) => {
-    await processTick(strapi, tick);
-  });
+  // Attach to EVERY stream (demo + real) so the monitor sees ticks for positions on
+  // both accounts — the old code only listened to one environment's feed.
+  for (const s of streams) {
+    const rm = s.addOnTickListener(async (tick: any) => {
+      await processTick(strapi, tick);
+    });
+    removeListeners.push(rm);
+  }
 
   log(strapi, `Trade Manager initialized (${tracked.size} tracked positions).`);
 }

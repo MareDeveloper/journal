@@ -329,6 +329,21 @@ export default {
         }
       }
 
+      // Switching the trading environment (demo ⇄ real) must move the realtime feed:
+      // Capital.com only allows one session per API key, so we re-point the single
+      // websocket at the account the user now trades on.
+      if (ai_trader_environment !== undefined) {
+        try {
+          const { reconfigureCapitalStream } = require('../../../services/capital-stream');
+          await reconfigureCapitalStream(strapi);
+          strapi.log.info(
+            `[UserSettings] Trading environment switched to ${ai_trader_environment} — realtime feed re-pointed.`
+          );
+        } catch (e: any) {
+          strapi.log.warn(`[UserSettings] Could not re-point Capital stream: ${e.message}`);
+        }
+      }
+
       // Ako je auto_trade_runs_logged_out ili ai_trader_risk_percent promenjen, osveži
       // auto-trader konfiguracije — config.riskPercent se čita u loadConfigs(), pa bi bez
       // ovoga novi risk % važio tek posle restarta ili save-a plana.
