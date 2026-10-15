@@ -343,7 +343,12 @@ export class PriceEngine {
           stream.setCircuitBreaker(circuitBreaker);
 
           this.strapi.log.info('[PriceEngine] ✅ WebSocket connection established');
-          // Subscribe to all tracked EPICs
+          // Subscribe to all tracked EPICs. NOTE: addZone() ran during
+          // loadAllUserZones() BEFORE the stream existed (getCapitalStream() returned
+          // null then), so it did NOT subscribe — this call is what actually opens the
+          // feed for the startup zones. From here on, zones added later (e.g. by
+          // refreshUserZones) subscribe themselves via addZone(). Each EPIC therefore
+          // holds exactly ONE Price Engine reference.
           const epics = Array.from(this.activeZones.keys());
           if (epics.length > 0) {
             stream.subscribeMany(epics);

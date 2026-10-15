@@ -215,6 +215,14 @@ export class AutoTrader {
   private removeTickListener: (() => void) | null = null;
 
   /**
+   * EPICs this AutoTrader has itself subscribed to on the shared stream. Tracked so
+   * `subscribeToStreams()` (called on start AND on every watchdog restart) does not
+   * bump the stream's ref-count repeatedly, and so `unsubscribeAllFromStreams()`
+   * releases exactly the reference we took.
+   */
+  private autoSubscribedEpics: Set<string> = new Set();
+
+  /**
    * Watchdog timer — proverava da li Capital stream i dalje radi.
    * Ako nema tick-ova duže od WATCHDOG_TIMEOUT_MS, restartuje stream.
    */
@@ -2727,9 +2735,12 @@ ${checklistStr}
       await this.processTick(tick);
     });
 
-    // Subscribe na sve EPIC-ove
+    // Subscribe na sve EPIC-ove (idempotentno — ne duplira ref-count; this method
+    // is also called on every watchdog restart).
     for (const config of this.configs.values()) {
+      if (this.autoSubscribedEpics.has(config.epic)) continue;
       stream.subscribe(config.epic);
+      this.autoSubscribedEpics.add(config.epic);
       this.strapi.log.info(`[AutoTrader] 📡 Subscribed to ${config.epic} for auto-trade`);
     }
   }
@@ -2741,7 +2752,9 @@ ${checklistStr}
     const { getCapitalStream } = await import('./capital-stream.js');
     const stream = getCapitalStream();
     if (stream) {
+      if (this.autoSubscribedEpics.has(epic)) return;
       stream.subscribe(epic);
+      this.autoSubscribedEpics.add(epic);
       this.strapi.log.info(`[AutoTrader] 📡 Subscribed to ${epic}`);
     }
   }
@@ -2752,8 +2765,11 @@ ${checklistStr}
   private async unsubscribeEpic(epic: string): Promise<void> {
     const { getCapitalStream } = await import('./capital-stream.js');
     const stream = getCapitalStream();
-    if (stream) {
+    if (stream && this.autoSubscribedEpics.has(epic)) {
+      // Only release the reference WE took, so the shared stream keeps the EPIC for
+      // the Price Engine / Trade Manager if they still need it.
       stream.unsubscribe(epic);
+      this.autoSubscribedEpics.delete(epic);
       this.strapi.log.info(`[AutoTrader] 📡 Unsubscribed from ${epic}`);
     }
   }
@@ -2765,10 +2781,11 @@ ${checklistStr}
     const { getCapitalStream } = await import('./capital-stream.js');
     const stream = getCapitalStream();
     if (stream) {
-      for (const config of this.configs.values()) {
-        stream.unsubscribe(config.epic);
+      for (const epic of Array.from(this.autoSubscribedEpics)) {
+        stream.unsubscribe(epic);
       }
-      this.strapi.log.info(`[AutoTrader] 📡 Unsubscribed from all (${this.configs.size}) EPICs`);
+      this.autoSubscribedEpics.clear();
+      this.strapi.log.info(`[AutoTrader] 📡 Unsubscribed from all EPICs it held`);
     }
   }
 

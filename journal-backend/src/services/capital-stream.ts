@@ -48,6 +48,15 @@ export class CapitalStream {
 
   /** EPIC-ovi na koje smo subscribe-ovani */
   private subscribedEpics: Set<string> = new Set();
+  /**
+   * Reference count per EPIC. The Capital.com WS feed is SHARED by several consumers
+   * (Price Engine, Auto-Trader, Trade Manager) and each one may subscribe to the same
+   * instrument. Without ref-counting, one consumer's `unsubscribe()` removed the EPIC
+   * from the socket and blinded the others — ticking silently stopped until something
+   * re-subscribed (e.g. the Auto-Trader watchdog, up to ~3 min later). We only tear
+   * the subscription down when the LAST consumer releases it.
+   */
+  private epicRefCount: Map<string, number> = new Map();
   /** Dodatni tick listeneri (npr. za Auto-Trader) */
   private extraTickListeners: Array<(tick: PriceTick) => Promise<void>> = [];
 
@@ -141,32 +150,53 @@ export class CapitalStream {
       this.ws = null;
     }
     this.subscribedEpics.clear();
+    this.epicRefCount.clear();
     this.pendingMessages = [];
   }
 
   subscribe(epic: string): boolean {
-    if (this.subscribedEpics.size >= 40) {
-      this.log('warn', 'Cannot subscribe to ' + epic + ': max 40 instruments reached');
-      return false;
-    }
-    if (this.subscribedEpics.has(epic)) return true;
+    // Ref-count: a repeat subscribe from a DIFFERENT consumer must not be a no-op
+    // (it would let that consumer's later unsubscribe drop the shared subscription).
+    const refs = (this.epicRefCount.get(epic) || 0) + 1;
 
-    this.subscribedEpics.add(epic);
-
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      if (this.wsAuthenticated) {
-        this.sendSubscriptionMessage(epic);
-      } else {
-        const msg = this.buildSubscribeFrame(epic);
-        this.pendingMessages.push(msg);
+    if (!this.subscribedEpics.has(epic)) {
+      // First consumer for this EPIC — enforce the instrument cap and open the feed.
+      if (this.subscribedEpics.size >= 40) {
+        this.log('warn', 'Cannot subscribe to ' + epic + ': max 40 instruments reached');
+        return false;
       }
+
+      this.subscribedEpics.add(epic);
+      this.epicRefCount.set(epic, refs);
+
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        if (this.wsAuthenticated) {
+          this.sendSubscriptionMessage(epic);
+        } else {
+          const msg = this.buildSubscribeFrame(epic);
+          this.pendingMessages.push(msg);
+        }
+      }
+
+      this.log('info', 'Subscribed to ' + epic + ' (total: ' + this.subscribedEpics.size + ')');
+      return true;
     }
 
-    this.log('info', 'Subscribed to ' + epic + ' (total: ' + this.subscribedEpics.size + ')');
+    // Already subscribed — just bump the ref count (no socket message needed).
+    this.epicRefCount.set(epic, refs);
     return true;
   }
 
   unsubscribe(epic: string): void {
+    const refs = (this.epicRefCount.get(epic) || 0) - 1;
+    if (refs > 0) {
+      // Other consumers still need this EPIC — keep the socket subscription.
+      this.epicRefCount.set(epic, refs);
+      return;
+    }
+
+    this.epicRefCount.delete(epic);
+    if (!this.subscribedEpics.has(epic)) return; // never subscribed — nothing to do
     this.subscribedEpics.delete(epic);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.sendUnsubscriptionMessage(epic);
