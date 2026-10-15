@@ -30,6 +30,10 @@ export interface CapitalStreamConfig {
   apiKey: string;
   identifier: string;
   password: string;
+  /** Strapi instance — needed to reuse the SHARED Capital.com session (see authenticate()). */
+  strapi?: any;
+  /** Numeric user id whose credentials back this feed — matches the REST auth cache key. */
+  userId?: number;
   onTick?: (tick: PriceTick) => Promise<void>;
   onLog?: (level: string, message: string) => void;
 }
@@ -93,6 +97,13 @@ export class CapitalStream {
 
   /** Da li je spread breaker upravo aktivirao (za logovanje bez dupliranja) */
   private lastBrokenLogged: Map<string, number> = new Map();
+
+  /** Watchdog: poslednji put kad smo upozorili da nema tickova (rate-limit loga) */
+  private lastNoTickWarnAt: number = 0;
+  /** Poslednji periodični "proof of life" izveštaj o tickovima (rate-limit info loga) */
+  private lastLivenessLogAt: number = 0;
+  /** Brojač NE-poznatih WS frame-ova — ako je >0 a nema tickova, protokol se promenio */
+  private unknownFrames: Map<string, number> = new Map();
 
   private candleManager: CandleBuilderManager | null = null;
 
@@ -218,6 +229,16 @@ export class CapitalStream {
     return Array.from(this.subscribedEpics);
   }
 
+  /**
+   * The single environment this websocket feed carries (demo | real). Consumers
+   * (Price Engine, Auto-Trader) compare it with their zone/config environment to
+   * know whether a given instrument receives REALTIME ticks; when it does not, they
+   * must process that instrument from REST polling instead (otherwise it goes dark).
+   */
+  getEnvironment(): 'demo' | 'real' {
+    return this.config.environment;
+  }
+
   getStats() {
     return {
       ...this.stats,
@@ -266,13 +287,36 @@ export class CapitalStream {
   // ================================================
 
   private async authenticate(): Promise<void> {
-    const { environment, apiKey, identifier, password } = this.config;
+    const { environment, apiKey, identifier, password, strapi, userId } = this.config;
 
     const baseUrl = environment === 'demo'
       ? 'https://demo-api-capital.backend-capital.com'
       : 'https://api-capital.backend-capital.com';
 
     this.log('info', 'Authenticating on ' + environment + ' environment...');
+
+    // PREFERRED: reuse the SHARED session (same one REST calls use). Capital.com allows
+    // only ONE session per API key, so minting our own here would invalidate the REST
+    // session (and vice-versa) — which silently killed the tick feed: the socket stayed
+    // open and subscriptions answered "PROCESSED", but no `quote` frames ever arrived.
+    if (strapi && typeof userId === 'number') {
+      try {
+        const { getSessionTokensForStream, refreshSessionForStream } = require('../api/agent/services/capital-auth');
+        const useRefresh = (this as any).forceSessionRefresh === true;
+        (this as any).forceSessionRefresh = false;
+        const tokens = useRefresh
+          ? await refreshSessionForStream(strapi, userId, environment)
+          : await getSessionTokensForStream(strapi, userId, environment);
+        this.cst = tokens.cstToken;
+        this.securityToken = tokens.securityToken;
+        if (this.cst && this.securityToken) {
+          this.log('info', 'Using shared Capital.com session (reused REST tokens)');
+          return;
+        }
+      } catch (sharedErr: any) {
+        this.log('warn', 'Shared session unavailable, falling back to own session: ' + sharedErr.message);
+      }
+    }
 
     try {
       const response = await axios.post(
@@ -494,7 +538,48 @@ export class CapitalStream {
     // Send every 15 seconds — shorter than Capital.com's idle timeout (~20-30s)
     this.heartbeatTimer = setInterval(() => {
       this.sendHeartbeat();
+      this.checkTickLiveness();
     }, 15 * 1000);
+  }
+
+  /**
+   * DIAGNOSTIC watchdog: if we are subscribed to EPICs but no tick has arrived in
+   * 30s, log a warning with the subscribed set + unhandled-frame tally. This is what
+   * turns a silent "no logs at all" into an actionable message (and tells us whether
+   * the broker simply stopped emitting, or is emitting frames we do not handle).
+   */
+  private checkTickLiveness(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+    const since = this.stats.lastTickTime > 0 ? Date.now() - this.stats.lastTickTime : Infinity;
+    const sinceText = Number.isFinite(since) ? Math.round(since / 1000) + 's' : 'never';
+
+    // PERIODIC PROOF-OF-LIFE (info, every ~60s): tells us conclusively whether the feed
+    // is delivering, without requiring debug logging. If ticks received keeps climbing,
+    // the socket is healthy and any silence is downstream (engines, gating).
+    if (Date.now() - this.lastLivenessLogAt >= 60000) {
+      this.lastLivenessLogAt = Date.now();
+      this.log('info',
+        `💓 ${this.config.environment.toUpperCase()} feed: ticks=${this.stats.totalTicksReceived} ` +
+        `sinceLastTick=${sinceText} subscribed=${this.subscribedEpics.size} ` +
+        `[${Array.from(this.subscribedEpics).join(', ')}] ws=${this.ws.readyState === WebSocket.OPEN ? 'OPEN' : this.ws.readyState}`
+      );
+    }
+
+    // WARN when subscribed but silent for 30s+ (rate-limited).
+    if (this.subscribedEpics.size === 0) return;
+    if (since < 30000) return; // ticks are flowing
+    if (Date.now() - this.lastNoTickWarnAt < 30000) return;
+
+    this.lastNoTickWarnAt = Date.now();
+    const unknown = Array.from(this.unknownFrames.entries())
+      .map(([d, n]) => `${d}×${n}`)
+      .join(', ') || 'none';
+    this.log('warn',
+      `⏳ No ticks for ${sinceText} ` +
+      `on ${this.config.environment.toUpperCase()} — subscribed=${JSON.stringify(Array.from(this.subscribedEpics))}, ` +
+      `unhandled frames=${unknown}, wsOpen=${this.ws.readyState === WebSocket.OPEN}`
+    );
   }
 
   private sendHeartbeat(): void {
@@ -602,6 +687,9 @@ export class CapitalStream {
         // sa istim error-om, što stvara beskonačan ciklus upozorenja svakih 15s.
         if (errorCode === 'error.invalid.session.token') {
           this.log('info', 'Session token expired, closing WS to trigger reconnect with fresh tokens');
+          // Force the SHARED session to be re-minted on reconnect: the cached tokens are
+          // the stale ones Capital.com just rejected, so reusing them would loop forever.
+          (this as any).forceSessionRefresh = true;
           // Close the WebSocket — this triggers the 'close' event handler which
           // calls scheduleReconnect() → authenticate() → openWebSocket() with new tokens.
           // We do this in a setImmediate to avoid issues with calling ws.close()
@@ -625,6 +713,19 @@ export class CapitalStream {
       }
 
       this.log('debug', 'Unknown WS message: ' + JSON.stringify(msg).substring(0, 200));
+
+      // DIAGNOSTIC: surface unexpected frames at INFO level (debug is hidden in prod),
+      // rate-limited per destination — if we see frames here but no `quote`, the feed
+      // protocol changed and the tick handler needs updating.
+      const destKey = destination || '(no destination)';
+      const seen = (this.unknownFrames.get(destKey) || 0) + 1;
+      this.unknownFrames.set(destKey, seen);
+      if (seen <= 3 || seen % 100 === 0) {
+        this.log('info',
+          `🔎 Unhandled WS frame #${seen} destination="${destKey}" status="${status}" ` +
+          `body=${JSON.stringify(msg).substring(0, 300)}`
+        );
+      }
     } catch (err: any) {
       this.log('warn', 'Failed to parse WS message: ' + err.message);
     }
@@ -822,13 +923,30 @@ export class CapitalStream {
 // ================================================
 // INSTANCE MANAGEMENT
 // ================================================
+//
+// Capital.com's websocket carries ONE environment per connection. A single feed
+// therefore cannot serve both the demo and the real account — whichever env the feed
+// is NOT on gets no realtime ticks and falls back to slow REST polling. To give the
+// real account the SAME realtime behaviour as demo, we run one stream PER
+// environment and route each EPIC's subscription to the stream of its account.
 
-let streamInstance: CapitalStream | null = null;
+let streamInstances: Map<'demo' | 'real', CapitalStream> = new Map();
+/** The env of the most recently created stream — used by the no-arg getter. */
+let primaryEnv: 'demo' | 'real' | null = null;
+/**
+ * The PriceEngine tick callback captured at first init. Kept so a later
+ * `reconfigureCapitalStream()` (env switch) can rebuild the feed WITHOUT losing the
+ * PriceEngine feed — passing `undefined` here used to create a stream that no longer
+ * delivered ticks to the Price Engine.
+ */
+let storedOnTick: ((tick: PriceTick) => Promise<void>) | undefined;
 
 export async function initializeCapitalStream(
   strapi: any,
   onTick?: (tick: PriceTick) => Promise<void>
 ): Promise<CapitalStream | null> {
+  if (onTick) storedOnTick = onTick;
+  const effectiveOnTick = onTick || storedOnTick;
   try {
     const ownerEmail = process.env.JOURNAL_USER_EMAIL;
     if (!ownerEmail) {
@@ -856,37 +974,144 @@ export async function initializeCapitalStream(
       return null;
     }
 
-    const environment = (ownerUser.account_type || 'demo') as 'demo' | 'real';
+    // Capital.com allows only ONE active session per API key. Running a websocket
+    // per environment means TWO `POST /session` calls with the same key, and the
+    // second one INVALIDATES the first — after which BOTH feeds stop delivering
+    // ticks (subscriptions still answer "PROCESSED", but no `quote` frames arrive,
+    // so the engines look dead: no ticks, no logs). We therefore keep a SINGLE
+    // websocket, pinned to the ACTIVE trading environment.
+    const activeEnv = await resolveActiveEnvironment(strapi, ownerUser);
+    strapi.log.info(`[CapitalStream] Active trading environment for realtime WS: ${activeEnv}`);
 
-    const stream = new CapitalStream({
-      environment,
-      apiKey,
-      identifier,
-      password,
-      onTick,
-      onLog: (level, msg) => {
-        const prefix = '[CapitalStream]';
-        switch (level) {
-          case 'error': strapi.log.error(prefix + ' ' + msg); break;
-          case 'warn':  strapi.log.warn(prefix + ' ' + msg); break;
-          case 'info':  strapi.log.info(prefix + ' ' + msg); break;
-          case 'debug': strapi.log.debug(prefix + ' ' + msg); break;
-        }
-      },
-    });
+    const onLog = (level: string, msg: string) => {
+      const prefix = '[CapitalStream]';
+      switch (level) {
+        case 'error': strapi.log.error(prefix + ' ' + msg); break;
+        case 'warn':  strapi.log.warn(prefix + ' ' + msg); break;
+        case 'info':  strapi.log.info(prefix + ' ' + msg); break;
+        case 'debug': strapi.log.debug(prefix + ' ' + msg); break;
+      }
+    };
 
-    await stream.connect();
+    let first: CapitalStream | null = null;
+    // Drop any stream pinned to a DIFFERENT environment: keeping it alive would
+    // hold a competing session and kill our ticks (see note above).
+    for (const [env, existing] of Array.from(streamInstances.entries())) {
+      if (env !== activeEnv) {
+        try { existing.disconnect(); } catch {}
+        streamInstances.delete(env);
+      }
+    }
 
-    streamInstance = stream;
-    (strapi as any).capitalStream = stream;
+    if (!streamInstances.has(activeEnv)) {
+      try {
+        const stream = new CapitalStream({
+          environment: activeEnv, apiKey, identifier, password,
+          strapi, userId: (ownerUser as any)?.id,
+          onTick: effectiveOnTick, onLog,
+        });
+        await stream.connect();
+        streamInstances.set(activeEnv, stream);
+        first = stream;
+        strapi.log.info(`[CapitalStream] ✅ ${activeEnv.toUpperCase()} websocket ready.`);
+      } catch (envErr: any) {
+        strapi.log.warn(`[CapitalStream] Could not start ${activeEnv} stream: ${envErr.message}`);
+      }
+    } else {
+      first = streamInstances.get(activeEnv) || null;
+    }
 
-    return stream;
+    primaryEnv = activeEnv;
+    (strapi as any).capitalStreams = streamInstances;
+    (strapi as any).capitalStream = first || streamInstances.values().next().value || null;
+
+    return first || streamInstances.values().next().value || null;
   } catch (err: any) {
     strapi.log.warn('[CapitalStream] Could not initialize: ' + err.message + '. Falling back to REST polling.');
     return null;
   }
 }
 
+/**
+ * Re-point the single websocket feed at a (possibly new) trading environment.
+ * Called when the user switches demo/real so the feed follows the account they
+ * now trade on. No-op when the feed is already on the wanted environment.
+ */
+export async function reconfigureCapitalStream(
+  strapi: any,
+  onTick?: (tick: PriceTick) => Promise<void>
+): Promise<CapitalStream | null> {
+  const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+  if (!ownerEmail) return getCapitalStream();
+  const ownerUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+    where: { email: ownerEmail },
+  }).catch(() => null);
+  const wanted = await resolveActiveEnvironment(strapi, ownerUser);
+  if (primaryEnv === wanted && streamInstances.has(wanted)) {
+    return streamInstances.get(wanted) || null;
+  }
+  strapi.log.info(`[CapitalStream] 🔁 Environment switched to ${wanted.toUpperCase()} — rebuilding realtime feed.`);
+  return initializeCapitalStream(strapi, onTick);
+}
+
+
+/**
+ * Resolve the SINGLE environment the realtime websocket should serve. Capital.com
+ * permits one active session per API key, so we cannot feed demo and real at once;
+ * we pin the feed to the account the user actually trades on (`ai_trader_environment`
+ * from Trading Settings, falling back to `account_type`). Switching env rebuilds the
+ * feed via `reconfigureCapitalStream()`.
+ */
+async function resolveActiveEnvironment(
+  strapi: any,
+  ownerUser: any
+): Promise<'demo' | 'real'> {
+  return resolveActiveEnvironmentForTest(ownerUser);
+}
+
+/**
+ * Pure env-resolution used by `resolveActiveEnvironment()` (exposed for tests).
+ * The realtime feed serves exactly ONE environment: `ai_trader_environment` (Trading
+ * Settings) wins, `account_type` is only a legacy fallback, default is demo.
+ */
+export function resolveActiveEnvironmentForTest(
+  ownerUser: any
+): 'demo' | 'real' {
+  // Single source of truth — same helper the engines use to pick the trading account.
+  try {
+    const { resolveTradingEnvironment } = require('./trading-environment');
+    if (ownerUser) return resolveTradingEnvironment(ownerUser);
+  } catch {
+    // best-effort — fall through to the inline resolution below
+  }
+
+  const raw = (ownerUser as any)?.ai_trader_environment;
+  if (raw === 'real' || raw === 'demo') return raw;
+  return (ownerUser as any)?.account_type === 'real' ? 'real' : 'demo';
+}
+
+
+/**
+ * Get the stream for a SPECIFIC environment. Because Capital.com permits only one
+ * session per API key we run a SINGLE stream on the active environment, so this
+ * returns a stream only when `environment` matches the active one — callers should
+ * fall back to REST for any other env (there is no realtime feed there by design).
+ */
+export function getCapitalStreamForEnvironment(environment: 'demo' | 'real'): CapitalStream | null {
+  return streamInstances.get(environment) || null;
+}
+
+/** All live streams — at most one, pinned to the active environment. */
+export function getCapitalStreams(): CapitalStream[] {
+  return Array.from(streamInstances.values());
+}
+
+/**
+ * Backward-compatible no-arg getter: returns the primary stream. Prefer
+ * `getCapitalStreamForEnvironment()` where the account environment is known.
+ */
 export function getCapitalStream(): CapitalStream | null {
-  return streamInstance;
+  if (primaryEnv && streamInstances.has(primaryEnv)) return streamInstances.get(primaryEnv)!;
+  const first = streamInstances.values().next();
+  return first.done ? null : first.value;
 }

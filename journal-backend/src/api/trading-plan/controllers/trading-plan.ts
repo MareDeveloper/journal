@@ -1,5 +1,6 @@
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { normalizeInactiveSessions } from '../../../services/trading-sessions';
+import { resolveTradingEnvironment } from '../../../services/trading-environment';
 
 /**
  * Helper: validira da li strategija ima validne zone.
@@ -85,6 +86,16 @@ async function refreshZonesAfterSave(strapi: any, userId: number): Promise<void>
     }
   } catch (err: any) {
     strapi.log.warn(`[TradingPlan] Could not refresh zones for user ${userId}: ${err.message}`);
+  }
+
+  // The realtime webSocket must follow the active trading environment. Capital.com
+  // allows one session per API key, so a single re-pointed feed serves whichever
+  // account is active — keep it in sync whenever the plan (and thus env) changes.
+  try {
+    const { reconfigureCapitalStream } = require('../../../services/capital-stream');
+    await reconfigureCapitalStream(strapi);
+  } catch (err: any) {
+    strapi.log.warn(`[TradingPlan] Could not re-point Capital stream: ${err.message}`);
   }
 }
 
@@ -446,7 +457,7 @@ The score should be a number from 0-100 indicating the plan's completeness and q
 
       // Parsiraj zone da dobijemo ActiveZone objekte
       const { parseTradingPlan } = await import('../../../services/zone-parser.js');
-      const accountType = dbUser.account_type || 'demo';
+      const accountType = resolveTradingEnvironment(dbUser);
       const parsed = parseTradingPlan(dbUser, dbUser.trading_plan, accountType as 'demo' | 'real');
 
       // Zonska upozorenja (strategija bez zona / zona izvučena iz opisa) — vidljiva u logu

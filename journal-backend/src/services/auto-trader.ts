@@ -22,6 +22,7 @@ import type { TrendMode } from './node-decision';
 import { resolveSessionGateContext, normalizeInactiveSessions, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
+import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
 
@@ -211,8 +212,20 @@ export class AutoTrader {
   private marketContextCache: Map<string, { marketCtx: any; timestamp: number }> = new Map();
   private readonly MARKET_CTX_CACHE_TTL_MS = 30 * 1000; // 30 sekundi
 
+  /**
+   * Keš otvorenih pozicija (per user+env). `checkSetup()` se poziva na ~svaki tick
+   * (zone interval je 2s) i radi REST `getOpenPositions()`. Na real nalogu taj poziv
+   * traje ~600-900ms, pa je gušio tick processing (izgledalo je kao da engine "ne radi").
+   * Pozicija se ne otvori/zatvori u okviru 2s, pa je kratak TTL bezbedan i drastično
+   * smanjuje REST pritisak na Capital.com (3 req/s limit).
+   */
+  private openPositionsCache: Map<string, { positions: any[]; timestamp: number }> = new Map();
+  private readonly OPEN_POSITIONS_CACHE_TTL_MS = 5 * 1000; // 5 sekundi
+
   /** Cleanup funkcija za tick listener (vraćena iz addOnTickListener) */
   private removeTickListener: (() => void) | null = null;
+  /** Tick-listener cleanups, one per stream (demo + real). */
+  private removeTickListeners: Array<() => void> = [];
 
   /**
    * EPICs this AutoTrader has itself subscribed to on the shared stream. Tracked so
@@ -221,6 +234,8 @@ export class AutoTrader {
    * releases exactly the reference we took.
    */
   private autoSubscribedEpics: Set<string> = new Set();
+  /** Brojač primljenih tickova po EPIC-u — samo za proof-of-life logovanje. */
+  private tickCounters: Map<string, number> = new Map();
 
   /**
    * Watchdog timer — proverava da li Capital stream i dalje radi.
@@ -307,8 +322,13 @@ export class AutoTrader {
       this.watchdogTimer = null;
     }
 
-    // Ukloni tick listener
+    // Ukloni tick listener-e (po stream-u)
+    for (const rm of this.removeTickListeners) {
+      try { rm(); } catch { /* ignore */ }
+    }
+    this.removeTickListeners = [];
     if (this.removeTickListener) {
+      // legacy single ref (kept for safety)
       this.removeTickListener();
       this.removeTickListener = null;
     }
@@ -391,6 +411,27 @@ export class AutoTrader {
   // ================================================
 
   /**
+   * Otvorene pozicije sa kratkim kešom (5s). Vidi `openPositionsCache` za razlog.
+   * `force` preskače keš — koristi se neposredno pred egzekuciju trejda, gde
+   * zastareli podatak može da dovede do duplog otvaranja.
+   */
+  private async getOpenPositionsCached(
+    userId: number,
+    environment: 'demo' | 'real',
+    force = false
+  ): Promise<any[]> {
+    const key = `${userId}:${environment}`;
+    const cached = this.openPositionsCache.get(key);
+    if (!force && cached && Date.now() - cached.timestamp < this.OPEN_POSITIONS_CACHE_TTL_MS) {
+      return cached.positions;
+    }
+    const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
+    const positions = await getOpenPositions(this.strapi, userId, environment);
+    this.openPositionsCache.set(key, { positions, timestamp: Date.now() });
+    return positions;
+  }
+
+  /**
    * Obradi novi tick sa WebSocket-a.
    * 
    * NE koristi CandleBuilderManager direktno - to radi PriceEngine.
@@ -404,6 +445,16 @@ export class AutoTrader {
     this.lastTickTimestamp = Date.now();
 
     const epic = tick.epic;
+
+    // PROOF-OF-LIFE: log the first tick per EPIC (and then rarely) so a silent feed is
+    // distinguishable from a silent engine. Without this, "no logs" could mean either
+    // "no ticks arrived" or "ticks arrived but every path is quiet" — impossible to tell.
+    const tickLogKey = `tick:${epic}`;
+    const seen = (this.tickCounters.get(tickLogKey) || 0) + 1;
+    this.tickCounters.set(tickLogKey, seen);
+    if (seen === 1 || seen % 500 === 0) {
+      this.strapi.log.info(`[AutoTrader] 💓 tick #${seen} ${epic} bid=${tick.bid} ask=${tick.ask}`);
+    }
 
     // ================================================
     // SPREAD CIRCUIT BREAKER — prva linija odbrane
@@ -681,8 +732,7 @@ export class AutoTrader {
     // na frontendu "Open position detected - skipping analyze".
     // ================================================
     try {
-      const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
-      const openPositions = await getOpenPositions(this.strapi, config.userId, config.environment);
+      const openPositions = await this.getOpenPositionsCached(config.userId, config.environment);
 
       if (openPositions.length > 0) {
         // Poredimo po EPIC-u (Capital-ov interni kod) jer je to jedinstven
@@ -768,7 +818,9 @@ export class AutoTrader {
     // `getStyleCandleCount` (prozor sveća za S/D zone), pa keš sa starim stilom
     // NE sme da se iskoristi posle save-a nove strategije. Bez ovoga bi do 30s
     // mogao da se koristi kontekst/zone građene po STAROM stilu.
-    const marketCtxKey = `${config.userId}:${config.pair}:${config.timeframe}:${config.style || ''}`;
+    // `environment` je takođe deo ključa: demo i real imaju odvojene cene/sveće, pa
+    // keš ne sme da pomeša kontekst između naloga posle prebacivanja demo↔real.
+    const marketCtxKey = `${config.userId}:${config.environment}:${config.pair}:${config.timeframe}:${config.style || ''}`;
     const cachedCtx = this.marketContextCache.get(marketCtxKey);
     let marketCtx: MarketContext | null = null;
 
@@ -1952,8 +2004,9 @@ ${checklistStr}
     // Ovo je druga linija odbrane - iako checkSetup već proverava,
     // pozicija se mogla otvoriti u međuvremenu (dok je LLM analizirao).
     try {
-      const { getOpenPositions } = await import('../api/ai-trader/services/ai-trader.js');
-      const openPositions = await getOpenPositions(this.strapi, config.userId, config.environment);
+      // force=true: ovo je POSLEDNJA provera pre egzekucije — keširana lista bi mogla
+      // biti stara 5s i propustiti poziciju otvorenu u međuvremenu → dupli trejd.
+      const openPositions = await this.getOpenPositionsCached(config.userId, config.environment, true);
       
       if (openPositions.length > 0) {
         const epicLower = config.epic?.toLowerCase();
@@ -2438,6 +2491,10 @@ ${checklistStr}
           `[AutoTrader] ✅ Trade EXECUTED: ${llmResult.direction} ${result.actualSize || finalSize} ${config.pair} @ ${entryPrice} (dealRef: ${result.dealReference})`
         );
 
+        // Nova pozicija postoji — keš bi inače prikazivao "nema pozicije" do 5s i
+        // dozvolio ponovni ulaz. Invalidiraj odmah.
+        this.openPositionsCache.delete(`${config.userId}:${config.environment}`);
+
         // Emituj engine log: trade executed (uključuje Strategy / RR / SL / TP)
         this.emitSocketEvent('price-engine:log', {
           userId: config.userId,
@@ -2636,11 +2693,15 @@ ${checklistStr}
           continue;
         }
 
+        // Trading Settings demo/real switch — the ONLY account we may trade on.
+        // (`account_type` is the history filter, not the trading account.)
+        const tradeEnv = resolveTradingEnvironment(user);
+
         // Kreiraj poseban config za SVAKI par iz strategije
         for (const pair of pairs) {
           // Dinamički resolveEpic iz market-data.ts — koristi Capital.com API
           // sa runtime cache-om. Podržava bilo koji par (XAU/USD → GOLD, itd.)
-          const epic = await resolveEpicDynamic(this.strapi, user.id, pair, user.account_type || 'demo');
+          const epic = await resolveEpicDynamic(this.strapi, user.id, pair, tradeEnv);
           if (!epic) {
             this.strapi.log.warn(`[AutoTrader] ⚠️ Could not resolve EPIC for pair "${pair}", skipping`);
             continue;
@@ -2664,7 +2725,7 @@ ${checklistStr}
             pair,
             epic,
             timeframe,
-            environment: user.account_type || 'demo',
+            environment: tradeEnv,
             riskPercent,
             maxDailyTrades: maxDailyTrades > 0 ? maxDailyTrades : Infinity,
             riskRewardRatio: activeStrategy.riskRewardRatio || undefined,
@@ -2716,32 +2777,44 @@ ${checklistStr}
    * i registruj se za tickove preko addOnTickListener.
    */
   private async subscribeToStreams(): Promise<void> {
-    const { getCapitalStream } = await import('./capital-stream.js');
-    const stream = getCapitalStream();
-    if (!stream) {
+    const { getCapitalStreams } = await import('./capital-stream.js');
+    const streams: any[] = getCapitalStreams();
+    if (!streams || streams.length === 0) {
       this.strapi.log.warn('[AutoTrader] CapitalStream not available - will not receive real-time ticks');
       return;
     }
 
-    // Ukloni prethodni tick listener ako postoji (sprečava duple listener-e)
-    if (this.removeTickListener) {
-      this.removeTickListener();
-      this.removeTickListener = null;
+    // Ukloni prethodne tick listener-e (jedan po stream-u) ako postoje.
+    for (const rm of this.removeTickListeners) {
+      try { rm(); } catch { /* ignore */ }
+    }
+    this.removeTickListeners = [];
+
+    // Registruj se kao extra tick listener na SVAKOM stream-u (demo + real), tako da
+    // Auto-Trader dobija realtime tickove za oba naloga — ne samo za jedan env.
+    for (const stream of streams) {
+      const rm = stream.addOnTickListener(async (tick: any) => {
+        await this.processTick(tick);
+      });
+      this.removeTickListeners.push(rm);
     }
 
-    // Registruj se kao extra tick listener
-    // Ovo osigurava da Auto-Trader dobija iste tickove kao PriceEngine
-    this.removeTickListener = stream.addOnTickListener(async (tick) => {
-      await this.processTick(tick);
-    });
-
-    // Subscribe na sve EPIC-ove (idempotentno — ne duplira ref-count; this method
-    // is also called on every watchdog restart).
+    // Subscribe na sve EPIC-ove na stream-u koji odgovara NJIHOVOM environment-u.
+    // VAŽNO: ovo se poziva i iz watchdog-a (recovery posle prekida tickova), pa se
+    // subscribe radi BEZUSLOVNO — nikad se ne preskače. Ref-count u stream-u je
+    // idempotentan i bezopasan za ponovni subscribe; raniji `has()` latch je blokirao
+    // watchdog recovery (misli da je pretplaćen, a stream je u međuvremenu zamenjen/
+    // resetovan) i ostavljao Auto-Trader trajno bez tickova.
     for (const config of this.configs.values()) {
-      if (this.autoSubscribedEpics.has(config.epic)) continue;
+      const stream = streams.find((s) => s.getEnvironment?.() === config.environment) || streams[0];
+      const alreadyTracked = this.autoSubscribedEpics.has(config.epic);
       stream.subscribe(config.epic);
-      this.autoSubscribedEpics.add(config.epic);
-      this.strapi.log.info(`[AutoTrader] 📡 Subscribed to ${config.epic} for auto-trade`);
+      if (!alreadyTracked) {
+        this.autoSubscribedEpics.add(config.epic);
+        this.strapi.log.info(`[AutoTrader] 📡 Subscribed to ${config.epic} on ${stream.getEnvironment?.() || '?'} for auto-trade`);
+      } else {
+        this.strapi.log.debug(`[AutoTrader] ♻️ Re-subscribed to ${config.epic} on ${stream.getEnvironment?.() || '?'} (recovery)`);
+      }
     }
   }
 
@@ -2749,13 +2822,16 @@ ${checklistStr}
    * Subscribe na jedan EPIC (koristi se nakon refresh-a).
    */
   private async subscribeEpic(epic: string): Promise<void> {
-    const { getCapitalStream } = await import('./capital-stream.js');
-    const stream = getCapitalStream();
-    if (stream) {
+    const { getCapitalStreams } = await import('./capital-stream.js');
+    const streams: any[] = getCapitalStreams();
+    if (streams && streams.length > 0) {
       if (this.autoSubscribedEpics.has(epic)) return;
+      // Route to the stream whose environment matches this EPIC's config.
+      const cfg = Array.from(this.configs.values()).find((c) => c.epic === epic);
+      const stream = streams.find((s) => s.getEnvironment?.() === cfg?.environment) || streams[0];
       stream.subscribe(epic);
       this.autoSubscribedEpics.add(epic);
-      this.strapi.log.info(`[AutoTrader] 📡 Subscribed to ${epic}`);
+      this.strapi.log.info(`[AutoTrader] 📡 Subscribed to ${epic} on ${stream.getEnvironment?.() || '?'}`);
     }
   }
 
@@ -2763,12 +2839,15 @@ ${checklistStr}
    * Unsubscribe sa jednog EPIC-a (koristi se nakon refresh-a kad se promeni par).
    */
   private async unsubscribeEpic(epic: string): Promise<void> {
-    const { getCapitalStream } = await import('./capital-stream.js');
-    const stream = getCapitalStream();
-    if (stream && this.autoSubscribedEpics.has(epic)) {
-      // Only release the reference WE took, so the shared stream keeps the EPIC for
-      // the Price Engine / Trade Manager if they still need it.
-      stream.unsubscribe(epic);
+    const { getCapitalStreams } = await import('./capital-stream.js');
+    const streams: any[] = getCapitalStreams();
+    if (streams && streams.length > 0 && this.autoSubscribedEpics.has(epic)) {
+      // Only release the reference WE took, on EVERY stream (the EPIC may be
+      // subscribed on more than one if configs changed env). Shared ref-count keeps
+      // it alive for the Price Engine / Trade Manager if they still need it.
+      for (const stream of streams) {
+        try { stream.unsubscribe(epic); } catch { /* ignore */ }
+      }
       this.autoSubscribedEpics.delete(epic);
       this.strapi.log.info(`[AutoTrader] 📡 Unsubscribed from ${epic}`);
     }
@@ -2778,12 +2857,14 @@ ${checklistStr}
    * Unsubscribe sa svih EPIC-ova i ukloni tick listener (koristi se u stop()).
    */
   private async unsubscribeAllFromStreams(): Promise<void> {
-    const { getCapitalStream } = await import('./capital-stream.js');
-    const stream = getCapitalStream();
-    if (stream) {
+    const { getCapitalStreams } = await import('./capital-stream.js');
+    const streams: any[] = getCapitalStreams();
+    for (const stream of streams) {
       for (const epic of Array.from(this.autoSubscribedEpics)) {
-        stream.unsubscribe(epic);
+        try { stream.unsubscribe(epic); } catch { /* ignore */ }
       }
+    }
+    if (streams && streams.length > 0) {
       this.autoSubscribedEpics.clear();
       this.strapi.log.info(`[AutoTrader] 📡 Unsubscribed from all EPICs it held`);
     }
