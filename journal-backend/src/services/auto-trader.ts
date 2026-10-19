@@ -17,9 +17,10 @@ import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-
 import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
+import { styleCooldownMs, isWithinStyleSessions, getStyleProfile, normalizeStyle, timeframeMs } from './style-profile';
 import { nodeDecisionFunnel } from './node-decision';
 import type { TrendMode } from './node-decision';
-import { resolveSessionGateContext, normalizeInactiveSessions, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions } from './trading-sessions';
+import { resolveSessionGateContext, normalizeInactiveSessions, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { resolveTradingEnvironment } from './trading-environment';
@@ -45,6 +46,14 @@ export interface AutoTradeConfig {
   riskRewardRatio?: number;   // Iz strategije
   /** Da li je partial TP + SL-to-BE uključen za ovu strategiju (default true) */
   partialTpEnabled?: boolean;
+  /**
+   * Da li je korisnik DODIRNUO to polje u formi.
+   *
+   * Bez ovoga se ne može razlikovati „korisnik je izabrao partial ON" od „polje nikad
+   * nije postavljeno, pa je default ON". Trade Manager poštuje strategiju SAMO kada je
+   * ovo `true` — inače izlaznu politiku preuzima profil stila (scalping = 100% na 1R).
+   */
+  partialTpExplicit?: boolean;
   /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
   enforceTargetRR?: boolean;
   /** Per-strategy: trend-following only — odbij counter-trend ulaze. */
@@ -144,8 +153,10 @@ export class AutoTrader {
    * a brže donošenje odluka je prioritet. Capital.com API rate limit (3 req/s)
    * nije pogođen jer LLM pozivi idu direktno na Gemini/OpenAI API.
    */
-  private getLLMCooldown(_timeframe: string): number {
-    return 60 * 1000; // 1 minut — uniformno za sve timeframe-ove
+  private getLLMCooldown(timeframe: string, style?: string): number {
+    // Cooldown skalira sa svećom i stilom (STYLE_PROFILES.cooldownCandles):
+    // fiksnih 60s je na 5m skalpu preskakalo sveću, a na 1H zvalo LLM besmisleno često.
+    return styleCooldownMs(style, timeframe);
   }
 
   /** Spread Circuit Breaker — štiti od news event i abnormalnog spread-a */
@@ -498,6 +509,18 @@ export class AutoTrader {
       // PER-STRATEGY + TIMEZONE: gated on `config.strategyId`'s own list, evaluated in
       // the user's local timezone when set — so pausing Asia on one strategy never
       // silences another, and the window matches the user's wall clock.
+      // Style-level session window (STYLE_PROFILES.sessions): scalping samo u likvidnim
+      // satima. Ostali stilovi imaju prazan spisak — ponašanje im se ne menja.
+      //
+      // VAŽNO: ovo se NE sme vratiti kao tihi `continue` — bez emitovanja nema ni
+      // bannera ni loga, pa je stranica izgledala kao da engine „ne radi" iako ga je
+      // stil pauzirao. Emitujemo isti `session_gate` događaj kao za inactiveSessions.
+      const styleSessions = getStyleProfile(config.style).sessions;
+      if (styleSessions.length > 0 && !isWithinStyleSessions(config.style)) {
+        this.emitSessionPaused(config, [], null, 'style_window');
+        continue;
+      }
+
       const gateContext = await this.getSessionGateContext(config.userId);
       if (isStrategyGatedBySessions(gateContext.byStrategyId, config.strategyId, config.inactiveSessions, gateContext.timeZone)) {
         const liveSessions = gateContext.byStrategyId.get(config.strategyId);
@@ -604,7 +627,7 @@ export class AutoTrader {
       state.lastZoneCheck = now;
 
       // Proveri cooldown — zavisi od timeframe-a
-      const llmCooldown = this.getLLMCooldown(config.timeframe);
+      const llmCooldown = this.getLLMCooldown(config.timeframe, config.style);
       if (now - state.lastLLMCheck < llmCooldown) {
         this.strapi.log.debug(`[AutoTrader] ⏭️ cooldown skip for ${key}: ${now - state.lastLLMCheck}ms < ${llmCooldown}ms`);
         continue;
@@ -612,7 +635,7 @@ export class AutoTrader {
 
       try {
         this.strapi.log.debug(`[AutoTrader] 🔄 Calling checkSetup for ${key} (epic=${epic})`);
-        await this.checkSetup(config, state);
+        await this.checkSetup(config, state, Math.abs(Number(tick.ask) - Number(tick.bid)));
       } catch (err: any) {
         this.strapi.log.warn(`[AutoTrader] Error checking setup for ${key}: ${err.message}`);
       }
@@ -663,7 +686,9 @@ export class AutoTrader {
    */
   private async checkSetup(
     config: AutoTradeConfig,
-    state: AutoTradeState
+    state: AutoTradeState,
+    /** Live spread (ask - bid) iz tick-a — SL floor + costR filter u node-u. */
+    liveSpread?: number
   ): Promise<void> {
     // Skip ako je market zatvoren (weekend/holiday)
     try {
@@ -1050,6 +1075,8 @@ export class AutoTrader {
       requireConfirmationCandle: config.requireConfirmationCandle === true,
       avoidRangingMarket: config.avoidRangingMarket === true,
       prevCandle,
+      // Scalping filteri: stop bar min×spread, trošak (spread/R) ispod maxCostR.
+      spread: Number.isFinite(Number(liveSpread)) && Number(liveSpread) > 0 ? Number(liveSpread) : undefined,
     });
 
     this.strapi.log.info(
@@ -1718,7 +1745,8 @@ ${ctx.higherTimeframeTrend ? `Higher TF (${ctx.higherTimeframeTrend.timeframe}):
                 firstZone.direction as 'BUY' | 'SELL',
                 entryPrice,
                 atr,
-                firstZone.max - firstZone.min // zone width
+                firstZone.max - firstZone.min, // zone width
+                config.style // bazni RR iz STYLE_PROFILES (scalping = niži)
               );
             }
 
@@ -2224,7 +2252,8 @@ ${checklistStr}
         llmResult.direction as 'BUY' | 'SELL',
         entryPrice,
         atr,
-        zone.max - zone.min
+        zone.max - zone.min,
+        config.style // bazni RR iz STYLE_PROFILES (scalping = niži)
       );
       rrSource = 'ai_dynamic_calculated';
       this.strapi.log.info(`[AutoTrader] 📐 Using AI-dynamic RR: 1:${rrMultiplier} (confidence: ${llmResult.confidence}%)`);
@@ -2441,6 +2470,21 @@ ${checklistStr}
 
     // Izvrši trade koristeći ai-trader service (sa dealing rules, size adjustment, itd.)
     if (alertId) {
+      // ============================================
+      // ZADNJA LINIJA ODBRANE: proveri plan u BAZI pre slanja naloga
+      // ============================================
+      // `config` je napunjen u loadConfigs() (start/refresh). Ako je korisnik ugašio
+      // strategiju (ili auto-trade) dok je LLM analiza trajala, config je ZASTAREO i
+      // trade bi prošao. Zato ovde čitamo plan iz baze — najmanji prozor za trku.
+      const planState = await this.isStrategyStillTradable(config);
+      if (!planState.ok) {
+        this.strapi.log.warn(
+          `[AutoTrader] ⛔ SKIPPING execution for ${config.pair} / "${config.strategyName}": ${planState.reason}.`
+        );
+        await this.markAlertSkipped(alertId, planState.reason || 'strategy inactive');
+        return;
+      }
+
       try {
         const result = await executeTradeOnCapital(
           this.strapi,
@@ -2567,17 +2611,26 @@ ${checklistStr}
               environment: config.environment,
               epic: config.epic,
               positionId: result.positionId,
+              // Stil + timeframe vode izlaznu politiku (scalping: 100% na 1R,
+              // 0.5×ATR trail, time-stop) — vidi resolveExitPolicy.
+              style: config.style,
+              timeframeMs: timeframeMs(config.timeframe),
               direction: llmResult.direction as 'BUY' | 'SELL',
               entryLevel: trackedEntry,
               stopLoss: trackedSl,
               takeProfit: trackedTp,
-              partialTpEnabled: config.partialTpEnabled !== false,
+              partialTpEnabled: config.partialTpEnabled,
+              // Prosleđujemo da li je korisnik EKSPLICITNO izabrao partial TP;
+              // bez toga TradeManager uzima default iz profila stila.
+              partialTpExplicit: config.partialTpExplicit === true,
               size: result.actualSize || finalSize,
               partialDone: false,
               // ATR(14) at entry — drives the volatility-aware trailing stop.
               atr: atr > 0 ? atr : undefined,
               setupSnapshot: buildSetupSnapshot({
                 source: 'auto-trader',
+                approvalPath: 'trade_manager',
+                tradeOrigin: 'engine',
                 reasoning: llmResult.reasoning,
                 confidence: llmResult.confidence,
                 strategyName: config.strategyName,
@@ -2662,6 +2715,60 @@ ${checklistStr}
   // ================================================
 
   /**
+   * Da li je ova strategija JOŠ dozvoljena za trgovanje — prema TRENUTNOM planu u bazi?
+   *
+   * AutoTradeConfig se puni u `loadConfigs()` (na startu i na refresh). Ako korisnik
+   * ugasi strategiju dok LLM analiza traje, config ostaje zastareo. Ova provera čita
+   * bazu tik pre naloga; fail-CLOSED (nepoznato = ne trguj).
+   */
+  private async isStrategyStillTradable(config: AutoTradeConfig): Promise<{ ok: boolean; reason?: string }> {
+    try {
+      const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: config.userId },
+        select: ['id', 'ai_monitor_enabled', 'trading_plan'],
+      });
+      if (!user) return { ok: false, reason: 'user not found' };
+      if (!user.ai_monitor_enabled) return { ok: false, reason: 'monitoring disabled' };
+
+      const strategies: any[] = Array.isArray(user.trading_plan?.strategies)
+        ? user.trading_plan.strategies
+        : [];
+      const strategy = strategies.find((s: any) => String(s?.id) === String(config.strategyId));
+      if (!strategy) return { ok: false, reason: 'strategy no longer exists' };
+      if (strategy.active === false) return { ok: false, reason: 'strategy is OFF' };
+      if (strategy.autoTradeEnabled !== true) return { ok: false, reason: 'auto-trade is OFF for this strategy' };
+
+      // Par mora da ostane u strategiji (izmena u međuvremenu).
+      const pairs: string[] = Array.isArray(strategy.pairs) ? strategy.pairs : [];
+      if (pairs.length > 0) {
+        const norm = (p: string) => String(p || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (!pairs.some((p) => norm(p) === norm(config.pair))) {
+          return { ok: false, reason: 'pair was removed from the strategy' };
+        }
+      }
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, reason: `plan check failed (${err?.message || 'unknown error'})` };
+    }
+  }
+
+  /** Označi alert kao preskočen umesto izvršen. */
+  private async markAlertSkipped(alertId: number, reason: string): Promise<void> {
+    try {
+      await this.strapi.db.query('api::ai-monitor.ai-monitor').update({
+        where: { id: alertId },
+        data: {
+          status: 'skipped',
+          is_auto_executed: false,
+          reasoning: `[SKIPPED] Not executed — ${reason}.`,
+        },
+      });
+    } catch (err: any) {
+      this.strapi.log.warn(`[AutoTrader] Could not mark alert #${alertId} as skipped: ${err.message}`);
+    }
+  }
+
+  /**
    * Učitaj sve strategije sa autoTradeEnabled: true iz baze.
    */
   private async loadConfigs(): Promise<void> {
@@ -2730,6 +2837,8 @@ ${checklistStr}
             maxDailyTrades: maxDailyTrades > 0 ? maxDailyTrades : Infinity,
             riskRewardRatio: activeStrategy.riskRewardRatio || undefined,
             partialTpEnabled: activeStrategy.partialTpEnabled !== false, // default true
+            // Samo eksplicitna postavka u strategiji nadjačava profil stila.
+            partialTpExplicit: (activeStrategy as any).partialTpExplicit === true,
             enforceTargetRR: activeStrategy.enforceTargetRR === true,
             trendMode: activeStrategy.trendMode,
             trendFollowingOnly: activeStrategy.trendFollowingOnly === true,
@@ -2979,31 +3088,64 @@ ${checklistStr}
    * Emit a throttled, visible reason why a strategy is paused by the session gate —
    * the UI shows this as a red banner. Keyed per strategy, at most once per 5 min.
    */
+  /**
+   * Emit + log the "paused by trading session" state for one strategy.
+   *
+   * Two distinct causes, both must reach the UI the same way:
+   *  - `inactive`      the user ticked this session OFF on the strategy (inactiveSessions)
+   *  - `style_window`  the trading STYLE only trades certain sessions (scalping →
+   *                    London + New York). This used to `continue` silently, so the
+   *                    Auto-Trader page showed nothing and looked idle.
+   */
   private emitSessionPaused(
     config: AutoTradeConfig,
     inactiveSessions: string[],
-    timeZone: string | null
+    timeZone: string | null,
+    cause: 'inactive' | 'style_window' = 'inactive'
   ): void {
-    if (inactiveSessions.length === 0) return;
-    const key = `session_paused:${config.userId}:${config.strategyId}`;
+    const key = `session_paused:${config.userId}:${config.strategyId}:${cause}`;
     const last = this.sessionPausedLogAt.get(key) || 0;
     if (Date.now() - last < 300_000) return;
+
+    // Which sessions pause it, and when trading returns.
+    let ids: string[] = [];
+    if (cause === 'style_window') {
+      const allowed = getStyleProfile(config.style).sessions;
+      ids = sessionsBlockedByStyle(allowed);
+    } else {
+      ids = inactiveSessions;
+    }
+    if (ids.length === 0) return;
     this.sessionPausedLogAt.set(key, Date.now());
 
-    const names = inactiveSessions.map((id) => getTradingSession(id)?.label || id).join(', ');
+    // Only list the session(s) ACTUALLY running now (not every blocked one), so the
+    // banner reads "Asia session active" instead of naming sessions that ended.
+    const activeNow = sessionsActiveNow(ids);
+    const shown = activeNow.length > 0 ? activeNow : ids;
+
+    const names = shown.map((id) => getTradingSession(id)?.label || id).join(', ');
     let resume = '';
     let resumeUtc = '';
-    for (const id of inactiveSessions) {
+    for (const id of shown) {
       const win = sessionLocalWindow(id, timeZone);
-      if (win) { resume = win.toLabel; }
+      if (win) resume = win.toLabel;
       const utcWin = getTradingSession(id);
-      if (utcWin) { resumeUtc = utcWin.toLabel; }
+      if (utcWin) resumeUtc = utcWin.toLabel;
       if (win || utcWin) break;
     }
 
+    const reason =
+      cause === 'style_window'
+        ? `the "${normalizeStyle(config.style)}" style trades only ${
+            getStyleProfile(config.style).sessions
+              .map((id) => getTradingSession(id)?.label || id)
+              .join(' + ')
+          }`
+        : `${names} session active`;
+
     this.strapi.log.info(
-      `[AutoTrader] ⏸️ Paused (${names} session) — ${config.pair} / ${config.strategyName}` +
-      `${resume ? `, resumes ${resume}${timeZone ? ' local' : ' UTC'}` : ''}`
+      `[AutoTrader] ⏸️ Paused — ${reason} — ${config.pair} / ${config.strategyName}` +
+        `${resume ? `, resumes ${resume}${timeZone ? ' local' : ' UTC'}` : ''}`
     );
 
     this.emitSocketEvent('price-engine:log', {
@@ -3014,12 +3156,13 @@ ${checklistStr}
       timeframe: config.timeframe,
       strategyName: config.strategyName,
       source: 'auto-trader',
+      gateCause: cause,
       sessionNames: names,
       resumeAtLocal: resume,
       resumeAtUtc: resumeUtc,
       timeZone,
       message:
-        `⏸️ Paused — ${names} session${inactiveSessions.length > 1 ? 's' : ''} active` +
+        `⏸️ Paused — ${reason}` +
         `${resume ? ` (resumes ${resume} local${resumeUtc ? ` / ${resumeUtc} UTC` : ''})` : ''}. ` +
         `Strategy "${config.strategyName}" is not trading.`,
       timestamp: Date.now(),

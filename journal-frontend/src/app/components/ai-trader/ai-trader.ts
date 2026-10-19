@@ -13,6 +13,7 @@ import { MonitorAlert, AiMonitorService } from '../../core/services/ai-monitor.s
 import { SocketService, PriceEngineLogEvent, AiReasoningEvent, ThinkingStep } from '../../core/services/socket.service';
 import { Subscription, timer } from 'rxjs';
 import { retryWhen, mergeMap } from 'rxjs/operators';
+import { TradingPlanService } from '../../core/services/trading-plan.service';
 
 /**
  * Sanity ceiling on a single position's NOTIONAL exposure, expressed as a
@@ -168,7 +169,9 @@ export class AiTrader implements OnInit, OnDestroy {
   private readonly MAX_ENGINE_LOGS = 500;
 
   /** Active "paused by trading session" banner (red). null = not paused. */
-  sessionGate: { names: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null } | null = null;
+  sessionGate: { names: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null; strategyName?: string; cause?: 'inactive' | 'style_window' } | null = null;
+  /** Strategies whose pauses matter on THIS page (auto-trade ON). */
+  autoTradeStrategyIds: Set<string> = new Set();
   private sessionGateSub: Subscription | null = null;
   private sessionGateExpiryTimer: any = null;
 
@@ -282,6 +285,7 @@ export class AiTrader implements OnInit, OnDestroy {
     private aiMonitorService: AiMonitorService,
     private alertService: AiTraderAlertService,
     private socketService: SocketService,
+    private planService: TradingPlanService,
     private renderer: Renderer2,
     private cdr: ChangeDetectorRef
   ) {}
@@ -382,9 +386,11 @@ export class AiTrader implements OnInit, OnDestroy {
     this.sessionGateSub = this.socketService.onSessionGate().subscribe((log) => {
       // On the AI Trader page, only surface PRICE-ENGINE gates (no auto-trader source).
       if ((log as any).source === 'auto-trader') return;
-      this.showSessionGate(log.sessionNames || 'market', log.resumeAtLocal || '', log.resumeAtUtc || '', log.timeZone ?? null);
+      this.showSessionGate(log.sessionNames || 'market', log.resumeAtLocal || '', log.resumeAtUtc || '', log.timeZone ?? null, (log as any).strategyName, (log as any).gateCause);
     });
     this.restoreSessionGateFromLogs();
+    // Load the strategies this page drives BEFORE checking the gate (filter).
+    this.loadAutoTradeStrategies();
     this.checkSessionGate();
 
     // Auto-refresh today's trade log every 60 seconds so closed trades
@@ -433,26 +439,74 @@ export class AiTrader implements OnInit, OnDestroy {
           this.authService.syncTimezone(true);
           return;
         }
-        const gate = res?.activeGate && res.activeGate[0];
+        // Only strategies THIS page drives (auto-trade ON) can pause it.
+        const supervised = this.autoTradeStrategyIds;
+        const gates: any[] = Array.isArray(res?.activeGate) ? res.activeGate : [];
+        const gate = gates.find((g: any) => supervised.size === 0 || supervised.has(String(g?.strategyId)));
         if (gate) {
-          this.showSessionGate(gate.sessionNames || 'market', gate.resumeAt || '', gate.resumeAtUtc || '', gate.timeZone ?? null);
+          this.showSessionGate(
+            gate.sessionNames || 'market',
+            gate.resumeAt || '',
+            gate.resumeAtUtc || '',
+            gate.timeZone ?? null,
+            gate.strategyName,
+            gate.cause
+          );
+        } else {
+          // Nothing paused any more → clear a stale banner immediately.
+          this.sessionGate = null;
+          this.cdr.detectChanges();
         }
       },
       error: () => { /* non-fatal */ },
     });
   }
 
+  /** Remember which strategies have auto-trade ON (the ones this page drives). */
+  private loadAutoTradeStrategies(): void {
+    this.planService.getMine().subscribe({
+      next: (plan: any) => {
+        this.autoTradeStrategyIds = new Set(
+          (plan?.strategies || [])
+            .filter((st: any) => st?.autoTradeEnabled === true)
+            .map((st: any) => String(st?.id))
+        );
+        this.checkSessionGate();
+      },
+      error: () => { /* non-fatal */ },
+    });
+  }
+
   /**
-   * Show the red "paused by trading session" banner. Auto-hides after the TTL
-   * (the backend re-emits every 5 min while the session is active, refreshing it).
+   * Show the red "paused by trading session" banner.
+   *
+   * It clears BY ITSELF when the session ends: right after the advertised resume time
+   * the page re-asks the server, so the banner never lingers over a trading engine.
    */
-  private showSessionGate(names: string, resumeAt: string, resumeAtUtc: string, timeZone: string | null): void {
-    this.sessionGate = { names, resumeAt, resumeAtUtc, timeZone };
+  private showSessionGate(
+    names: string,
+    resumeAt: string,
+    resumeAtUtc: string,
+    timeZone: string | null,
+    strategyName?: string,
+    cause?: 'inactive' | 'style_window'
+  ): void {
+    this.sessionGate = { names, resumeAt, resumeAtUtc, timeZone, strategyName, cause };
     if (this.sessionGateExpiryTimer) clearTimeout(this.sessionGateExpiryTimer);
+    let delayMs = 6 * 60 * 1000;
+    const m = /^(\d{2}):(\d{2})$/.exec(String(resumeAtUtc || '').trim());
+    if (m) {
+      const now = new Date();
+      const nowMins = now.getUTCHours() * 60 + now.getUTCMinutes();
+      let delta = Number(m[1]) * 60 + Number(m[2]) - nowMins;
+      if (delta <= 0) delta += 24 * 60;
+      delayMs = Math.min(delayMs, Math.max(5_000, delta * 60_000 + 15_000));
+    }
     this.sessionGateExpiryTimer = setTimeout(() => {
       this.sessionGate = null;
       this.cdr.detectChanges();
-    }, 6 * 60 * 1000);
+      this.checkSessionGate();
+    }, delayMs);
     this.cdr.detectChanges();
   }
 
@@ -462,7 +516,7 @@ export class AiTrader implements OnInit, OnDestroy {
       (l) => l.phase === 'session_gate' && l.status === 'paused' && (l as any).source !== 'auto-trader'
     );
     if (latest) {
-      this.showSessionGate(latest.sessionNames || 'market', latest.resumeAtLocal || '', latest.resumeAtUtc || '', latest.timeZone ?? null);
+      this.showSessionGate(latest.sessionNames || 'market', latest.resumeAtLocal || '', latest.resumeAtUtc || '', latest.timeZone ?? null, (latest as any).strategyName, (latest as any).gateCause);
     }
   }
 

@@ -281,7 +281,8 @@ function buildApprovingThesisSection(trade: any): string {
 
   let section = `
 ## THE APPROVING AI'S ORIGINAL THESIS
-This trade was opened by an automated engine. Below is the reasoning it recorded at
+This trade was opened by an ENTRY ENGINE (automation), not by the trader by hand — the
+snapshot below was recorded for it. Below is the reasoning it recorded at
 entry. Judge THIS DECISION — not just the outcome — and say explicitly whether the
 original thesis was sound and whether the market behaviour validated or invalidated it.
 

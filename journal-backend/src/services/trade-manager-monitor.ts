@@ -20,6 +20,7 @@
  */
 
 import { getCapitalStream, getCapitalStreamForEnvironment, getCapitalStreams } from './capital-stream';
+import { getStyleProfile, timeframeMs as timeframeToMs } from './style-profile';
 
 /**
  * Normalize a Capital.com epic for comparison. The tracked position stores the
@@ -83,11 +84,115 @@ interface TrackedRule {
   atrTrailMultiplier?: number;
   /** Snapshot of the setup/zone that generated this position (for setup_snapshot). */
   setupSnapshot?: any;
+  /** Trading stil strategije (scalping/day_trading/swing…) — vodi izlaznu politiku. */
+  style?: string;
+  /**
+   * Exit profile of the governing trading style (STYLE_PROFILES).
+   *
+   *   'partial_1r' → 50% na 1R + SL na BE (swing/day)
+   *   'full_1r'    → 100% na 1R (scalping: mali profit, spread ga pojede ako se čeka)
+   *
+   * Kada korisnik eksplicitno uključi `partialTpEnabled` na strategiji, taj izbor
+   * POBEĐUJE profil (vidi `resolveExitPolicy`).
+   */
+  exitMode?: 'partial_1r' | 'full_1r';
+  /** Trajanje sveće u ms (za vremenski izlaz). */
+  timeframeMs?: number;
+  /** Koliko sveća pozicija sme da "visi" bez profita pre nego što se zatvori (0 = off). */
+  timeStopCandles?: number;
+  /** Kada je pozicija otvorena (ms) — osnova za vremenski izlaz. */
+  openedAt?: number;
+  /** Da li je korisnik eksplicitno tražio partial TP (override profila). */
+  partialTpExplicit?: boolean;
+  /**
+   * Zašto je Trade Manager zatvorio poziciju (piše se pre zatvaranja, čita u sync-u).
+   *
+   * Broker vraća `source: 'USER'` i za close koji je poslao backend, pa bez ovoga
+   * journal ne bi mogao da razlikuje SL/TP od naše akcije. Vrednosti:
+   * 'time_stop' | 'first_target_full' (scalping 1R izlaz).
+   */
+  autoCloseReason?: 'time_stop' | 'first_target_full';
+  /** Ljudski opis za journal/UI (npr. "Time stop (3 candles)"). */
+  autoCloseLabel?: string;
 }
 
 /** Tracks positions that still need partial-TP handling. */
 const tracked = new Map<string, TrackedRule>();
 const log = (strapi: any, msg: string) => strapi?.log?.info?.(`[TradeManager] ${msg}`);
+
+/**
+ * Kako izlaziti iz pozicije datog stila.
+ *
+ * Pravilo: strategija korisnika je iznad profila. Kada je `partialTpEnabled` eksplicitno
+ * postavljen (bilo `true` ili `false`), korisnik je rekao šta želi — profil se ne meša.
+ * Kada nije, stil odlučuje: scalping zatvara 100% na 1R, ostali 50% + BE.
+ *
+ * Pure funkcija (bez I/O) pa je direktno testabilna.
+ */
+export function resolveExitPolicy(input: {
+  style?: string | null;
+  /** Vrednost iz strategije: true/false kada je korisnik eksplicitno izabrao. */
+  partialTpEnabled?: boolean | null;
+  /** Trajanje sveće u ms (za time-stop). */
+  timeframeMs?: number;
+}): { exitMode: 'partial_1r' | 'full_1r'; enablePartialTp: boolean; trailAtrMultiplier: number; timeStopMs: number } {
+  const profile = getStyleProfile(input.style);
+
+  // Eksplicitna korisnikova odluka pobeđuje profil.
+  if (input.partialTpEnabled === true) {
+    return {
+      exitMode: 'partial_1r',
+      enablePartialTp: true,
+      trailAtrMultiplier: profile.trailAtrMult,
+      timeStopMs: (input.timeframeMs || 0) * profile.timeStopCandles,
+    };
+  }
+  if (input.partialTpEnabled === false) {
+    // Korisnik NE želi partial — pozicija ide ka glavnom TP-u (nema 1R akcije).
+    return {
+      exitMode: 'partial_1r',
+      enablePartialTp: false,
+      trailAtrMultiplier: profile.trailAtrMult,
+      timeStopMs: (input.timeframeMs || 0) * profile.timeStopCandles,
+    };
+  }
+
+  return {
+    exitMode: profile.exitMode,
+    enablePartialTp: true,
+    trailAtrMultiplier: profile.trailAtrMult,
+    timeStopMs: (input.timeframeMs || 0) * profile.timeStopCandles,
+  };
+}
+
+/**
+ * Vremenski izlaz: treba li zatvoriti poziciju jer se ne pomera u plusu dovoljno dugo?
+ *
+ * Scalping ne sme da "visi" 2h na 5m grafiku — kapital i pažnja se troše. Pure funkcija.
+ *
+ * @returns 'close' kada je istekao time-stop i pozicija NIJE u plusu, inače null.
+ */
+export function timeStopDecision(
+  rule: {
+    direction: 'BUY' | 'SELL';
+    entryLevel: number;
+    openedAt?: number;
+    timeStopCandles?: number;
+    timeframeMs?: number;
+  },
+  price: number,
+  now: number = Date.now()
+): 'close' | null {
+  const candles = Number(rule.timeStopCandles) || 0;
+  const tf = Number(rule.timeframeMs) || 0;
+  const opened = Number(rule.openedAt) || 0;
+  if (candles <= 0 || tf <= 0 || opened <= 0) return null;
+  if (now - opened < candles * tf) return null;
+
+  const inProfit = rule.direction === 'BUY' ? price > rule.entryLevel : price < rule.entryLevel;
+  return inProfit ? null : 'close';
+}
+
 
 // ---------------------------------------------------------------
 // WS SUBSCRIPTION MANAGEMENT
@@ -272,7 +377,11 @@ export async function rehydrateTrackedPositions(strapi: any): Promise<number> {
         rule.partialDone = rule.partialDone === true;
         rule.trailStage = rule.trailStage ?? 0;
         rule.currentStopLoss = rule.currentStopLoss ?? rule.stopLoss;
-        rule.partialTpEnabled = rule.partialTpEnabled !== false;
+        // Ne pretvaraj 'nije postavljeno' u `true`: nedefinisano znači "profil stila
+        // odlučuje", a eksplicitno `false` poštuje korisnikov izbor.
+        if (rule.partialTpEnabled === undefined) {
+          rule.partialTpEnabled = !getStyleProfile((rule as any).style).exitMode.startsWith('full');
+        }
         tracked.set(`${rule.userId}:${rule.positionId}:${rule.epic}`, rule as TrackedRule);
         // Re-subscribe so ticks flow after a restart (the WS set is rebuilt on
         // reconnect too, but this covers an already-connected stream).
@@ -450,8 +559,10 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
         // keep the broker epic
       }
 
-      // Honour the governing strategy's partialTpEnabled (default ON).
-      let partialTpEnabled = true;
+      // Honour the governing strategy's partialTpEnabled. `undefined` = strategija se
+      // nije izjasnila → TradeManager koristi profil stila (vidi trackPosition).
+      let partialTpEnabled: boolean | undefined = undefined;
+      let partialTpExplicit = false;
       try {
         const pairUpper = String(pos.pair || '').toUpperCase();
         const strategies: any[] = Array.isArray(user.trading_plan?.strategies)
@@ -463,9 +574,12 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
           return pairs.length === 0 ||
             pairs.some((p: string) => String(p).toUpperCase() === pairUpper);
         });
-        partialTpEnabled = governing ? governing.partialTpEnabled !== false : true;
+        if (governing) {
+          partialTpEnabled = governing.partialTpEnabled === false ? false : undefined;
+          partialTpExplicit = governing.partialTpExplicit === true;
+        }
       } catch {
-        partialTpEnabled = true;
+        partialTpEnabled = undefined;
       }
 
       // Best-effort ATR estimate so the adopted position still gets an ATR trail.
@@ -492,6 +606,7 @@ export async function adoptOpenPositions(strapi: any): Promise<number> {
         stopLoss: sl,
         takeProfit: Number(pos.takeProfit) || 0,
         partialTpEnabled,
+        partialTpExplicit,
         size: Number(pos.size) || 0,
         partialDone: false,
         atr: adoptedAtr,
@@ -571,15 +686,31 @@ export function trackPosition(rule: TrackedRule): void {
   const key = `${rule.userId}:${rule.positionId}:${rule.epic}`;
   rule.partialDone = false;
   rule.trailStage = 0;
-  // Default the ATR trail distance to 1.0 ATR unless a caller overrides it.
-  if (rule.atrTrailMultiplier === undefined) rule.atrTrailMultiplier = 1.0;
+  rule.openedAt = rule.openedAt || Date.now();
+
+  // IZLAZ PO STILU: scalping zatvara 100% na 1R i prati tesniji ATR trail; ostali
+  // stilovi ostaju na 50% @1R + BE. Eksplicitna `partialTpEnabled` postavka korisnika
+  // pobeđuje profil (resolveExitPolicy).
+  const policy = resolveExitPolicy({
+    style: (rule.setupSnapshot as any)?.style || (rule as any).style,
+    partialTpEnabled: rule.partialTpExplicit ? rule.partialTpEnabled : undefined,
+    timeframeMs: rule.timeframeMs,
+  });
+  rule.exitMode = policy.exitMode;
+  rule.partialTpEnabled = policy.enablePartialTp;
+  rule.timeStopCandles = rule.timeStopCandles ?? (policy.timeStopMs > 0 && rule.timeframeMs
+    ? Math.round(policy.timeStopMs / rule.timeframeMs)
+    : 0);
+
+  // Default the ATR trail distance from the style profile (scalping = 0.5×ATR).
+  if (rule.atrTrailMultiplier === undefined) rule.atrTrailMultiplier = policy.trailAtrMultiplier;
   // Ratchet baseline starts at the SL that is live right after the entry
   // (callers must pass the RE-ANCHORED SL, i.e. relative to the real fill).
   rule.currentStopLoss = rule.stopLoss;
   tracked.set(key, rule);
   // Make sure we actually RECEIVE ticks for this epic — otherwise the monitor is
   // deaf and the 1R partial / breakeven never fires.
-  if (rule.partialTpEnabled) {
+  if (rule.partialTpEnabled || (rule.timeStopCandles || 0) > 0) {
     ensureEpicSubscribed(strapiRef, rule.epic, rule.environment);
   }
   // Persist so this survives a restart/redeploy (see rehydrateTrackedPositions).
@@ -597,6 +728,38 @@ export function untrackPosition(userId: number, positionId: string, epic: string
 
 export function getTrackedCount(): number {
   return tracked.size;
+}
+
+/**
+ * Why the Trade Manager closed this position (or null when it did not).
+ *
+ * Must be read by the trade sync BEFORE `untrackClosedPosition()` — the reason lives on
+ * the in-memory rule and the broker only reports `USER` for a close we sent ourselves.
+ */
+export function getAutoCloseReason(
+  userId: number,
+  positionId: string,
+  epic?: string
+): { reason: 'time_stop' | 'first_target_full'; label: string } | null {
+  const exactKeys = [
+    epic ? `${userId}:${positionId}:${epic}` : null,
+    `${userId}:${positionId}`,
+  ].filter(Boolean) as string[];
+
+  for (const key of exactKeys) {
+    const rule = tracked.get(key);
+    if (rule?.autoCloseReason) {
+      return { reason: rule.autoCloseReason, label: rule.autoCloseLabel || rule.autoCloseReason };
+    }
+  }
+
+  const prefix = `${userId}:${positionId}:`;
+  for (const [key, rule] of tracked.entries()) {
+    if (key.startsWith(prefix) && rule?.autoCloseReason) {
+      return { reason: rule.autoCloseReason, label: rule.autoCloseLabel || rule.autoCloseReason };
+    }
+  }
+  return null;
 }
 
 /**
@@ -703,6 +866,24 @@ async function processTick(strapi: any, tick: { epic: string; bid: number; ask: 
     // so the short tracked epic matches Capital.com's full tick epic format.
     if (normalizeEpic(rule.epic) !== normalizeEpic(tick.epic)) continue;
 
+    // ── VREMENSKI IZLAZ (scalping) ─────────────────────────────────────────
+    // Ako je prošlo N sveća a pozicija nije u plusu, setup je mrtav — zatvaramo je
+    // umesto da čekamo SL/TP. Isto pravilo važi i pre i posle 1R akcije.
+    if (timeStopDecision(rule, tick.bid) === 'close') {
+      // Označi RAZLOG pre zatvaranja — broker vraća 'USER' i za naš close, pa bi
+      // journal inače prikazao "Manual close" umesto "Time stop".
+      rule.autoCloseReason = 'time_stop';
+      rule.autoCloseLabel =
+        `Time stop - ${rule.timeStopCandles} candles closed, not in profit`;
+      log(strapi, `⏱️ ${rule.direction} ${rule.epic} time-stop (${rule.timeStopCandles} candles, not in profit) — closing.`);
+      try {
+        await closePositionFully(strapi, rule);
+      } catch (err: any) {
+        strapi.log.warn(`[TradeManager] Time-stop close failed for ${rule.positionId}: ${err.message}`);
+      }
+      continue;
+    }
+
     // Once the 1R partial has fired we manage the stop. If the breakeven move has
     // not been confirmed yet (rejected / WS hiccup), retry it BEFORE trailing —
     // otherwise the trailing would run off a stop that was never actually moved.
@@ -733,6 +914,22 @@ async function processTick(strapi: any, tick: { epic: string; bid: number; ask: 
     if (rule.direction === 'BUY' && tick.bid >= firstTarget) hit = true;
     if (rule.direction === 'SELL' && tick.bid <= firstTarget) hit = true;
     if (!hit) continue;
+
+    // SCALPING: 100% izlaz na 1R. Profil kaže da je ciljani pokret mali i da spread
+    // pojede dobit ako se čeka dalji trail — zato se ovde pozicija zatvara cela.
+    if (rule.exitMode === 'full_1r') {
+      rule.partialDone = true; // spreči dupli close na sledećem tick-u
+      rule.autoCloseReason = 'first_target_full';
+      rule.autoCloseLabel =
+        `First target reached - 100% closed at 1R (scalping exit)`;
+      log(strapi, `🎯 ${rule.direction} ${rule.epic} hit 1R (${tick.bid.toFixed(5)}) — scalping exit, closing 100%.`);
+      try {
+        await closePositionFully(strapi, rule);
+      } catch (err: any) {
+        strapi.log.warn(`[TradeManager] 1R full close failed for ${rule.positionId}: ${err.message}`);
+      }
+      continue;
+    }
 
     await firePartialAndBreakeven(strapi, rule, tick.bid);
   }
@@ -786,6 +983,26 @@ async function firePartialAndBreakeven(strapi: any, rule: TrackedRule, priceAtHi
  * straight to SL→breakeven) when a valid partial isn't possible — e.g. a
  * minimum-sized position that can't be split any further.
  */
+/**
+ * Zatvori CELU poziciju (scalping izlaz na 1R ili vremenski izlaz).
+ *
+ * Namerno odvojeno od `closeHalf`: ovde nema BE koraka i nema ostatka pozicije, pa
+ * nema rizika od "pola zatvoreno, pola visi". Ako pozicija više ne postoji (SL/TP/manual
+ * close), poziv je bezopasan — samo prestanemo da je pratimo.
+ */
+async function closePositionFully(strapi: any, rule: TrackedRule): Promise<'closed' | 'gone' | 'failed'> {
+  const { closePosition } = await import('../api/ai-trader/services/ai-trader.js');
+  const res = await closePosition(strapi, rule.userId, rule.environment, rule.positionId);
+  if (untrackIfPositionGone(strapi, rule, res.reason, res.status)) return 'gone';
+  if (res.status === 'CLOSED') {
+    log(strapi, `✅ ${rule.direction} ${rule.epic} closed fully (${res.exitPrice ?? 'n/a'}) — exit by style profile.`);
+    untrackPosition(rule.userId, rule.positionId, rule.epic);
+    return 'closed';
+  }
+  strapi.log.warn(`[TradeManager] Full close returned ${res.status}: ${res.reason}.`);
+  return 'failed';
+}
+
 async function closeHalf(strapi: any, rule: TrackedRule): Promise<'closed' | 'skipped' | 'gone'> {
   const { closePosition, getDealingRules, adjustSizeForDealingRules } =
     await import('../api/ai-trader/services/ai-trader.js');

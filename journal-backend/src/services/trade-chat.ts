@@ -18,16 +18,37 @@
 
 import 'dotenv/config';
 import { describeSetupSource } from './setup-snapshot';
+import { buildRuleFromTrade } from './trade-rules';
 
 /** Maximum stored messages; older ones are dropped so the JSON column cannot grow unbounded. */
 export const MAX_STORED_MESSAGES = 100;
 /** How many recent messages are replayed to the LLM per request. */
 export const MAX_HISTORY_TURNS = 20;
 
+/** Which rule a chat message can turn into. */
+export type ChatRuleScope = 'setup' | 'pair_direction' | 'pair';
+
+/** A rule the chat surfaced and the UI can activate with one click. */
+export interface ChatRuleSuggestion {
+  scope: ChatRuleScope;
+  severity: 'block' | 'warning';
+  title: string;
+  /** What the rule will actually stop, in the user's terms. */
+  description: string;
+  /** One-line severity verb for the button ('Blocks' / 'Warns about'). */
+  label: string;
+  /** The rule could not be built from this trade (e.g. no context recorded). */
+  unavailable?: boolean;
+  /** Why it is unavailable. */
+  unavailableReason?: string;
+}
+
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   at: string;
+  /** Set on a USER turn when it reads like "don't do this again". */
+  ruleSuggestion?: ChatRuleScope;
 }
 
 /** Coerce the stored JSON into a clean, well-formed message list. */
@@ -40,13 +61,20 @@ export function normalizeChatMessages(value: unknown): ChatMessage[] {
     const content = (raw as any).content;
     if (role !== 'user' && role !== 'assistant') continue;
     if (typeof content !== 'string' || !content.trim()) continue;
+    const suggestion = (raw as any).ruleSuggestion;
     out.push({
       role,
       content: content.trim(),
       at: typeof (raw as any).at === 'string' ? (raw as any).at : new Date().toISOString(),
+      ...(role === 'user' && isChatRuleScope(suggestion) ? { ruleSuggestion: suggestion } : {}),
     });
   }
   return out;
+}
+
+/** Narrow an untrusted value to a rule scope. */
+export function isChatRuleScope(value: unknown): value is ChatRuleScope {
+  return value === 'setup' || value === 'pair_direction' || value === 'pair';
 }
 
 /** Append a message and enforce the storage cap (oldest first to go). */
@@ -57,6 +85,113 @@ export function appendChatMessage(existing: unknown, message: ChatMessage): Chat
     return messages.slice(messages.length - MAX_STORED_MESSAGES);
   }
   return messages;
+}
+
+/**
+ * Phrases that mean "make this a rule".
+ *
+ * Only the actionable shapes are listed: a bare "rule" or "strategy" is NOT enough,
+ * because most questions about a trade mention those words ("did I follow my rule?").
+ */
+/** Verbs that mean "trade / enter / repeat" (latin + cyrillic, Serbian/Croatian/Bosnian). */
+const TRADE_VERB =
+  '(?:tr[aе]jd\\w*|trejd\\w*|trad\\w*|ulaz\\w*|otvar\\w*|ponavl\\w*|uzim\\w*|рад\\w*)';
+
+const RULE_INTENT_PATTERNS: RegExp[] = [
+  // English
+  new RegExp(`\\b(never|not|don'?t|do not|stop)\\b[^.?!]{0,40}\\b(tak(e|ing)|trad(e|ing)|enter(ing)?|open(ing)?|repeat(ing)?|approv(e|ing))\\b`, 'i'),
+  /\b(never|not|don'?t|do not|stop)\b[^.?!]{0,25}\bagain\b/i,
+  /\b(don'?t|do not|not)\b[^.?!]{0,15}\b(do|repeat|make)\b[^.?!]{0,10}\bagain\b/i,
+  /\b(block|ban|forbid|prevent)\b[^.?!]{0,30}\b(trade|setup|entries|entry|this)\b/i,
+  /\b(create|add|make|set)\b[^.?!]{0,25}\b(rule|restriction)\b/i,
+  /\b(no more|avoid)\b[^.?!]{0,20}\b(trades?|setups?|entries|entr(?:y|ies)|this)\b/i,
+  // Serbian / Croatian / Bosnian (latin) — the app's primary users speak these
+  new RegExp(`\\bne(?:moj|mojmo)?\\b[^.?!]{0,40}${TRADE_VERB}`, 'i'),
+  new RegExp(`\\bne(?:moj|mojmo)\\b[^.?!]{0,40}\\b(vi[šs]e|ovaj|ovakav|ovo|par)\\b`, 'i'),
+  /\bne\b[^.?!]{0,20}\bvi[šs]e\b/i,
+  /\bvi[šs]e\b[^.?!]{0,40}\bne\b/i,
+  /\b(nikad|nikada)\b[^.?!]{0,30}\bvi[šs]e\b/i,
+  /\b(zabrani\w*|blokira\w*|prevenira\w*|sprije[čc]i\w*|sprec[i]\w*)\b/i,
+  /\b(napravi\w*|dodaj\w*|kreira\w*|postavi\w*)\b[^.?!]{0,25}\b(pravilo|zabranu)\b/i,
+  new RegExp(`\\b(prestani|prekini)\\b[^.?!]{0,30}${TRADE_VERB}`, 'i'),
+  // Serbian / Croatian / Bosnian (cyrillic — users often type in Cyrillic too).
+  // NOTE: `\b` is ASCII-only, so Cyrillic uses `(?:^|\s)` instead.
+  new RegExp(`(?:^|\\s)не(?:мој|мојмо)?(?:\\s|$)[^.!?]{0,40}${TRADE_VERB}`, 'i'),
+  /(?:^|\s)не\s+[^.!?]{0,20}више(?:[.!?]|\s|$)/i,
+  /(?:^|\s)више\s+[^.!?]{0,40}не(?:\s|$)/i,
+  /(?:^|\s)(?:никад|никада)\s+[^.!?]{0,30}више/i,
+  /(?:^|\s)(?:забрани|блокирај|спријеч|спречи)/i,
+  /(?:^|\s)(?:направи|додај|креирај|постави)[^.!?]{0,25}(?:правило|забрану)/i,
+  new RegExp(`(?:^|\\s)(?:престани|прекини)\\s[^.!?]{0,30}${TRADE_VERB}`, 'i'),
+];
+
+/** Openers that make a message a question even if it contains rule words. */
+const QUESTION_OPENERS =
+  /^\s*(why|what|how|when|where|who|which|should|would|could|can|is|are|was|did|do|does|za[šs]to|šta|sta|kako|kad|kada|gde|gdje|da li|je li|jel|treba li|bi li|mogu li|зашто|шта|како|кад|када|где|да ли|је ли|треба ли|би ли|могу ли)\b/i;
+
+/**
+ * Does this chat message mean "don't do this kind of trade again"?
+ *
+ * Returns the BROADEST scope the user asked for, or null when the message is a
+ * question/explanation. The controller uses this to decide whether to offer an
+ * "Activate rule" button — nothing is ever created without the user's click.
+ */
+export function detectRuleIntent(message: string): ChatRuleScope | null {
+  const text = String(message || '').trim();
+  if (text.length < 4) return null;
+
+  // A question is an explanation request first; never offer a rule because of it.
+  if (QUESTION_OPENERS.test(text)) return null;
+  if (text.endsWith('?')) return null;
+
+  const hit = RULE_INTENT_PATTERNS.some((re) => re.test(text));
+  if (!hit) return null;
+
+  // Widen the rule only when the message clearly names the whole pair.
+  if (/\b(never|not|don'?t|stop|no more)\b[^.?!]{0,25}\b(this|that)\s+pair\b/i.test(text)) {
+    return 'pair';
+  }
+  if (/\b(ovaj|ovaj\s+par|par)\b[^.?!]{0,10}\b(vi[šs]e|ne)\b/i.test(text) && /par/i.test(text)) {
+    return 'pair';
+  }
+  return 'setup';
+}
+
+/**
+ * Build the rule a chat suggestion would create, for the UI card.
+ *
+ * `buildRuleFromTrade()` is the single source of truth: the preview shown before the
+ * click is exactly the rule that gets saved after it (same title, same description).
+ */
+export function buildChatRuleSuggestion(
+  trade: any,
+  scope: ChatRuleScope = 'setup',
+  severity: 'block' | 'warning' = 'block'
+): ChatRuleSuggestion {
+  const built = buildRuleFromTrade(trade, scope);
+
+  if (!built) {
+    return {
+      scope,
+      severity,
+      title: '',
+      description: '',
+      label: severity === 'block' ? 'Blocks' : 'Warns about',
+      unavailable: true,
+      unavailableReason:
+        scope === 'setup'
+          ? 'This trade has no recorded setup context, so a context rule cannot be built. A pair rule still works.'
+          : 'This trade does not record enough data for that rule.',
+    };
+  }
+
+  return {
+    scope,
+    severity,
+    title: built.title,
+    description: built.description,
+    label: severity === 'block' ? 'Blocks' : 'Warns about',
+  };
 }
 
 /** Strip anything HTML-ish the model may emit; the field renders as plain text. */
@@ -197,12 +332,35 @@ export async function buildTradingPlanText(strapi: any, userId: number): Promise
   }
 }
 
+/** The user's active Trade Rules, rendered for the prompt (so the AI can spot a duplicate). */
+export async function buildActiveRulesText(strapi: any, userId: number): Promise<string> {
+  try {
+    const svc = strapi.service('api::learned-pattern.learned-pattern');
+    const rules = await svc.listPatterns(userId, { patternType: 'trade_rule' });
+    const active = (rules || []).filter((r: any) => r?.enabled !== false && r?.status !== 'rejected');
+    if (active.length === 0) return '';
+    return active
+      .map((r: any, i: number) => {
+        const severity = r.severity === 'block' ? 'BLOCKS' : 'WARNS';
+        return `${i + 1}. [${severity}] ${r.title}${r.description ? ` — ${r.description}` : ''}`;
+      })
+      .join('\n');
+  } catch (err: any) {
+    strapi?.log?.warn(`[TradeChat] Could not read trade rules for user ${userId}: ${err.message}`);
+    return '';
+  }
+}
+
 /**
  * Build the system prompt. This is what makes the assistant "the AI that reviewed
  * this trade" rather than a generic chatbot: it is given the trade, the approving
  * AI's original thesis, and the review that was written.
  */
-export function buildChatSystemPrompt(trade: any, tradingPlanText: string): string {
+export function buildChatSystemPrompt(
+  trade: any,
+  tradingPlanText: string,
+  rulesText = ''
+): string {
   const thesis = buildApprovingThesis(trade);
   const review = stripHtml(trade.ai_review || '');
   const lessons = stripHtml(trade.lessons_learned || '');
@@ -220,6 +378,13 @@ Rules:
 - Never give financial advice or predict future prices. Explain and educate.
 - Reply in plain text. No HTML, no markdown tables. Short paragraphs; use "- " for
   lists. Be concise unless asked for depth.
+- The app has TRADE RULES: the trader can turn a trade into an enforced rule that
+  blocks (or warns about) future entries matching it. When the trader says this kind
+  of trade must not happen again, do NOT tell them "that's on you" and never claim
+  you have already blocked anything. Instead: agree on the single concrete lesson,
+  say which rule would enforce it, and tell them to press "Activate rule" — the
+  button under your reply does the work (it saves the rule and lists it on the
+  Discipline page). If an active rule already covers this, say so instead.
 
 ## THE TRADE
 ${buildTradeFacts(trade)}
@@ -252,6 +417,14 @@ was taken, say the original reasoning was not stored rather than inventing one.
 ## THE TRADER'S OWN PLAN
 Use this to answer "did I follow my rules?" accurately.
 ${tradingPlanText}
+`;
+  }
+
+  if (rulesText) {
+    prompt += `
+## THE TRADER'S ACTIVE TRADE RULES
+These are already enforced when an engine considers a new entry.
+${rulesText}
 `;
   }
 

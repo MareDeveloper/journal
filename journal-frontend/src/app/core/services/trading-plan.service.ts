@@ -8,6 +8,43 @@ export interface CheckListItem {
   checked: boolean;
 }
 
+/**
+ * Preset po trading stilu — dolazi sa backend-a (`GET /trading-plan/style-presets`),
+ * tako da UI auto-fill i backend runtime koriste ISTE vrednosti.
+ */
+export interface StylePreset {
+  style: 'scalping' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined' | 'swing';
+  timeframe: string;
+  riskRewardRatio: number;
+  enforceTargetRR: boolean;
+  avoidRangingMarket: boolean;
+  requireConfirmationCandle: boolean;
+  trendMode: 'strict' | 'soft' | 'off';
+  partialTpEnabled: boolean;
+  /**
+   * Sessions the STYLE never trades (scalping → Asia, Australia).
+   *
+   * ⚠️ Display only. Never copy into `strategyFormInactiveSessions` — that array is the
+   * user's own choice and is persisted on the strategy; the style window is enforced by
+   * the engines. Copying it here made the session checkboxes look ticked for sessions the
+   * user never selected.
+   */
+  styleBlockedSessions?: string[];
+  /** @deprecated No longer sent by the backend. */
+  inactiveSessions?: string[];
+  /** Šta profil znači u runtime-u (SL cap, spread floor, cost, cooldown, izlaz). */
+  summary: string;
+}
+
+/** Odgovor endpoint-a /trading-plan/draft-strategy. */
+export interface StrategyDraft {
+  title: string;
+  description: string;
+  source: 'ai' | 'fallback';
+  /** Zašto AI nije upotrebljen (nema ključa ili je tekst odbijen validacijom). */
+  fallbackReason?: string;
+}
+
 export interface Tag {
   id: string;
   name: string;
@@ -43,7 +80,7 @@ export interface AiZoneAnalysis {
   /** Analiza pojedinačnih zona */
   zones: ZoneAnalysisItem[];
   /** Detektovani stil trgovanja iz opisa strategije */
-  styleDetected: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined' | 'unknown';
+  styleDetected: 'swing' | 'day_trading' | 'scalping' | 's_and_r' | 's_and_d' | 'combined' | 'unknown';
   /** Kratak sažetak analize */
   summary: string;
 }
@@ -57,7 +94,7 @@ export interface Strategy {
   tagIds: string[];
   active?: boolean; // Active = AI follows this strategy, inactive = AI skips it
   /** Trading style — korisnik bira, LLM ne pogađa */
-  style?: 'swing' | 'day_trading' | 's_and_r' | 's_and_d' | 'combined';
+  style?: 'swing' | 'day_trading' | 'scalping' | 's_and_r' | 's_and_d' | 'combined';
   /** Koje parove ova strategija prati (npr. ["EUR/USD", "GBP/USD"]). Ako je prazno, koriste se globalni sa Settings. */
   pairs?: string[];
   /** Timeframe za candle monitoring: "5m", "15m", "1H", "4H", "1D" */
@@ -114,10 +151,14 @@ export interface Strategy {
   avoidRangingMarket?: boolean;
   /**
    * Da li je partial TP + SL-to-breakeven uključen za ovu strategiju.
-   * Kada je `true` (default): pri prvom targetu (1R) zatvara se 50% pozicije i
-   * SL se pomera na entry (breakeven); preostalih 50% ide ka glavnom TP-u.
+   *
+   * Kada je `true`: pri prvom targetu (1R) zatvara se 50% pozicije i SL se pomera na
+   * entry (breakeven). Kada je NEDEFINISANO, strategija se ne izjašnjava i izlaznu
+   * politiku bira profil stila (scalping = 100% na 1R, ostali = 50% + BE).
    */
   partialTpEnabled?: boolean;
+  /** Da li je korisnik tu opciju stvarno izabrao (inače profil stila odlučuje). */
+  partialTpExplicit?: boolean;
   /** Trading sessioni (UTC) tokom kojih je strategija NEAKTIVNA (soft gate). */
   inactiveSessions?: string[];
   /**
@@ -153,6 +194,41 @@ export class TradingPlanService {
   constructor(private http: HttpClient) {}
 
   /** Get current user's trading plan */
+  /**
+   * Preseti po trading stilu (RR, gates, izlaz, sesije).
+   *
+   * Izvor je backend (`style-profile.ts`), pa forma nikad ne može da predloži vrednost
+   * koju engine zapravo ne poštuje.
+   */
+  getStylePresets(): Observable<StylePreset[]> {
+    return this.http
+      .get<{ data: { presets: StylePreset[] } }>(`${this.apiUrl}/trading-plan/style-presets`)
+      .pipe(map((res) => res?.data?.presets || []));
+  }
+
+  /**
+   * AI predlog naslova i opisa strategije za izabrani stil.
+   *
+   * Opis se u engine-u koristi kao kriterijum odobravanja/odbijanja, pa backend
+   * generiše tekst iz istog profila stila koji engine primenjuje. Korisnik ga posle
+   * može slobodno menjati.
+   */
+  /**
+   * AI napiše OPIS strategije iz naslova (naslov ostaje korisnikov).
+   * `fallbackReason` kaže zašto AI nije upotrebljen (nema ključa / odbijen tekst).
+   */
+  draftStrategy(req: {
+    title: string;
+    style: string;
+    timeframe?: string;
+    pairs?: string[];
+    riskRewardRatio?: number | null;
+  }): Observable<StrategyDraft> {
+    return this.http
+      .post<{ data: StrategyDraft }>(`${this.apiUrl}/trading-plan/draft-strategy`, req)
+      .pipe(map((res) => res?.data as StrategyDraft));
+  }
+
   getMine(): Observable<TradingPlan> {
     return this.http.get<{ data: TradingPlan }>(`${this.apiUrl}/trading-plan/mine`).pipe(
       map(res => res.data || {

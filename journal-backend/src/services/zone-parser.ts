@@ -86,6 +86,8 @@ export interface ActiveZone {
   autoTradeEnabled?: boolean;
   /** Da li je partial TP + SL-to-breakeven uključen za ovu strategiju (default true) */
   partialTpEnabled?: boolean;
+  /** Da li je korisnik EKSPLICITNO postavio partial TP u formi (vidi TradeManager). */
+  partialTpExplicit?: boolean;
   /** Per-strategy: odbij ako actualRR < riskRewardRatio (strogi minimum RR). */
   enforceTargetRR?: boolean;
   /**
@@ -156,6 +158,8 @@ export interface StrategyRaw {
    * Korisnik samo uključi/isključi; backend koristi fiksne vrednosti (50% @ 1R, SL→BE).
    */
   partialTpEnabled?: boolean;
+  /** Da li je korisnik EKSPLICITNO postavio partial TP u formi (vidi TradeManager). */
+  partialTpExplicit?: boolean;
   /**
    * Per-strategy opt-in: ako je true, trejd se odbija ukoliko actual RR padne
    * ispod `riskRewardRatio` (strogi "no exceptions" minimum RR).
@@ -535,7 +539,11 @@ function parseStrategy(
         riskPercent,
         active: true,
         autoTradeEnabled: strategy.autoTradeEnabled === true,
-        partialTpEnabled: strategy.partialTpEnabled !== false, // default true
+        // NEDEFINISANO ostaje undefined (profil stila odlučuje), a samo eksplicitno
+        // `false` ga isključuje. Ranije je `!== false` pretvaralo 'nije postavljeno'
+        // u `true`, pa je partial TP + BE radio i kad ga strategija nije tražila.
+        partialTpEnabled: strategy.partialTpEnabled === false ? false : undefined,
+        partialTpExplicit: strategy.partialTpExplicit === true,
         // Per-strategy trade-quality gates (opt-in)
         enforceTargetRR: strategy.enforceTargetRR === true,
         trendMode: strategy.trendMode,

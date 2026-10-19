@@ -19,6 +19,7 @@
  */
 
 import { isCryptoPair } from '../api/agent/services/market-hours';
+import { getStyleProfile, STYLE_PROFILES, TradingStyle } from './style-profile';
 
 
 // ================================================
@@ -43,6 +44,14 @@ export interface SLTPInput {
    * Scalping = najuži cap, swing (dugoročni) = najširi cap.
    */
   tradingStyle?: string;
+  /**
+   * Trenutni spread (ask - bid) u jedinicama cene, live iz Capital tick-a.
+   *
+   * Koristi se kao DONJI prag za SL distancu (`minSlSpreadMult × spread`, vidi
+   * STYLE_PROFILES): bez njega scalp sa tesnim stopom izlazi na prvi tick. Nije
+   * vezan za instrument — spread dolazi iz tržišta.
+   */
+  spread?: number;
   /**
    * Maksimalna dozvoljena SL distanca od ulaza (u jedinicama cene).
    * Ako bi trejd završio sa SL distancom većom od ovog praga (npr. jer je
@@ -75,6 +84,10 @@ export interface SLTPResult {
   slDistance: number;             // Apsolutna distance od entry do SL
   slMethod: 'structural' | 'atr_structural' | 'atr_minimum' | 'aggressive' | 'rejected';
   tpMethod: 'risk_reward' | 'resistance_level';
+  /** SL je proširen jer je bio bliži od `minSlSpreadMult × spread` (vidi STYLE_PROFILES). */
+  slFloorApplied?: 'spread';
+  /** Detalj proširenja (za log/dijagnostiku). */
+  slFloorDetail?: string;
   /**
    * Da li je trejd odbijen jer je SL/TP rastojanje preveliko za dati trading stil
    * (trejd "rastegnut" — ne pristaje timeframu, trajao bi danima itd.).
@@ -112,12 +125,10 @@ const DEFAULT_RR = 2.0;
  * dugoročni stilovi (swing) širi cap.
  */
 const STYLE_SL_CAP_MULTIPLIER: Record<string, number> = {
-  scalping: 1.5,      // Najuži — brzi ulaz/izlaz
-  day_trading: 2.5,   // Intraday
-  s_and_r: 2.5,       // Support & Resistance
-  s_and_d: 2.5,       // Supply & Demand
-  combined: 3.0,      // Kombinovano
-  swing: 4.0,         // Najširi — drži pozicije danima
+  ...Object.fromEntries(
+    // Jedan izvor istine: cap po stilu dolazi iz STYLE_PROFILES (style-profile.ts).
+    (Object.keys(STYLE_PROFILES) as TradingStyle[]).map((s) => [s, STYLE_PROFILES[s].slCapAtr])
+  ),
 };
 
 /**
@@ -154,12 +165,13 @@ const DEFAULT_SL_CAP_MULTIPLIER = 3.0;
  * tiho vraćale SVE sveće → široke zone, jer `slice(-N)` sa N > length vraća sve.)
  */
 export const STYLE_ZONE_LOOKBACK: Record<string, number> = {
-  scalping:    30,   // najsvežije zone — brz ulaz/izlaz
-  day_trading: 50,
-  s_and_r:     60,
-  s_and_d:     60,
-  combined:    100,
-  swing:       150,
+  // Jedan izvor istine: STYLE_PROFILES (style-profile.ts). Ranije su ove vrednosti
+  // bile duplirane i RAZIŠLE SE između engine-a (istom stilu je LLM dobijao 30 ili 60
+  // sveća u zavisnosti od toga koji ga je engine pozvao).
+  ...Object.fromEntries(
+    (Object.keys(STYLE_PROFILES) as TradingStyle[]).map((s) => [s, STYLE_PROFILES[s].zoneLookback])
+  ),
+  // Legacy stilovi (postoje samo u starim zapisima, nemaju profil).
   position:    180,
   long_term:   200,
 };
@@ -167,12 +179,9 @@ export const STYLE_ZONE_LOOKBACK: Record<string, number> = {
 export const DEFAULT_ZONE_LOOKBACK = 100;
 
 export const STYLE_LLM_CANDLE_COUNT: Record<string, number> = {
-  scalping:    60,
-  day_trading: 100,
-  s_and_r:     120,
-  s_and_d:     120,
-  combined:    150,
-  swing:       200,
+  ...Object.fromEntries(
+    (Object.keys(STYLE_PROFILES) as TradingStyle[]).map((s) => [s, STYLE_PROFILES[s].llmCandles])
+  ),
   position:    250,
   long_term:   300,
 };
@@ -223,6 +232,9 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
 
   let structuralSL: number | null = null;
   let slMethod: SLTPResult['slMethod'] = 'atr_minimum';
+  /** Zašto je SL proširen (spread floor) — za log/dijagnostiku. */
+  let slFloorApplied: 'spread' | null = null;
+  let slFloorDetail: string | null = null;
 
   // Strukturalni SL sme da postoji SAMO unutar stil-okvira (maxSlDistance).
   // Ako je najbliža S/D zona ili support/resistance predaleko od ulaza —
@@ -301,7 +313,47 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   }
 
   // ================================================
-  // 2a. SL RANGE CHECK — odbij trejd ako je SL "rastegnut" preko stil-okvira
+  // 2a. SPREAD FLOOR — SL nikad bliže od min × spread za taj stil
+  // ================================================
+  // Za scalping je ovo ključno: 1.5×ATR na 5m može biti isti red veličine kao spread,
+  // pa pozicija izlazi na prvi tick iako je smer bio tačan. Prag je izveden iz
+  // STYLE_PROFILES (minSlSpreadMult), pa važi za svaki instrument bez hardkodovanja —
+  // spread se dobija live iz Capital tick-a (bid/ask), ne iz konstante.
+  {
+    const profile = getStyleProfile(styleKey);
+    const spread = Number((input as any).spread);
+    if (Number.isFinite(spread) && spread > 0) {
+      const spreadFloor = spread * profile.minSlSpreadMult;
+      const dist = Math.abs(entryPrice - stopLoss);
+      if (dist > 0 && dist < spreadFloor) {
+        // Ako bi čak i sam spread-floor premašio stil-cap, setup je NETRADABLE za taj
+        // stil (stop bi morao biti bliži od spread-a). To nije "rastegnut" trejd —
+        // odbijamo ga jasnim razlogom umesto da ga gurnemo u SL-cap reject.
+        const capForFloor = input.maxStructuralSLDistance ?? atr * slCapMultiplier;
+        if (capForFloor > 0 && spreadFloor > capForFloor) {
+          return {
+            stopLoss: null,
+            takeProfit: null,
+            priceRisk: 0,
+            slDistance: spreadFloor,
+            slMethod: 'rejected',
+            tpMethod: 'risk_reward',
+            rejected: true,
+            rejectReason:
+              `Spread floor ${spreadFloor.toFixed(6)} (${profile.minSlSpreadMult}× spread ` +
+              `${spread.toFixed(6)}) exceeds the ${styleKey || 'default'} style cap ` +
+              `${capForFloor.toFixed(6)} — the stop cannot be placed outside the spread.`,
+          };
+        }
+        stopLoss = direction === 'BUY' ? entryPrice - spreadFloor : entryPrice + spreadFloor;
+        slFloorApplied = 'spread';
+        slFloorDetail = `${profile.minSlSpreadMult}× spread (${spreadFloor.toFixed(6)}) vs ${dist.toFixed(6)}`;
+      }
+    }
+  }
+
+  // ================================================
+  // 2b. SL RANGE CHECK — odbij trejd ako je SL "rastegnut" preko stil-okvira
   // ================================================
   // Ako bi SL distance premašila maksimalnu dozvoljenu za dati trading stil
   // (za scalping najuži, za swing najširi), to znači da jedina dostupna
@@ -430,6 +482,7 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
     slDistance,
     slMethod,
     tpMethod,
+    ...(slFloorApplied ? { slFloorApplied, slFloorDetail: slFloorDetail || undefined } : {}),
   };
 }
 
@@ -704,9 +757,14 @@ export function calculateDynamicRR(
   direction: 'BUY' | 'SELL' | null,
   entryPrice: number,
   atr: number,
-  zoneWidth?: number // Širina zone za dodatni faktor
+  zoneWidth?: number, // Širina zone za dodatni faktor
+  /**
+   * Trading stil — bazni RR dolazi iz STYLE_PROFILES (scalping traži manji RR jer je
+   * ciljni pokret mali; swing isti broj). Bez stila ostaje legacy 2.0.
+   */
+  tradingStyle?: string
 ): number {
-  let rr = 2.0;
+  let rr = tradingStyle ? getStyleProfile(tradingStyle).baseRR : 2.0;
 
   // Faktor 1: Confidence (0-100)
   if (confidence >= 85) rr += 0.8;

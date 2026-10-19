@@ -25,5 +25,15 @@ export default {
         middlewares: ['global::rate-limiter'],
       },
     },
+    // "Activate rule" behind the per-trade chat: turns THIS trade into an enforced
+    // rule (no LLM call — a deterministic write, so no rate limiter needed).
+    {
+      method: 'POST',
+      path: '/trades/:id/rule',
+      handler: 'trade-chat.createRule',
+      config: {
+        policies: [],
+      },
+    },
   ],
 };

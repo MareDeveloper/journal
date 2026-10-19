@@ -139,6 +139,33 @@ export function isInAnyInactiveSession(
 }
 
 /**
+ * Session ids that are blocked for a trading STYLE (STYLE_PROFILES.sessions), i.e. the
+ * sessions the style does not trade. Empty for styles without a session window.
+ *
+ * Kept here (next to the session table) so the engine, the status endpoint and the UI
+ * all derive "which sessions are off" the same way.
+ */
+export function sessionsBlockedByStyle(styleSessions: string[]): string[] {
+  if (!Array.isArray(styleSessions) || styleSessions.length === 0) return [];
+  return TRADING_SESSIONS.map((s) => s.id).filter((id) => !styleSessions.includes(id));
+}
+
+/**
+ * Which of these sessions are running RIGHT NOW (UTC minute-of-day)?
+ * Used to name only the session that is actually pausing trading.
+ */
+export function sessionsActiveNow(ids: string[], now: Date = new Date()): string[] {
+  const minutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  return ids.filter((id) => {
+    const s = getTradingSession(id);
+    if (!s) return false;
+    return s.crossesMidnight
+      ? minutes >= s.fromUtc || minutes < s.toUtc
+      : minutes >= s.fromUtc && minutes < s.toUtc;
+  });
+}
+
+/**
  * Local (display) clock window for a session in `timeZone`, e.g. Asia →
  * "02:00–11:00". Purely for the UI/formatting; returns null for unknown ids.
  */

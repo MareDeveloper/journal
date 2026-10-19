@@ -1,6 +1,21 @@
 import { getUserAiConfig, callLLM } from '../../agent/services/agent';
 import { normalizeInactiveSessions } from '../../../services/trading-sessions';
+import { stripStyleSessionOverlap } from '../../../services/style-profile';
 import { resolveTradingEnvironment } from '../../../services/trading-environment';
+
+/**
+ * Resolve the numeric user id from the JWT payload (Strapi v5 may put a documentId there).
+ * Returns null when the user cannot be resolved.
+ */
+async function resolveNumericUserId(strapi: any, user: any): Promise<number | null> {
+  if (typeof user?.id === 'number') return user.id;
+  if (typeof user?.id === 'string' && /^\d+$/.test(user.id)) return parseInt(user.id, 10);
+
+  const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
+    where: { documentId: user?.id },
+  });
+  return userByDocId?.id ?? null;
+}
 
 /**
  * Helper: validira da li strategija ima validne zone.
@@ -65,9 +80,13 @@ function validateStrategyZones(strategies: any[]): string[] {
       }
     }
 
-    // Validiraj partialTpEnabled — boolean toggle, default true
+    // Validiraj partialTpEnabled — boolean toggle. NEDEFINISANO znači „strategija se ne
+    // izjašnjava" i tada izlaznu politiku bira profil stila (scalping = 100% na 1R).
     if (s.partialTpEnabled !== undefined && typeof s.partialTpEnabled !== 'boolean') {
       errors.push(`Strategy "${s.title || 'untitled'}": partialTpEnabled must be a boolean (true/false)`);
+    }
+    if (s.partialTpExplicit !== undefined && typeof s.partialTpExplicit !== 'boolean') {
+      errors.push(`Strategy "${s.title || 'untitled'}": partialTpExplicit must be a boolean`);
     }
   }
 
@@ -100,6 +119,87 @@ async function refreshZonesAfterSave(strapi: any, userId: number): Promise<void>
 }
 
 export default {
+  /**
+   * GET /api/trading-plan/style-presets
+   *
+   * Vraća preset po trading stilu (RR, gates, izlazna politika, sesije). Frontend ga
+   * koristi za auto-fill forme, a sažetak objašnjava šta profil znači u runtime-u.
+   */
+  async stylePresets(ctx) {
+    const { getAllStylePresets, STYLE_PROFILES } = await import('../../../services/style-profile.js');
+    const presets = getAllStylePresets();
+    return {
+      data: {
+        presets,
+        /** Tehnički profil po stilu (SL cap, spread floor, cost, cooldown, izlaz). */
+        profiles: STYLE_PROFILES,
+      },
+    };
+  },
+
+  /**
+   * POST /api/trading-plan/draft-strategy
+   * Body: { style: string, timeframe?: string, pairs?: string[], riskRewardRatio?: number }
+   *
+   * Vraća AI predlog naslova i opisa strategije ZA IZABRANI STIL. Opis opisuje tačno
+   * ono što engine za taj stil sprovodi (STYLE_PROFILES), jer se koristi kao kriterijum
+   * odobravanja/odbijanja. Korisnik ga može izmeniti pre čuvanja.
+   */
+  async draftStrategy(ctx) {
+    const user = ctx.state.user;
+    if (!user) return ctx.unauthorized('You must be logged in');
+
+    const body = ctx.request.body || {};
+    const style = String(body.style || '').trim();
+    if (!style) return ctx.badRequest('Missing required field: style');
+
+    const { generateStrategyDraft, validateStrategyTitle } = await import('../../../services/strategy-draft.js');
+
+    // Naslov je IZVOR strategije — bez njega nema šta da se opiše, a ranije je AI sam
+    // izmišljao i naslov i opis (pa opis nije odgovarao korisnikovoj zamisli).
+    // Proveravamo i KVALITET naslova: prekratak naslov ("Breakout") ne nosi nameru, pa
+    // LLM spoji dva suprotna setup-a i opis postane kontradiktoran → AI filter sve odbija.
+    const title = String(body.title || '').trim();
+    const titleCheck = validateStrategyTitle(title);
+    if (!titleCheck.ok) {
+      return ctx.badRequest(titleCheck.message || 'Invalid strategy title.');
+    }
+
+    const { normalizeStyle, STYLE_PROFILES } = await import('../../../services/style-profile.js');
+    const normalized = normalizeStyle(style);
+    if (!STYLE_PROFILES[normalized]) return ctx.badRequest(`Unknown trading style: ${style}`);
+
+    // Numerički ID korisnika (JWT može nositi documentId).
+    let numericId: number | undefined;
+    if (typeof user.id === 'number') numericId = user.id;
+    else if (/^\d+$/.test(String(user.id))) numericId = parseInt(String(user.id), 10);
+    else {
+      const byDoc = await strapi.db
+        .query('plugin::users-permissions.user')
+        .findOne({ where: { documentId: String(user.id) } });
+      numericId = byDoc?.id;
+    }
+    if (!numericId) return ctx.unauthorized('You must be logged in');
+
+    const pairs = Array.isArray(body.pairs) ? body.pairs.filter((p: any) => typeof p === 'string') : [];
+
+    const draft = await generateStrategyDraft(
+      strapi,
+      numericId,
+      {
+        title,
+        style: normalized,
+        timeframe: typeof body.timeframe === 'string' ? body.timeframe : undefined,
+        riskRewardRatio: Number(body.riskRewardRatio) || null,
+        pairs,
+      },
+      pairs,
+      callLLM
+    );
+
+    return { data: draft };
+  },
+
   /**
    * GET /api/trading-plan/mine
    * Returns the current user's trading plan
@@ -153,6 +253,68 @@ export default {
    * Saves the current user's trading plan
    * Body: { checklistItems?, tags?, strategies? }
    */
+  /**
+   * POST /api/trading-plan/cleanup-sessions
+   *
+   * One-off repair for strategies whose `inactiveSessions` got polluted by the old style
+   * preset (scalping used to write `['asia','australia']` into the strategy). Removes only
+   * ids that the strategy's OWN style already blocks — a session the user genuinely chose
+   * on a style without that window is left untouched.
+   *
+   * `{ dryRun: true }` reports what would change without writing.
+   */
+  async cleanupSessions(ctx) {
+    const user = ctx.state.user;
+    if (!user) return ctx.unauthorized('You must be logged in');
+
+    try {
+      const numericId = await resolveNumericUserId(strapi, user);
+      if (!numericId) return ctx.notFound('User not found');
+
+      const dbUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: numericId },
+      });
+      if (!dbUser?.trading_plan) return { ok: true, changed: [], dryRun: !!ctx.request.body?.dryRun };
+
+      const dryRun = !!ctx.request.body?.dryRun;
+      const strategies: any[] = Array.isArray(dbUser.trading_plan.strategies)
+        ? dbUser.trading_plan.strategies
+        : [];
+
+      const changed: { id: string; title: string; removed: string[] }[] = [];
+      const next = strategies.map((s: any) => {
+        if (!s || typeof s !== 'object') return s;
+        const before = normalizeInactiveSessions(s.inactiveSessions);
+        if (before.length === 0) return s;
+        const kept = stripStyleSessionOverlap(s.style, before);
+        if (kept.length === before.length) return s;
+
+        changed.push({
+          id: String(s.id || ''),
+          title: s.title || 'untitled',
+          removed: before.filter((id: string) => !kept.includes(id)),
+        });
+        return kept.length > 0 ? { ...s, inactiveSessions: kept } : (({ inactiveSessions, ...rest }: any) => rest)(s);
+      });
+
+      if (!dryRun && changed.length > 0) {
+        await strapi.db.query('plugin::users-permissions.user').update({
+          where: { id: numericId },
+          data: { trading_plan: { ...dbUser.trading_plan, strategies: next } },
+        });
+        strapi.log.info(
+          `[TradingPlan] Session cleanup for user ${numericId}: ${changed.length} strategy(ies) updated — ` +
+            `removed style-redundant sessions only.`,
+        );
+      }
+
+      return { ok: true, dryRun, changed };
+    } catch (error: any) {
+      strapi.log.error('Failed to clean up strategy sessions:', error);
+      return ctx.badRequest(error.message);
+    }
+  },
+
   async saveMine(ctx) {
     const user = ctx.state.user;
     if (!user) {
@@ -162,19 +324,9 @@ export default {
     const { checklistItems, tags, strategies } = ctx.request.body;
 
     try {
-      let numericId: number;
-      if (typeof user.id === 'number') {
-        numericId = user.id;
-      } else if (typeof user.id === 'string' && /^\d+$/.test(user.id)) {
-        numericId = parseInt(user.id, 10);
-      } else {
-        const userByDocId = await strapi.db.query('plugin::users-permissions.user').findOne({
-          where: { documentId: user.id }
-        });
-        if (!userByDocId) {
-          return ctx.notFound('User not found');
-        }
-        numericId = userByDocId.id;
+      const numericId = await resolveNumericUserId(strapi, user);
+      if (!numericId) {
+        return ctx.notFound('User not found');
       }
 
       // ============================================
@@ -201,11 +353,25 @@ export default {
             if (!s || typeof s !== 'object') return s;
             const had = s.inactiveSessions;
             const normalized = normalizeInactiveSessions(had);
-            if (had === undefined && normalized.length === 0) return s;
+
+            // Drop sessions the strategy's STYLE already blocks (scalping → Asia, Australia).
+            // They must never be persisted: the style window is enforced by the engines, and
+            // storing it made the user's session checkboxes show sessions they never picked.
+            const kept = stripStyleSessionOverlap(s.style, normalized);
+            if (had !== undefined && kept.length !== normalized.length) {
+              strapi.log.info(
+                `[TradingPlan] Strategy "${s.title}": dropped ${normalized.length - kept.length} ` +
+                  `session(s) already blocked by style "${s.style}" (${normalized
+                    .filter((id: string) => !kept.includes(id))
+                    .join(', ')}). The style window is enforced by the engine, not stored.`,
+              );
+            }
+
+            if (had === undefined && kept.length === 0) return s;
             // Zadrži polje samo kada ima smisla (izbegavamo `inactiveSessions: []`
             // šum u svakoj strategiji).
-            return normalized.length > 0
-              ? { ...s, inactiveSessions: normalized }
+            return kept.length > 0
+              ? { ...s, inactiveSessions: kept }
               : (({ inactiveSessions, ...rest }: any) => rest)(s);
           })
         : strategies;
@@ -242,16 +408,59 @@ export default {
       // ============================================
       // OSVEŽI AUTO-TRADER KONFIGURACIJE (fire-and-forget)
       // ============================================
+      // ⚠️ The toggles in this save are the user's ONLY way to stop a strategy, so a
+      // failure to apply them must never be silent: without this refresh the engine keeps
+      // trading the PREVIOUS plan while the UI already shows the strategy as OFF.
       try {
         const { getAutoTrader } = require('../../../services/auto-trader');
         const autoTrader = getAutoTrader();
         if (autoTrader) {
-          autoTrader.refresh().catch((err: any) => {
-            strapi.log.warn(`[TradingPlan] Auto-Trader refresh failed: ${err.message}`);
-          });
+          autoTrader.refresh().then(
+            () => {
+              strapi.log.info(
+                `[TradingPlan] Auto-Trader re-synced after save (${autoTrader.getActiveConfigs().length} active configs)`,
+              );
+            },
+            (err: any) => {
+              strapi.log.error(
+                `[TradingPlan] ❌ Auto-Trader refresh FAILED — the engine may still run the previous plan: ${err?.message || err}`,
+              );
+            },
+          );
+        } else {
+          strapi.log.warn(
+            '[TradingPlan] Auto-Trader not initialised yet — strategy toggles will apply on its next start.',
+          );
         }
-      } catch {
-        // auto-trader service nije dostupan
+      } catch (err: any) {
+        strapi.log.error(
+          `[TradingPlan] ❌ Could not reach the Auto-Trader to apply strategy toggles: ${err?.message || err}`,
+        );
+      }
+
+      // The Price Engine holds the strategy `active` flag in memory (parsed zones), so it
+      // must be re-synced on every save as well — otherwise disabling a strategy leaves
+      // its zones live until the next 60s reconcile pass.
+      try {
+        const priceEngine = (strapi as any).priceEngine;
+        if (priceEngine && typeof priceEngine.reconcileZonesWithPlan === 'function') {
+          priceEngine.reconcileZonesWithPlan().then(
+            (res: any) => {
+              if (res) {
+                strapi.log.info(
+                  `[TradingPlan] Price Engine re-synced after save (${res.disabled ?? 0} disabled, ${res.added ?? 0} added)`,
+                );
+              }
+            },
+            (err: any) => {
+              strapi.log.error(
+                `[TradingPlan] ❌ Price Engine reconcile FAILED — disabled zones may still be live: ${err?.message || err}`,
+              );
+            },
+          );
+        }
+      } catch (err: any) {
+        strapi.log.error(`[TradingPlan] ❌ Could not reach the Price Engine: ${err?.message || err}`);
       }
 
       return {

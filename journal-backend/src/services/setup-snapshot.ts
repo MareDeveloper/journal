@@ -18,8 +18,28 @@
 /** Which engine approved and opened the position. */
 export type SetupSource = 'ai-monitor' | 'auto-trader' | 'price-engine' | 'manual';
 
+import { buildSetupSignature, SetupSignature } from './setup-signature';
+
 export interface SetupSnapshotInput {
   source: SetupSource;
+  /**
+   * HOW the approval happened — the finer-grained origin of the position:
+   *   - 'trade_manager'   the engine opened it and the Trade Manager tracked it (full
+   *                       snapshot written at entry);
+   *   - 'engine_executed' the engine opened it but the position was NOT tracked (e.g.
+   *                       the backend restarted before the close), so the snapshot is
+   *                       reconstructed at sync time from the execution alert;
+   *   - 'manual'          the trader opened it by hand on the broker;
+   *   - 'unknown'         nothing proves the origin (deliberately NOT guessed).
+   *
+   * Recorded as `approvalPath` so the UI / AI review can say who really opened a trade
+   * instead of collapsing every engine trade into "Manual".
+   */
+  approvalPath?: 'trade_manager' | 'engine_executed' | 'manual' | 'unknown';
+  /** How the journal row learned about the position. */
+  tradeOrigin?: 'engine' | 'broker_sync';
+  /** The AI Monitor alert that approved the entry (when known). */
+  alertId?: number | string | null;
   /** The approving engine's own reasoning text (the key field). */
   reasoning?: string | null;
   /** LLM confidence 0-100, when the engine produced one. */
@@ -94,6 +114,10 @@ export function buildSetupSnapshot(input: SetupSnapshotInput): Record<string, un
 
   put('source', input.source);
   put('capturedAt', new Date().toISOString());
+  // Provenance: WHO approved the entry and HOW the journal row learned about it.
+  put('approvalPath', input.approvalPath);
+  put('tradeOrigin', input.tradeOrigin);
+  put('alertId', input.alertId);
   put('direction', input.direction);
   put('pair', input.pair);
   put('timeframe', input.timeframe);
@@ -209,6 +233,175 @@ export function buildEntryCandles(
 }
 
 /**
+ * The engine that executed an AI Monitor alert, read from its `type`.
+ * Price-Engine alerts carry `price_engine`; everything else is an AI Monitor analysis.
+ */
+export function engineSourceFromAlert(alert: any): SetupSource {
+  // "price_engine", "price-engine" and "Price Engine" all mean the same engine.
+  const type = String(alert?.type || '').toLowerCase().replace(/[\s_-]+/g, '');
+  if (type.includes('priceengine')) return 'price-engine';
+  return 'ai-monitor';
+}
+
+/**
+ * Rebuild the setup snapshot for a trade that an ENGINE opened but the Trade Manager
+ * no longer remembers.
+ *
+ * WHY: the engines write the rich snapshot into the Trade Manager's IN-MEMORY map and
+ * the journal row gets it when the position closes. If the backend restarts before the
+ * close (or the position is journaled by the broker sync first, as happens for trades
+ * that close within a minute), that map is empty — and the sync used to fall back to
+ * `buildManualTradeSnapshot()`. Result: trades opened 100% automatically were recorded
+ * as `source: 'manual'`, which mislabels their origin for the review AI, the
+ * Discipline page and the rule buttons.
+ *
+ * This reconstructs the same canonical shape from what the EXECUTION ALERT still
+ * carries (reasoning, zone, SL/TP, size) plus the entry-candle window fetched around
+ * the entry time. It returns a snapshot with `source` set to the real engine and
+ * `approvalPath: 'engine_executed'`; when no alert can be attributed to the trade it
+ * returns null and the caller records the origin as unknown rather than guessing.
+ */
+export async function buildEngineTradeSnapshot(
+  strapi: any,
+  input: {
+    userId: number;
+    environment: 'demo' | 'real';
+    pair: string;
+    direction?: string | null;
+    entryPrice?: number | null;
+    stopLoss?: number | null;
+    takeProfit?: number | null;
+    size?: number | null;
+    entryTime?: Date | null;
+    timeframe?: string;
+    strategyName?: string | null;
+    riskRewardRatio?: number | null;
+    /** The execution alert (required: the origin is read from it). */
+    alert: any;
+    /** The alert id, when the caller already resolved it (defaults to `alert.id`). */
+    alertId?: number | string | null;
+  }
+): Promise<Record<string, unknown> | null> {
+  const alert = input.alert;
+  if (!alert) return null;
+
+  const timeframe = String(alert.timeframe || input.timeframe || '15m');
+  const source = engineSourceFromAlert(alert);
+  const direction = (String(input.direction || alert.direction || 'BUY').toUpperCase() === 'SELL'
+    ? 'SELL'
+    : 'BUY');
+
+  // The engine's own reasoning is the whole point: without it the entry is unknown.
+  const reasoning = typeof alert.reasoning === 'string' ? alert.reasoning.trim() : '';
+
+  let accountBalance: number | null = null;
+  try {
+    const { getAccountInfo } = await import('../api/ai-trader/services/ai-trader.js');
+    const info = await getAccountInfo(strapi, input.userId, input.environment);
+    accountBalance = info.balance ?? null;
+  } catch {
+    accountBalance = null;
+  }
+
+  // The entry window — only bars CLOSED at the entry, never the outcome bars.
+  let entryCandles: Record<string, unknown> | null = null;
+  let rawCandles: any[] = [];
+  try {
+    const { getEntryCandlesForTrade } = await import('../api/agent/services/market-data.js');
+    const res = await getEntryCandlesForTrade(
+      strapi, input.userId, input.pair, timeframe, input.entryTime || null, input.environment, 40
+    );
+    if (res && res.candles.length > 0) {
+      const precision = Math.abs(Number(input.entryPrice) || 0) >= 100 ? 2 : 5;
+      entryCandles = buildEntryCandles(res.candles, res.timeframe, res.resolution, 40, precision);
+      rawCandles = closedCandlesUpTo(res.candles, input.entryTime || null);
+    }
+  } catch {
+    entryCandles = null;
+  }
+
+  let signature: SetupSignature | null = null;
+  try {
+    signature = deriveSignatureFromCandles(rawCandles, {
+      strategy: input.strategyName || alert.type || source,
+      pair: input.pair,
+      timeframe,
+      direction,
+      entry: Number(input.entryPrice) || 0,
+      stopLoss: Number(input.stopLoss) || 0,
+      takeProfit: input.takeProfit != null ? Number(input.takeProfit) : undefined,
+      fallbackRR: input.riskRewardRatio ?? 0,
+      note: 'signature derived at sync time from the entry candle window (engine trade)',
+    });
+  } catch {
+    signature = null;
+  }
+
+  return buildSetupSnapshot({
+    source,
+    approvalPath: 'engine_executed',
+    tradeOrigin: 'broker_sync',
+    alertId: alert.id ?? input.alertId ?? null,
+    reasoning: reasoning || undefined,
+    confidence: typeof alert.confidence === 'number' ? alert.confidence : null,
+    strategyName: input.strategyName ?? null,
+    entryZone: alert.entryZone ?? null,
+    entryPrice: input.entryPrice ?? null,
+    stopLoss: input.stopLoss ?? null,
+    takeProfit: input.takeProfit ?? null,
+    riskRewardRatio: input.riskRewardRatio ?? null,
+    size: input.size ?? null,
+    riskPercent: Number(alert.riskPercent) || null,
+    riskAmount: Number(alert.riskAmount) || null,
+    accountBalance,
+    pair: input.pair,
+    timeframe,
+    direction,
+    decisionTrigger: `${source} auto-executed alert #${alert.id} (${alert.type || 'analysis'}); ` +
+      `journaled by trade sync, snapshot reconstructed from the alert`,
+    signature: signature ? ({ ...signature } as Record<string, unknown>) : null,
+    entryCandles,
+  });
+}
+
+/**
+ * Snapshot for a trade whose origin could NOT be established.
+ *
+ * Used instead of `buildManualTradeSnapshot()` when the journal row came from the
+ * broker sync and no execution alert explains it. It records `source: 'manual'` only
+ * as the schema default and says so explicitly via `approvalPath: 'unknown'`, so the
+ * review AI and the UI never claim a trade was hand-opened on a guess.
+ */
+export function buildUnknownOriginSnapshot(
+  input: {
+    pair: string;
+    direction?: string | null;
+    entryPrice?: number | null;
+    stopLoss?: number | null;
+    takeProfit?: number | null;
+    size?: number | null;
+    timeframe?: string;
+  }
+): Record<string, unknown> | null {
+  return buildSetupSnapshot({
+    source: 'manual',
+    approvalPath: 'unknown',
+    tradeOrigin: 'broker_sync',
+    reasoning:
+      'The origin of this position could not be established: it was journaled by the broker ' +
+      'sync and no engine execution alert matches its entry.',
+    entryPrice: input.entryPrice ?? null,
+    stopLoss: input.stopLoss ?? null,
+    takeProfit: input.takeProfit ?? null,
+    size: input.size ?? null,
+    pair: input.pair,
+    timeframe: input.timeframe || '15m',
+    direction: input.direction ?? null,
+    decisionTrigger: 'Broker sync (origin unknown)',
+  });
+}
+
+/**
  * Build a setup snapshot for a MANUALLY opened trade (no engine context).
  *
  * A hand-opened trade has no approving thesis, but we can still give the review AI
@@ -233,6 +426,12 @@ export async function buildManualTradeSnapshot(
     size?: number | null;
     entryTime?: Date | null;
     timeframe?: string;
+    /** Strategy the alert/plan assigned to this trade, when known. */
+    strategyName?: string | null;
+    /** Planned Risk:Reward, when known. */
+    riskRewardRatio?: number | null;
+    /** The alert that explained this trade, if any (recorded for provenance). */
+    alertId?: number | string | null;
   }
 ): Promise<Record<string, unknown> | null> {
   const timeframe = input.timeframe || '15m';
@@ -265,6 +464,7 @@ export async function buildManualTradeSnapshot(
   }
 
   let entryCandles: Record<string, unknown> | null = null;
+  let rawCandles: any[] = [];
   try {
     const { getEntryCandlesForTrade } = await import('../api/agent/services/market-data.js');
     const res = await getEntryCandlesForTrade(
@@ -273,13 +473,41 @@ export async function buildManualTradeSnapshot(
     if (res && res.candles.length > 0) {
       const precision = Math.abs(Number(input.entryPrice) || 0) >= 100 ? 2 : 5;
       entryCandles = buildEntryCandles(res.candles, res.timeframe, res.resolution, 40, precision);
+      // Keep the closed bars UP TO the entry time: the outcome bars that came after
+      // the entry must never influence the "this setup" signature.
+      rawCandles = closedCandlesUpTo(res.candles, input.entryTime || null);
     }
   } catch {
     entryCandles = null;
   }
 
+  // The setup signature. A hand-opened trade has no engine signature, but its entry
+  // window is real market context — deriving the signature from it is what lets the
+  // trader create a "don't repeat this setup" rule (and lets the loss memory learn
+  // from the trade). Without it every setup rule on a manual trade was impossible.
+  let signature: SetupSignature | null = null;
+  try {
+    signature = deriveSignatureFromCandles(rawCandles, {
+      strategy: input.strategyName || 'manual',
+      pair: input.pair,
+      timeframe,
+      direction: (String(input.direction || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY'),
+      entry: Number(input.entryPrice) || 0,
+      stopLoss: Number(input.stopLoss) || 0,
+      takeProfit: input.takeProfit != null ? Number(input.takeProfit) : undefined,
+      fallbackRR: input.riskRewardRatio ?? 0,
+      note: 'signature derived at sync time from the entry candle window (manual trade)',
+    });
+  } catch {
+    signature = null;
+  }
+
   const snapshot = buildSetupSnapshot({
     source: 'manual',
+    // Journaled by the broker sync with no attributable engine alert → hand-opened.
+    approvalPath: 'manual',
+    tradeOrigin: 'broker_sync',
+    alertId: input.alertId ?? null,
     reasoning: 'No approving thesis was recorded — this position was opened by hand on the broker, not by an engine.',
     entryPrice: input.entryPrice ?? null,
     stopLoss: input.stopLoss ?? null,
@@ -289,7 +517,10 @@ export async function buildManualTradeSnapshot(
     pair: input.pair,
     timeframe,
     direction: input.direction ?? null,
+    strategyName: input.strategyName ?? null,
+    riskRewardRatio: input.riskRewardRatio ?? null,
     decisionTrigger: 'Manual entry (detected by trade sync)',
+    signature: signature ? ({ ...signature } as Record<string, unknown>) : null,
     contractSpec,
     entryCandles,
     extra: {
@@ -304,11 +535,93 @@ export async function buildManualTradeSnapshot(
 }
 
 /**
+ * Derive a setup signature from an entry candle window (oldest→newest).
+ *
+ * The window is trimmed to a sane lookback so a snapshot built long after the entry
+ * is compared LIKE FOR LIKE with a live engine window (the engines use 30 bars).
+ * Returns null when there is not at least one usable bar.
+ */
+export function deriveSignatureFromCandles(
+  candles: any[],
+  opts: {
+    strategy: string;
+    pair: string;
+    timeframe: string;
+    direction: 'BUY' | 'SELL';
+    entry: number;
+    stopLoss: number;
+    takeProfit?: number;
+    fallbackRR?: number;
+    note?: string;
+  }
+): SetupSignature | null {
+  const window = normalizeCandles(candles).slice(-SIGNATURE_LOOKBACK);
+  if (window.length === 0) return null;
+  return buildSetupSignature(window, opts);
+}
+
+/**
+ * Keep only the bars that had CLOSED at (or before) `cutoff`, oldest→newest.
+ *
+ * `getEntryCandlesForTrade()` returns a window CENTRED on the entry time, so it
+ * contains bars from after the entry. Feeding those into the signature would describe
+ * the outcome instead of the setup. When no usable bar precedes the cutoff, the last
+ * bar is used as-is (best effort — never blocks snapshot creation).
+ */
+export function closedCandlesUpTo(candles: any[], cutoff: Date | null): any[] {
+  const bars = normalizeCandles(candles);
+  if (!cutoff || !(cutoff instanceof Date) || Number.isNaN(cutoff.getTime())) return bars;
+
+  const cut = cutoff.getTime();
+  // Bars carry arbitrary time formats → only filter when the timestamps parse.
+  const stamped = bars.filter((b: any) => {
+    const t = b.time ?? b.t ?? b.timestamp ?? b.date;
+    const ms = t instanceof Date ? t.getTime() : Date.parse(String(t));
+    return Number.isFinite(ms);
+  });
+  if (stamped.length === 0) return bars; // no parseable timestamps → use the window
+
+  const before = stamped.filter((b: any) => {
+    const t = b.time ?? b.t ?? b.timestamp ?? b.date;
+    const ms = t instanceof Date ? t.getTime() : Date.parse(String(t));
+    return ms <= cut;
+  });
+  return before.length > 0 ? before : stamped.slice(0, 1);
+}
+
+/** Max bars used for a derived signature (matches the engines' live window). */
+const SIGNATURE_LOOKBACK = 30;
+
+/** Coerce candles (long or short field names) into `{ open, high, low, close, volume }`. */
+function normalizeCandles(candles: any[]): any[] {
+  if (!Array.isArray(candles)) return [];
+  return candles
+    .map((c: any) => {
+      const open = Number(c?.open ?? c?.o);
+      const high = Number(c?.high ?? c?.h);
+      const low = Number(c?.low ?? c?.l);
+      const close = Number(c?.close ?? c?.c);
+      if (![open, high, low, close].every(Number.isFinite)) return null;
+      const out: any = { open, high, low, close, volume: Number(c?.volume ?? c?.v) || 0 };
+      const t = c?.time ?? c?.t ?? c?.timestamp ?? c?.date;
+      if (t !== undefined && t !== null) out.time = t;
+      return out;
+    })
+    .filter(Boolean);
+}
+
+/**
  * Human-readable description of who approved a trade, for UI provenance
  * (e.g. "AI Monitor (78% confidence)").
  */
 export function describeSetupSource(snapshot: any): string {
   if (!snapshot || typeof snapshot !== 'object') return 'Unknown';
+
+  // An origin that could not be established is reported as such — never as "Manual"
+  // (which would falsely blame/imply the trader opened it by hand).
+  if (snapshot.approvalPath === 'unknown') {
+    return 'Unknown (origin could not be established)';
+  }
 
   const label =
     snapshot.source === 'ai-monitor'
@@ -321,10 +634,15 @@ export function describeSetupSource(snapshot: any): string {
             ? 'Manual (opened by the trader)'
             : 'Unknown';
 
+  // An engine entry whose snapshot was rebuilt by the sync is still automated — say so,
+  // so the UI/AI never reads it as a hand-opened trade.
+  const automation =
+    snapshot.tradeOrigin === 'engine' && snapshot.source !== 'manual' ? ' — automated' : '';
+
   const confidence =
     typeof snapshot.confidence === 'number' && Number.isFinite(snapshot.confidence)
       ? ` (${Math.round(snapshot.confidence)}% confidence)`
       : '';
 
-  return `${label}${confidence}`;
+  return `${label}${automation}${confidence}`;
 }

@@ -472,6 +472,9 @@ function scheduleAutoExecute(
 
           setupSnapshot = buildSetupSnapshot({
             source: 'ai-monitor',
+            approvalPath: 'trade_manager',
+            tradeOrigin: 'engine',
+            alertId,
             reasoning,
             confidence,
             entryZone,
@@ -584,9 +587,11 @@ function scheduleAutoExecute(
           }
 
           // Honour the strategy's partial-TP preference: find an active strategy
-          // that governs this pair; default to ENABLED (partialTpEnabled !== false)
-          // when none matches — matching the engines' default.
-          let partialTpEnabled = true;
+          // that governs this pair. `undefined` means "the strategy never said" — the
+          // Trade Manager then uses the STYLE profile (scalping = 100% at 1R) instead of
+          // silently forcing 50% + breakeven.
+          let partialTpEnabled: boolean | undefined = undefined;
+          let partialTpExplicit = false;
           try {
             const trackUser = await strapi.db.query('plugin::users-permissions.user').findOne({
               where: { id: userId },
@@ -600,7 +605,10 @@ function scheduleAutoExecute(
               const pairs = Array.isArray(s.pairs) ? s.pairs : [];
               return pairs.length === 0 || pairs.some((p: string) => String(p).toUpperCase() === pairUpper);
             });
-            partialTpEnabled = governing ? governing.partialTpEnabled !== false : true;
+            if (governing) {
+              partialTpEnabled = governing.partialTpEnabled === false ? false : undefined;
+              partialTpExplicit = governing.partialTpExplicit === true;
+            }
           } catch (stratErr: any) {
             strapi.log.warn(`[AI Monitor] Could not read partial-TP preference: ${stratErr.message}`);
           }
@@ -622,12 +630,13 @@ function scheduleAutoExecute(
               stopLoss: trackedSl,
               takeProfit: trackedTp,
               partialTpEnabled,
+              partialTpExplicit,
               size: result.actualSize || size,
               partialDone: false,
               setupSnapshot,
             });
             strapi.log.info(
-              `[AI Monitor] 🎯 Tracked position ${result.positionId} for partial TP + BE (partialTpEnabled=${partialTpEnabled})`
+              `[AI Monitor] 🎯 Tracked position ${result.positionId} (partialTp=${partialTpExplicit ? partialTpEnabled : 'style default'})`
             );
           } else {
             strapi.log.warn(

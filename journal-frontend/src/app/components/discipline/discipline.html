@@ -52,6 +52,39 @@
             <!-- ========== STRATEGIES & RULES ========== -->
             <h2 class="section-title">Strategies & Rules</h2>
 
+            <!--
+              Save rejected → the engines are still running the PREVIOUS plan.
+              This MUST be unmissable: the toggles above already show the new state,
+              so without this banner the user believes a strategy is OFF while the bot
+              keeps trading it.
+            -->
+            <div class="save-error-banner" *ngIf="saveError">
+                <div class="save-error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
+                <div class="save-error-body">
+                    <strong>These changes were NOT saved — the trader is still using the previous settings.</strong>
+                    <p class="save-error-message">{{ saveError.message }}</p>
+                    <p class="save-error-hint" *ngIf="saveError.strategies.length > 0">
+                        Attempted:
+                        <span *ngFor="let s of saveError.strategies; let last = last"
+                              class="save-error-chip"
+                              [class.chip-off]="s.active === false"
+                              [class.chip-on]="s.active !== false">
+                            {{ s.title || 'untitled' }}
+                            — {{ s.active === false ? 'OFF' : 'ON' }}<ng-container *ngIf="s.active !== false">
+                                / auto-trade {{ s.autoTradeEnabled ? 'ON' : 'OFF' }}</ng-container>
+                        </span>
+                    </p>
+                    <p class="save-error-hint">
+                        A strategy keeps trading until the server accepts the change. Fix the problem
+                        above, then retry.
+                    </p>
+                    <button class="btn-sm btn-retry" (click)="retrySave()" [disabled]="isSaving">
+                        <i class="fa-solid fa-rotate-right"></i>
+                        {{ isSaving ? 'Saving…' : 'Retry save' }}
+                    </button>
+                </div>
+            </div>
+
             <!-- Tags -->
             <div class="tags-section">
                 <div class="tags-header">
@@ -174,10 +207,36 @@
                                 <i class="fa-solid fa-triangle-exclamation"></i> No zones — Price Engine skips it
                             </span>
                         </div>
-                        <!-- Inactive trading session (soft gate) -->
-                        <div class="card-session" *ngIf="isStrategyInactiveBySession(strategy)">
-                            <span class="session-badge">
-                                <i class="fa-solid fa-clock"></i> Paused ({{ getActiveInactiveSession(strategy) }} session)
+                        <!--
+                          Sessions: ALWAYS visible so a strategy that cannot trade right
+                          now never looks like a broken engine. Two reasons, both named:
+                           - the trading STYLE only trades certain sessions (scalping), and
+                           - the user ticked a session OFF on this strategy.
+                          The "paused" state is time-based, so it flips by itself when the
+                          session ends (a 30s ticker re-evaluates it).
+
+                          ⚠️ This is an INFO badge, never a control. It must not be confused
+                          with the strategy's own session checkboxes (those are the user's
+                          `inactiveSessions`); the style window is derived from the style and
+                          cannot be "unchecked" here — change the style to change it.
+                        -->
+                        <div class="card-session" *ngIf="strategySessionsSummary(strategy)">
+                            <span class="session-badge"
+                                  [class.paused]="isStrategyInactiveBySession(strategy)"
+                                  [title]="isStrategyInactiveBySession(strategy)
+                                      ? 'This strategy cannot trade right now. This is not one of your session checkboxes — see below.'
+                                      : 'This strategy is allowed to trade right now.'">
+                                <i class="fa-solid" [class.fa-clock]="!isStrategyInactiveBySession(strategy)" [class.fa-circle-pause]="isStrategyInactiveBySession(strategy)"></i>
+                                {{ strategySessionsSummary(strategy) }}
+                            </span>
+                            <span class="session-now" *ngIf="strategyPauseNow(strategy) as pause">
+                                <i class="fa-solid fa-hourglass-half"></i>
+                                <ng-container *ngIf="pause.cause === 'style_window'">Style window closed</ng-container>
+                                <ng-container *ngIf="pause.cause !== 'style_window'">Paused by your session rules</ng-container>
+                                — {{ pause.sessionLabel }}<ng-container *ngIf="pause.resumesAt">, resumes {{ pause.resumesAt }} local</ng-container>
+                            </span>
+                            <span class="session-now free" *ngIf="!strategyPauseNow(strategy)">
+                                <i class="fa-solid fa-circle-check"></i> Trading now
                             </span>
                         </div>
                         <div class="card-actions">
@@ -194,11 +253,19 @@
                             <div class="toggle-group" title="AI follows this strategy when active">
                                 <span class="toggle-title">Strategy</span>
                                 <div class="toggle-control">
+                                    <!--
+                                      ⚠️ The checkbox reflects ONLY the user's own `active` flag.
+                                      It must NEVER be disabled by a session indicator: sessions are
+                                      transient (the style window for scalping blocks Asia/Australia
+                                      for hours), so tying the switch to them made it impossible to
+                                      switch a strategy ON for most of the day — the engine gate
+                                      (auto-trader/price-engine) already skips trades inside the
+                                      window, so the toggle has nothing to protect against.
+                                    -->
                                     <label class="strategy-toggle">
                                         <input type="checkbox"
-                                               [checked]="strategy.active !== false && !isStrategyInactiveBySession(strategy)"
-                                               (change)="toggleStrategyActive(i, $event)"
-                                               [disabled]="isStrategyInactiveBySession(strategy)">
+                                               [checked]="strategy.active !== false"
+                                               (change)="toggleStrategyActive(i, $event)">
                                         <span class="toggle-slider"></span>
                                     </label>
                                     <span class="toggle-label" [class.active]="strategy.active !== false">
@@ -208,11 +275,12 @@
                             <div class="toggle-group" *ngIf="autoTradeApproved" title="Enable auto-trade for this strategy (only one at a time)">
                                 <span class="toggle-title">Auto trade</span>
                                 <div class="toggle-control">
+                                    <!-- Same rule: only the user's own state gates the switch. -->
                                     <label class="auto-trade-toggle">
                                         <input type="checkbox" 
-                                               [checked]="strategy.autoTradeEnabled === true && !isStrategyInactiveBySession(strategy)"
+                                               [checked]="strategy.autoTradeEnabled === true"
                                                (change)="toggleAutoTrade(i, $event)"
-                                               [disabled]="strategy.active === false || isStrategyInactiveBySession(strategy) || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
+                                               [disabled]="strategy.active === false || (hasAnyAutoTradeEnabled && !strategy.autoTradeEnabled)">
                                         <span class="toggle-slider"></span>
                                     </label>
                                 </div>
@@ -269,6 +337,8 @@
                                 </span>
                                 {{ rule.title }}
                             </div>
+                            <!-- What the rule actually stops (e.g. BUY pin_lower entries on OIL_CRUDE). -->
+                            <div class="rule-desc" *ngIf="rule.description">{{ rule.description }}</div>
                             <div class="rule-meta">
                                 <span class="rule-scope">{{ rule.scopeLabel }}</span>
                                 <span class="rule-state" [class.off]="!rule.enabled">
@@ -290,7 +360,7 @@
                     </div>
                 </div>
 
-                <p class="rules-msg" *ngIf="rulesMessage">{{ rulesMessage }}</p>
+                <p class="rules-msg error" *ngIf="rulesMessage">{{ rulesMessage }}</p>
             </div>
 
             <!-- ========== AI BUTTONS ========== -->
@@ -328,8 +398,28 @@
                 </div>
 
                 <div class="form-group">
-                    <label>Description</label>
-                    <textarea [(ngModel)]="strategyFormDesc" placeholder="Describe your strategy..." rows="3" class="add-input"></textarea>
+                    <label>Description — the trade setup</label>
+                    <p class="text-hint">
+                        The engine treats this as APPROVE/REJECT criteria. Describe the <strong>setup</strong>:
+                        what to watch, the trigger candle, the entry and the stop — not risk %, ATR or R:R
+                        (the engine enforces those itself). Fewer conditions = more trades.
+                    </p>
+                    <textarea [(ngModel)]="strategyFormDesc" placeholder="CONTEXT: ...&#10;WATCH: ...&#10;TRIGGER: ...&#10;ENTRY: ...&#10;STOP: ..." rows="8" class="add-input"></textarea>
+
+                    <!-- AI piše opis IZ NASLOVA — naslov ostaje onaj koji je korisnik uneo. -->
+                    <div class="draft-actions">
+                        <button type="button" class="btn-sm" (click)="generateStrategyDraft()" [disabled]="draftingStrategy || !canDraftFromTitle">
+                            <i class="fa-solid" [class.fa-wand-magic-sparkles]="!draftingStrategy" [class.fa-spinner]="draftingStrategy" [class.fa-spin]="draftingStrategy"></i>
+                            {{ draftingStrategy ? 'Writing…' : 'Write setup from this title' }}
+                        </button>
+                        <span class="draft-style" *ngIf="canDraftFromTitle">for <strong>{{ strategyFormTitle }}</strong></span>
+                    </div>
+                    <!-- Zašto naslov ne prolazi — vidi se dok kuca, ne posle round-tripa. -->
+                    <p class="title-issue" *ngIf="strategyFormTitle.trim() && !canDraftFromTitle">
+                        <i class="fa-solid fa-circle-info"></i> {{ strategyTitleIssue(strategyFormTitle) }}
+                    </p>
+                    <p class="draft-info" *ngIf="draftInfo">{{ draftInfo }}</p>
+                    <p class="draft-info error" *ngIf="draftError">{{ draftError }}</p>
                 </div>
 
                 <!-- Entry Zones (optional — multiple supported) -->
@@ -365,9 +455,23 @@
                         Defines which market data the AI focuses on when validating your zones.
                         Choose the style that best matches your strategy.
                     </p>
-                    <select [(ngModel)]="strategyFormStyle" class="add-input">
+                    <select [(ngModel)]="strategyFormStyle" class="add-input"
+                            (ngModelChange)="onStyleChange($event)">
                         <option *ngFor="let opt of styleOptions" [value]="opt.value">{{ opt.label }}</option>
                     </select>
+
+                    <!-- Preset po stilu: backend primenjuje iste vrednosti u runtime-u. -->
+                    <div class="style-preset" *ngIf="stylePresetInfo">
+                        <p class="style-preset-summary">
+                            <i class="fa-solid fa-sliders"></i> {{ stylePresetInfo }}
+                        </p>
+                        <button type="button" class="btn-sm" *ngIf="hasStylePreset" (click)="applyStylePreset()">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i> Apply {{ strategyFormStyle }} preset
+                        </button>
+                        <p class="text-hint" *ngIf="editingStrategy">
+                            Applying will overwrite this strategy's current RR, gates, exit and session settings.
+                        </p>
+                    </div>
                 </div>
 
                 <!-- Timeframe -->
@@ -416,6 +520,10 @@
                             <i class="fa-solid fa-plus"></i>
                         </button>
                     </div>
+                    <!-- An empty dropdown is otherwise indistinguishable from a broken page. -->
+                    <p class="text-hint pair-load-error" *ngIf="pairsLoadError">
+                        <i class="fa-solid fa-circle-info"></i> {{ pairsLoadError }}
+                    </p>
                 </div>
 
                 <!-- Tag selection -->
@@ -480,15 +588,23 @@
                     </p>
                 </div>
 
-                <!-- Partial TP + break-even (opt-out) -->
+                <!-- Partial TP + break-even (opt-in per strategy) -->
                 <div class="form-group">
                     <label class="checkbox-label">
-                        <input type="checkbox" [(ngModel)]="strategyFormPartialTp" id="partial-tp-toggle">
+                        <input type="checkbox" [(ngModel)]="strategyFormPartialTp"
+                               (ngModelChange)="strategyFormPartialTpTouched = true"
+                               id="partial-tp-toggle">
                         <span class="checkbox-custom"></span>
                         <span>Partial take-profit + break-even</span>
                     </label>
                     <p class="text-hint">
-                        When enabled (default), the Trade Manager closes 50% of the position at 1R and moves the stop-loss to break-even. Thereafter it trails the stop at a volatility buffer behind price (1 × ATR, the average true range) — so a normal retest doesn't clip the trade while the stop keeps ratcheting in your favour. Disable to let the position run to the full SL/TP untouched.
+                        When enabled, the Trade Manager closes 50% of the position at 1R and moves the stop-loss
+                        to break-even, then trails it at a volatility buffer behind price (ATR). Disable to let the
+                        position run to the full SL/TP untouched.
+                    </p>
+                    <p class="text-hint draft-style" *ngIf="!strategyFormPartialTpTouched">
+                        Not set — the selected style decides: <strong>scalping</strong> closes 100% at 1R,
+                        other styles use 50% at 1R + break-even. Toggle the box to override.
                     </p>
                 </div>
 
@@ -534,6 +650,18 @@
                         Pick the sessions during which this strategy will be paused. Times are shown in your
                         <strong>local time</strong> ({{ browserTimeZone }}); the UTC window is in the right column.
                         It turns back on automatically when the session ends.
+                    </p>
+                    <!--
+                      The trading style has its OWN session window (scalping = London + New York only),
+                      enforced by the engine. It is NOT these checkboxes — say so here, next to them,
+                      so a style-imposed pause is never mistaken for a user-chosen one.
+                    -->
+                    <p class="text-hint style-session-hint" *ngIf="styleBlockedSessions(strategyFormStyle).length > 0">
+                        <i class="fa-solid fa-circle-info"></i>
+                        Your <strong>{{ styleLabel(strategyFormStyle) }}</strong> style already trades only
+                        {{ styleAllowedSessions(strategyFormStyle).map(sessionLabel).join(' + ') }} and never
+                        {{ styleBlockedSessions(strategyFormStyle).map(sessionLabel).join(', ') }}. That is a
+                        property of the style — these checkboxes are separate and stay as you set them.
                     </p>
                     <table class="session-table">
                         <thead>

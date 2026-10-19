@@ -40,11 +40,30 @@ export interface TradeResponse {
   };
 }
 
+/** Which rule a chat message can turn into. */
+export type ChatRuleScope = 'setup' | 'pair_direction' | 'pair';
+
 /** One turn in the per-trade AI conversation. */
 export interface TradeChatMessage {
   role: 'user' | 'assistant';
   content: string;
   at: string;
+  /** Set on a USER turn when it read like "don't do this again". */
+  ruleSuggestion?: ChatRuleScope;
+}
+
+/** A rule the chat offers ("Activate rule") under the AI's reply. */
+export interface ChatRuleSuggestion {
+  scope: ChatRuleScope;
+  severity: 'block' | 'warning';
+  title: string;
+  /** What the rule will actually stop, in the trader's own terms. */
+  description: string;
+  /** 'Blocks' / 'Warns about' — the verb shown on the card. */
+  label: string;
+  /** The rule cannot be built from this trade (missing context). */
+  unavailable?: boolean;
+  unavailableReason?: string;
 }
 
 /** Response shape of GET/POST /trades/:id/chat. */
@@ -72,4 +91,19 @@ export interface TradeChatThread {
     strategy?: string | null;
     capturedAt?: string | null;
   } | null;
+  /**
+   * Who opened this trade, for the UI: 'engine' (the bot executed it) or 'manual'
+   * (the trader opened it by hand). Absent/null = unknown origin.
+   */
+  provenance?: 'engine' | 'manual' | null;
+  /** The engine that opened it ('price-engine' | 'auto-trader' | 'ai-monitor'). */
+  provenanceEngine?: string | null;
+  /** Short human label, e.g. "Price Engine — automated" or "Manual (opened by the trader)". */
+  provenanceLabel?: string | null;
+  /** POST only: the rule this turn suggests ("Activate rule"), when it read like an instruction. */
+  suggestedRule?: ChatRuleSuggestion | null;
+  /** POST only: that rule already exists and is active. */
+  ruleExisting?: boolean;
+  /** POST only: which scopes ('setup'|'pair_direction'|'pair') are already covered. */
+  ruleExistingScopes?: ChatRuleScope[];
 }

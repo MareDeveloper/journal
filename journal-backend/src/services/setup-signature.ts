@@ -115,6 +115,70 @@ export function signatureKey(sig: SetupSignature): string {
   ].join('|');
 }
 
+/**
+ * The same coarse key WITHOUT the strategy label.
+ *
+ * Why this exists: a "never take this setup again" rule is usually created from a
+ * MANUALLY opened trade (no engine strategy) and must still stop a later identical
+ * setup opened by an engine (e.g. strategy "S&D Zone Retest"). Matching on
+ * `signatureKey()` alone silently failed in exactly that case. The market features
+ * (pair, direction, price-action pattern, trend) are what "this setup" means.
+ */
+export function strategyAgnosticKey(sig: SetupSignature): string {
+  return [sig.pair.toUpperCase(), sig.direction, sig.paPattern, sig.trend].join('|');
+}
+
+/** The market-context features a "same setup" comparison is based on. */
+export interface SignatureFeatures {
+  strategy?: string;
+  pair?: string;
+  direction?: string;
+  paPattern?: string;
+  trend?: string;
+}
+
+/**
+ * Do two signatures describe the SAME setup?
+ *
+ * Direction and pair must agree (when both sides record them) AND at least two of the
+ * three MARKET features (price-action pattern, trend, volume regime) must agree.
+ *
+ * The strategy label is deliberately NOT compared: a rule created from a hand-opened
+ * trade carries `strategy: 'manual'`, and requiring it to equal the engine's strategy
+ * ("S&D Zone Retest") is exactly why such rules never fired. The strategy is still used
+ * by stricter callers via `signatureKey()`.
+ */
+export function signaturesResemble(a: SignatureFeatures | null | undefined, b: SignatureFeatures | null | undefined): boolean {
+  if (!a || !b) return false;
+
+  const eq = (x?: string, y?: string) =>
+    !!x && !!y && String(x).trim().toUpperCase() === String(y).trim().toUpperCase();
+
+  if (a.direction && b.direction && !eq(a.direction, b.direction)) return false;
+  if (a.pair && b.pair && !eq(a.pair, b.pair)) return false;
+
+  let agreed = 0;
+  if (eq(a.paPattern, b.paPattern)) agreed += 1;
+  if (eq(a.trend, b.trend)) agreed += 1;
+  const av = Number((a as any).volumeRatio);
+  const bv = Number((b as any).volumeRatio);
+  if (Number.isFinite(av) && Number.isFinite(bv) && Math.abs(av - bv) <= 0.5) agreed += 1;
+
+  return agreed >= 2;
+}
+
+/** The compact slice of a signature stored on a rule (keeps the JSON small). */
+export function compactSignature(sig: SetupSignature | null | undefined): SignatureFeatures | null {
+  if (!sig || !sig.paPattern) return null;
+  const out: SignatureFeatures = {};
+  if (sig.strategy) out.strategy = sig.strategy;
+  if (sig.pair) out.pair = sig.pair;
+  if (sig.direction) out.direction = sig.direction;
+  if (sig.paPattern) out.paPattern = sig.paPattern;
+  if (sig.trend) out.trend = sig.trend;
+  return out;
+}
+
 /** Detect a price-action pattern on the final candle(s). */
 export function detectPattern(ctx: SignatureCandle[]): string {
   if (ctx.length === 0) return 'none';

@@ -15,7 +15,15 @@
  * their own trades.
  */
 
-import { SetupSignature, signatureKey } from './setup-signature';
+import {
+  SetupSignature,
+  SignatureFeatures,
+  detectPattern,
+  trendOf,
+  signatureKey,
+  strategyAgnosticKey,
+  compactSignature,
+} from './setup-signature';
 
 /** Which dimension a rule constrains. */
 export type RuleScope = 'setup' | 'pair' | 'pair_direction' | 'strategy' | 'session';
@@ -28,16 +36,58 @@ export type RuleSeverity = 'warning' | 'block';
 
 export interface TradeRuleCondition {
   scope: RuleScope;
-  /** For scope 'setup': the exact signature key. */
+  /** For scope 'setup': the exact signature key (includes the strategy label). */
   key?: string;
-  /** For scope 'setup': the full signature (so the fuzzy matcher can compare). */
-  signature?: SetupSignature;
+  /**
+   * For scope 'setup': the strategy-AGNOSTIC key (`pair|direction|paPattern|trend`).
+   *
+   * A rule created from a manually opened trade has no engine strategy, and a rule
+   * created from an engine trade must still bind a setup later opened under a
+   * different strategy. Matching on `key` alone silently failed in both cases.
+   */
+  agnosticKey?: string;
+  /** Full (trimmed) signature, so the matcher can compare market features. */
+  signature?: SignatureFeatures;
   /** For pair-scoped rules (normalised, e.g. "XAU/USD" or "GOLD"). */
   pair?: string;
   direction?: 'BUY' | 'SELL';
   strategy?: string;
   /** Session ids from services/trading-sessions.ts (e.g. 'asia'). */
   sessions?: string[];
+}
+
+/** Human label for a price-action pattern code (used in rule descriptions). */
+const PATTERN_LABELS: Record<string, string> = {
+  pin_lower: 'a lower-wick rejection (pin) bar',
+  pin_upper: 'an upper-wick rejection (pin) bar',
+  engulf_bull: 'a bullish engulfing bar',
+  engulf_bear: 'a bearish engulfing bar',
+  inside_bar: 'an inside bar',
+  strong_close_bull: 'a bullish bar closing on its high',
+  strong_close_bear: 'a bearish bar closing on its low',
+  body_bull: 'a bullish candle',
+  body_bear: 'a bearish candle',
+  doji: 'a doji',
+  none: 'no clear price-action candle',
+};
+
+/** Short label for a signature's entry-candle pattern. */
+export function describePattern(paPattern?: string): string {
+  if (!paPattern) return '';
+  return PATTERN_LABELS[paPattern] || paPattern.replace(/_/g, ' ');
+}
+
+/**
+ * Read the setup signature off a trade, if it has one.
+ *
+ * Shared by the rule builder and the per-trade chat so both agree on what "this
+ * setup" means.
+ */
+export function signatureOfTrade(trade: any): SetupSignature | null {
+  const snapshot = trade?.setup_snapshot || null;
+  return snapshot && snapshot.signature && snapshot.signature.paPattern
+    ? (snapshot.signature as SetupSignature)
+    : null;
 }
 
 /** Human-readable label for a scope, used in titles and the UI. */
@@ -70,10 +120,7 @@ export function buildRuleFromTrade(
   scope: RuleScope = 'setup'
 ): { title: string; description: string; condition: TradeRuleCondition } | null {
   const snapshot = trade?.setup_snapshot || null;
-  const sig: SetupSignature | null =
-    snapshot && snapshot.signature && snapshot.signature.paPattern
-      ? (snapshot.signature as SetupSignature)
-      : null;
+  const sig: SetupSignature | null = signatureOfTrade(trade);
 
   const pair = sig?.pair || snapshot?.pair || trade?.instrument_name || null;
   const direction = (sig?.direction || snapshot?.direction || trade?.direction) as
@@ -84,16 +131,49 @@ export function buildRuleFromTrade(
 
   switch (scope) {
     case 'setup': {
-      // Requires a signature: without one there is nothing deterministic to match,
-      // and a rule that can never fire is worse than no rule.
-      if (!sig) return null;
-      const key = signatureKey(sig);
+      if (sig) {
+        const compact = compactSignature(sig)!;
+        return {
+          title: `Never take this setup again — ${sig.direction} ${sig.paPattern} (${sig.trend}) @ ${sig.pair}`,
+          description:
+            `Created from trade #${trade?.id ?? '?'} (${sig.pair} ${sig.direction}, ` +
+            `${sig.timeframe}). Blocks future entries with the same setup signature.`,
+          condition: {
+            scope: 'setup',
+            key: signatureKey(sig),
+            agnosticKey: strategyAgnosticKey(sig),
+            signature: compact,
+          },
+        };
+      }
+
+      // No signature: fall back to the market context THIS trade recorded.
+      const ctx = contextOfTrade(trade);
+      if (!ctx) return null;
+
+      const patternText = describePattern(ctx.paPattern) || 'the same candle context';
       return {
-        title: `Never take this setup again — ${sig.direction} ${sig.paPattern} (${sig.trend}) @ ${sig.pair}`,
+        title: `Never take this setup again — ${ctx.direction} ${ctx.paPattern || 'setup'} @ ${ctx.pair}`,
         description:
-          `Created from trade #${trade?.id ?? '?'} (${sig.pair} ${sig.direction}, ` +
-          `${sig.timeframe}). Blocks entries with the identical setup signature.`,
-        condition: { scope: 'setup', key, signature: sig },
+          `Created from trade #${trade?.id ?? '?'} (${ctx.pair} ${ctx.direction}). ` +
+          `Blocks future ${ctx.direction} entries on ${ctx.pair} whose entry candle is ` +
+          `${patternText}${ctx.trend ? ` in a ${ctx.trend} trend` : ''} — the context of that trade.`,
+        condition: {
+          scope: 'setup',
+          agnosticKey: [
+            ctx.pair.toUpperCase(),
+            ctx.direction,
+            ctx.paPattern || '',
+            ctx.trend || '',
+          ].join('|'),
+          signature: {
+            ...(strategy ? { strategy } : {}),
+            pair: ctx.pair,
+            direction: ctx.direction,
+            ...(ctx.paPattern ? { paPattern: ctx.paPattern } : {}),
+            ...(ctx.trend ? { trend: ctx.trend } : {}),
+          },
+        } as TradeRuleCondition,
       };
     }
     case 'pair_direction': {
@@ -123,6 +203,77 @@ export function buildRuleFromTrade(
     default:
       return null;
   }
+}
+
+/**
+ * The trade's own market context, read from the snapshot's recorded entry candles.
+ *
+ * Used when no signature was recorded (every hand-opened trade): the entry-candle
+ * pattern and the coarse trend are derived from the SAME entry window the review AI
+ * sees, so a rule can still say "not this context again".
+ */
+export function contextOfTrade(
+  trade: any
+): { pair: string; direction: 'BUY' | 'SELL'; paPattern?: string; trend?: string } | null {
+  const snapshot = trade?.setup_snapshot || null;
+  const pair = snapshot?.pair || trade?.instrument_name || null;
+  const rawDirection = String(snapshot?.direction || trade?.direction || '').toUpperCase();
+  const direction = rawDirection === 'SELL' ? 'SELL' : rawDirection === 'BUY' ? 'BUY' : null;
+  if (!pair || !direction) return null;
+
+  const bars = Array.isArray(snapshot?.entryCandles?.bars) ? snapshot.entryCandles.bars : [];
+  const candles = bars
+    .map((b: any) => ({
+      open: Number(b?.o ?? b?.open),
+      high: Number(b?.h ?? b?.high),
+      low: Number(b?.l ?? b?.low),
+      close: Number(b?.c ?? b?.close),
+      volume: Number(b?.v ?? b?.volume) || 0,
+    }))
+    .filter((c: any) => [c.open, c.high, c.low, c.close].every(Number.isFinite));
+
+  if (candles.length === 0) return { pair, direction };
+
+  return { pair, direction, paPattern: detectPattern(candles), trend: trendOf(candles) };
+}
+
+/**
+ * Is a rule equivalent to `built` already active for this user?
+ *
+ * Compared on the rule's own identity (scope + the key/condition it matches), not on
+ * the title: the same rule re-generated for another trade of the same setup must read
+ * as "already active" instead of being offered again. Falls back to the title for
+ * rows whose condition shape is unknown.
+ */
+export function isRuleActive(
+  rules: any[],
+  built: { title: string; condition: TradeRuleCondition }
+): boolean {
+  const target = built.condition;
+  return (rules || []).some((r: any) => {
+    if (!r || r.enabled === false || r.status === 'rejected') return false;
+    const c: any = r.conditions || {};
+    if (!c.scope || c.scope !== target.scope) return false;
+
+    if (target.scope === 'setup') {
+      const pairs: Array<[string[], string[]]> = [
+        [c.key ? [c.key] : [], target.key ? [target.key] : []],
+        [c.agnosticKey ? [c.agnosticKey] : [], target.agnosticKey ? [target.agnosticKey] : []],
+      ];
+      // Same setup when they share their exact key OR their strategy-agnostic key.
+      if (pairs.some(([a, b]) => a.length > 0 && b.length > 0 && a[0] === b[0])) return true;
+      return r.title === built.title;
+    }
+    if (target.scope === 'pair') return normalisePair(c.pair) === normalisePair(target.pair || '');
+    if (target.scope === 'pair_direction') {
+      return (
+        normalisePair(c.pair) === normalisePair(target.pair || '') &&
+        c.direction === target.direction
+      );
+    }
+    if (target.scope === 'strategy') return c.strategy === target.strategy;
+    return r.title === built.title;
+  });
 }
 
 /**
@@ -156,7 +307,12 @@ export async function createRuleFromTrade(
   strapi: any,
   userId: number,
   trade: any,
-  opts: { scope?: RuleScope; severity?: RuleSeverity } = {}
+  opts: {
+    scope?: RuleScope;
+    severity?: RuleSeverity;
+    /** Where the rule came from ('trade_detail' | 'trade_chat'), for provenance. */
+    createdFrom?: string;
+  } = {}
 ): Promise<{ ok: boolean; reason?: string; pattern?: any }> {
   const scope = opts.scope || 'setup';
   const severity: RuleSeverity = opts.severity || 'block';
@@ -167,14 +323,29 @@ export async function createRuleFromTrade(
       ok: false,
       reason:
         scope === 'setup'
-          ? 'This trade has no recorded setup signature, so a setup rule cannot be created for it. ' +
-            'Rules apply to trades opened after signature capture was deployed.'
+          ? 'This trade has no recorded setup context (pair, direction or entry candles), so a setup rule ' +
+            'cannot be created for it. A pair rule ("never trade X") is always possible.'
           : `Could not build a "${scope}" rule from this trade (missing data).`,
     };
   }
 
   try {
     const svc = strapi.service('api::learned-pattern.learned-pattern');
+
+    // A WIDER or narrower rule on the same trade changes its title. Without removing
+    // the previous one, switching a trade from "this context" to "this whole pair"
+    // would leave BOTH rules active and over-restrict the account.
+    try {
+      const sameTrade = (await svc.listPatterns(userId, { patternType: 'trade_rule' })).filter(
+        (r: any) => r?.meta?.tradeId != null && r.meta.tradeId === (trade?.id ?? null)
+      );
+      for (const stale of sameTrade) {
+        if (stale?.title !== built.title) await svc.deletePattern(stale.id);
+      }
+    } catch {
+      /* non-critical — the new rule is still created below */
+    }
+
     const pattern = await svc.upsertPattern(userId, {
       pattern_type: 'trade_rule',
       title: built.title,
@@ -184,11 +355,15 @@ export async function createRuleFromTrade(
       meta: {
         tradeId: trade?.id ?? null,
         tradeExternalId: trade?.external_id ?? null,
-        createdFrom: 'trade_detail',
+        createdFrom: opts.createdFrom || 'trade_detail',
         scope,
+        setup: (built.condition as TradeRuleCondition).signature || null,
       },
       source: 'user_feedback',
       severity,
+      // Re-creating a rule must turn it back ON: `upsertPattern()` reuses an existing
+      // row for the same title, and a rule the user had disabled would otherwise stay
+      // silently inactive right after they asked for it again.
       enabled: true,
       actor: 'user',
       status: 'approved',

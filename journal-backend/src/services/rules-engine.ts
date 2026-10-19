@@ -11,7 +11,7 @@
  * disrupted by a rules failure.
  */
 
-import { SetupSignature, signatureKey } from './setup-signature';
+import { SetupSignature, signatureKey, strategyAgnosticKey, compactSignature, signaturesResemble } from './setup-signature';
 import { normalisePair, TradeRuleCondition, RuleScope } from './trade-rules';
 import { getTradingSession, isTimeInSession } from './trading-sessions';
 
@@ -123,10 +123,38 @@ function scopeWeight(scope: RuleScope | undefined): number {
 function matchRule(condition: TradeRuleCondition, candidate: LiveCandidate): string | null {
   switch (condition.scope) {
     case 'setup': {
-      if (!condition.key) return null;
+      // A setup rule can be matched two ways:
+      //   1. `key`            — the exact signature key (includes the strategy label);
+      //   2. `agnosticKey`    — pair|direction|paPattern|trend, ignoring the strategy.
+      // The second form is what makes rules created from MANUALLY opened trades (no
+      // engine strategy) actually fire, and what binds a setup opened later under a
+      // different strategy label. Both are then confirmed by comparing the recorded
+      // feature set against the live signature, so a rule only stops what it describes.
+      const hasKeys = !!condition.key || !!condition.agnosticKey;
+      if (!hasKeys) return null;
+
       const sig = candidate.signature;
-      if (!sig) return null; // cannot compare without a live signature
-      if (signatureKey(sig) !== condition.key) return null;
+      if (!sig) {
+        // Session/pair rules need no signature; a setup rule cannot be evaluated
+        // without one. Never block blind.
+        return null;
+      }
+
+      const liveKey = signatureKey(sig);
+      const liveAgnostic = strategyAgnosticKey(sig);
+
+      const exactHit = !!condition.key && condition.key === liveKey;
+      const agnosticHit = !!condition.agnosticKey && condition.agnosticKey === liveAgnostic;
+      if (!exactHit && !agnosticHit) return null;
+
+      // The agnostic path alone must also resemble what the rule recorded, so a rule
+      // built from "BUY pin_lower in a neutral trend" does not stop an unrelated BUY
+      // that merely shares the pair and direction.
+      if (!exactHit) {
+        const recorded = condition.signature;
+        if (recorded && !signaturesResemble(recorded, compactSignature(sig))) return null;
+      }
+
       return `this exact setup is on your "never take again" list`;
     }
 

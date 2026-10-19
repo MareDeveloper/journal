@@ -1,6 +1,7 @@
 import { encrypt } from '../../../utils/encryption';
 import { isNewsProviderConfigured } from '../../../services/news-filter';
-import { TRADING_SESSIONS, sessionLocalWindow, isInAnyInactiveSession, getTradingSession } from '../../../services/trading-sessions';
+import { TRADING_SESSIONS, sessionLocalWindow, isInAnyInactiveSession, getTradingSession, sessionsBlockedByStyle, sessionsActiveNow } from '../../../services/trading-sessions';
+import { getStyleProfile, isWithinStyleSessions } from '../../../services/style-profile';
 
 /**
  * Normalize an incoming `news_guard_events` value (array | JSON-encoded array |
@@ -51,23 +52,38 @@ function normalizeTimeZone(raw: any): string | null {
 function resolveCurrentlyGatedStrategies(
   dbUser: any,
   timeZone: string | null
-): Array<{ strategyId: string; strategyName: string; sessionNames: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null }> {
-  const out: Array<{ strategyId: string; strategyName: string; sessionNames: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null }> = [];
+): Array<{
+  strategyId: string;
+  strategyName: string;
+  sessionNames: string;
+  resumeAt: string;
+  resumeAtUtc: string;
+  timeZone: string | null;
+  /** 'inactive' = user unticked the session; 'style_window' = the STYLE trades only certain sessions. */
+  cause: 'inactive' | 'style_window';
+  /** Sessions this strategy trades (empty = no style window). */
+  allowedSessions: string[];
+}> {
+  type Gate = ReturnType<typeof resolveCurrentlyGatedStrategies>[number];
+  const out: Gate[] = [];
   try {
     const strategies = dbUser?.trading_plan?.strategies;
     if (!Array.isArray(strategies)) return out;
     const now = new Date();
-    for (const s of strategies) {
-      if (!s || s.active === false) continue;
-      const ids = Array.isArray(s.inactiveSessions)
-        ? s.inactiveSessions.filter((x: any) => typeof x === 'string' && getTradingSession(x.trim().toLowerCase()))
-        : [];
-      if (ids.length === 0) continue;
-      if (!isInAnyInactiveSession(ids.map((x: string) => x.trim().toLowerCase()), now, timeZone)) continue;
 
-      const names = ids.map((id: string) => getTradingSession(id)?.label || id).join(', ');
-      const w = sessionLocalWindow(ids[0], timeZone);
-      const utcWin = getTradingSession(ids[0]);
+    const push = (
+      s: any,
+      cause: 'inactive' | 'style_window',
+      blockedIds: string[],
+      allowedSessions: string[]
+    ) => {
+      // Name/list only the session actually running now (never one that ended).
+      const activeNow = sessionsActiveNow(blockedIds, now);
+      const shown = activeNow.length > 0 ? activeNow : blockedIds;
+      if (shown.length === 0) return;
+      const names = shown.map((id) => getTradingSession(id)?.label || id).join(', ');
+      const w = sessionLocalWindow(shown[0], timeZone);
+      const utcWin = getTradingSession(shown[0]);
       out.push({
         strategyId: typeof s.id === 'string' ? s.id : '',
         strategyName: s.title || 'Strategy',
@@ -75,7 +91,33 @@ function resolveCurrentlyGatedStrategies(
         resumeAt: w?.toLabel || '',
         resumeAtUtc: utcWin?.toLabel || '',
         timeZone,
+        cause,
+        allowedSessions,
       });
+    };
+
+    for (const s of strategies) {
+      if (!s || s.active === false) continue;
+
+      // 1) Style window (scalping → London + NY only). The engine pauses these too, but
+      //    the pause must be VISIBLE: it used to be a silent skip with no banner.
+      const allowed = getStyleProfile(s.style).sessions;
+      if (allowed.length > 0 && !isWithinStyleSessions(s.style, now)) {
+        const blocked = sessionsBlockedByStyle(allowed);
+        if (!isInAnyInactiveSession(blocked, now, timeZone)) {
+          // `blocked` is exactly what pauses it; isInAnyInactiveSession guards clock skew.
+          push(s, 'style_window', blocked, allowed);
+        }
+        continue; // style already explains the pause — don't double-report
+      }
+
+      // 2) Sessions the user ticked OFF on this strategy.
+      const ids = Array.isArray(s.inactiveSessions)
+        ? s.inactiveSessions.filter((x: any) => typeof x === 'string' && getTradingSession(x.trim().toLowerCase()))
+        : [];
+      if (ids.length === 0) continue;
+      if (!isInAnyInactiveSession(ids.map((x: string) => x.trim().toLowerCase()), now, timeZone)) continue;
+      push(s, 'inactive', ids.map((x: string) => x.trim().toLowerCase()), allowed);
     }
   } catch {
     // best-effort
