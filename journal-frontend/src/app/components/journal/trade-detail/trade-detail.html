@@ -135,15 +135,34 @@
 
               <div *ngIf="aiReviewResult && !analyzing" class="ai-review-result">{{ aiReviewResult }}</div>
 
-              <!-- Trade rule: "don't approve this setup again" (enforced at entry) -->
+              <!--
+                Trade rule: "don't take this again" (enforced at entry).
+                Offered for EVERY closed trade: the context rule uses the trade's own
+                signature when the engine recorded one, otherwise its pair + direction +
+                entry-candle context. The pair option widens the rule.
+              -->
               <div class="rule-create" *ngIf="canCreateSetupRule">
-                  <button class="rule-create-btn" (click)="createRuleFromThisTrade()" [disabled]="ruleSaving">
-                      <i class="fa-solid fa-ban"></i>
-                      <span *ngIf="!ruleSaving">Don't approve this setup again</span>
-                      <span *ngIf="ruleSaving">Creating rule…</span>
-                  </button>
+                  <div class="rule-create-row">
+                      <button class="rule-create-btn" (click)="createRuleFromThisTrade('setup')" [disabled]="ruleSaving">
+                          <i class="fa-solid fa-ban"></i>
+                          <span *ngIf="!ruleSaving">Don't take this setup again</span>
+                          <span *ngIf="ruleSaving">Saving rule…</span>
+                      </button>
+                      <button class="rule-create-btn secondary" (click)="createRuleFromThisTrade('pair_direction')" [disabled]="ruleSaving">
+                          <i class="fa-solid fa-arrows-left-right-to-line"></i>
+                          <span>Never {{ tradeDirectionLabel || 'trade' }} {{ tradePairLabel }}</span>
+                      </button>
+                      <button class="rule-create-btn secondary" (click)="createRuleFromThisTrade('pair')" [disabled]="ruleSaving">
+                          <i class="fa-solid fa-shield-halved"></i>
+                          <span>Never trade {{ tradePairLabel }}</span>
+                      </button>
+                  </div>
                   <p class="rule-hint">
-                      Blocks future entries with this same setup. You can turn it off on the Discipline page.
+                      Blocks future entries that match this trade. The pair option blocks every entry on that
+                      instrument. Rules affect future entries only — you can turn them off on the Discipline page.
+                  </p>
+                  <p class="rule-state" *ngIf="ruleExists">
+                      <i class="fa-solid fa-circle-check"></i> An active rule already covers this trade.
                   </p>
                   <p class="rule-msg" [class.error]="ruleMessageIsError" *ngIf="ruleMessage">{{ ruleMessage }}</p>
               </div>
@@ -173,6 +192,71 @@
                       {{ chatError }}
                   </div>
 
+                  <!--
+                    The rule the AI just agreed to ("don't do this again").
+                    Nothing is saved until the user clicks Activate — then the rule is
+                    enforced on future entries and listed on the Discipline page.
+                  -->
+                  <div class="chat-rule-card" *ngIf="chatRule" [class.activated]="chatRuleActivated">
+                      <div class="chat-rule-head">
+                          <i class="fa-solid" [class.fa-shield-halved]="!chatRuleActivated" [class.fa-circle-check]="chatRuleActivated"></i>
+                          <span>{{ chatRuleActivated ? 'Rule active' : 'Turn this into a rule' }}</span>
+                      </div>
+
+                      <ng-container *ngIf="!chatRule.unavailable; else unavailableRule">
+                          <p class="chat-rule-title">{{ chatRule.title }}</p>
+                          <p class="chat-rule-desc">{{ chatRule.description }}</p>
+
+                          <div class="chat-rule-scopes" *ngIf="!chatRuleActivated">
+                              <button class="scope-pill" [class.active]="chatRuleScope === 'setup'"
+                                      [class.covered]="chatRuleExistingScopes.includes('setup')"
+                                      (click)="setChatRuleScope('setup')" [disabled]="chatRuleSaving">
+                                  This setup
+                              </button>
+                              <button class="scope-pill" [class.active]="chatRuleScope === 'pair_direction'"
+                                      [class.covered]="chatRuleExistingScopes.includes('pair_direction')"
+                                      (click)="setChatRuleScope('pair_direction')" [disabled]="chatRuleSaving">
+                                  {{ tradeDirectionLabel }} {{ tradePairLabel }} only
+                              </button>
+                              <button class="scope-pill" [class.active]="chatRuleScope === 'pair'"
+                                      [class.covered]="chatRuleExistingScopes.includes('pair')"
+                                      (click)="setChatRuleScope('pair')" [disabled]="chatRuleSaving">
+                                  All {{ tradePairLabel }}
+                              </button>
+                          </div>
+
+                          <div class="chat-rule-actions">
+                              <button class="chat-rule-activate"
+                                      *ngIf="!chatRuleActivated"
+                                      (click)="activateChatRule()"
+                                      [disabled]="chatRuleSaving || chatRuleScopeCovered">
+                                  <i class="fa-solid fa-bolt"></i>
+                                  <span *ngIf="!chatRuleSaving">Activate rule</span>
+                                  <span *ngIf="chatRuleSaving">Activating…</span>
+                              </button>
+                              <span class="chat-rule-exists" *ngIf="chatRuleScopeCovered && !chatRuleActivated">
+                                  <i class="fa-solid fa-circle-info"></i> A rule covering this is already active.
+                              </span>
+                              <button class="chat-rule-dismiss" *ngIf="!chatRuleActivated" (click)="dismissChatRule()" [disabled]="chatRuleSaving">
+                                  Dismiss
+                              </button>
+                          </div>
+
+                          <p class="chat-rule-note" *ngIf="!chatRuleActivated && !chatRuleScopeCovered">
+                              Enforced on future entries. Manage it on the Discipline page.
+                          </p>
+                          <p class="chat-rule-msg" *ngIf="chatRuleActivated">
+                              Saved and listed under Trading Rules on the Discipline page.
+                          </p>
+                      </ng-container>
+
+                      <ng-template #unavailableRule>
+                          <p class="chat-rule-msg error">{{ chatRule.unavailableReason }}</p>
+                      </ng-template>
+
+                      <p class="chat-rule-msg error" *ngIf="chatRuleError">{{ chatRuleError }}</p>
+                  </div>
+
                   <div class="chat-input-row">
                       <textarea
                           class="chat-input"
@@ -180,12 +264,14 @@
                           (keydown)="onChatKeydown($event)"
                           [disabled]="chatSending"
                           rows="2"
-                          placeholder="Ask a question about this trade… (Enter to send, Shift+Enter for a new line)"></textarea>
+                          [placeholder]="chatLooksLikeRule
+                              ? 'This reads like a rule — send it and you can activate it with one click.'
+                              : 'Ask a question about this trade, or say what should not be repeated… (Enter to send, Shift+Enter for a new line)'"></textarea>
                       <button
                           class="chat-send"
                           (click)="sendChatMessage()"
                           [disabled]="chatSending || !chatInput.trim()">
-                          <span *ngIf="!chatSending">Send</span>
+                          <span *ngIf="!chatSending">{{ chatLooksLikeRule ? 'Send to AI' : 'Send' }}</span>
                           <span *ngIf="chatSending" class="chat-sending">
                               <span class="spinner-sm"></span>
                           </span>
@@ -202,6 +288,19 @@
           <div class="sidebar-section">
               <h2 class="section-title">Trade Details</h2>
               <div class="details-grid">
+                  <!-- WHO opened this trade: the bot (an engine) or the trader by hand. -->
+                  <div class="detail-row" *ngIf="provenanceLabel">
+                      <span class="label">Opened by</span>
+                      <span class="value provenance-badge"
+                            [class.engine]="provenance === 'engine'"
+                            [class.manual]="provenance === 'manual'">
+                          <i class="fa-solid"
+                             [class.fa-robot]="provenance === 'engine'"
+                             [class.fa-user]="provenance === 'manual'"
+                             [class.fa-circle-question]="!provenance"></i>
+                          {{ provenanceLabel }}
+                      </span>
+                  </div>
                   <div class="detail-row">
                       <span class="label">Entry Time</span>
                       <span class="value">{{ tradeService.getTradeData(tradeData, 'entry_time') | date:'EEEE, dd.MMM HH:mm' }}</span>
@@ -233,6 +332,13 @@
                   <div class="detail-row">
                       <span class="label">Direction</span>
                       <span class="value">{{ tradeService.getTradeData(tradeData, 'direction') | titleize }}</span>
+                  </div>
+                  <div class="detail-row" *ngIf="autoExitLabel as exitLabel">
+                      <span class="label">Closed by system</span>
+                      <span class="value close-exit-badge" [class.profit]="autoExitKind === 'first_target_full'" [class.timestop]="autoExitKind === 'time_stop'">
+                          <i class="fa-solid" [class.fa-bullseye]="autoExitKind === 'first_target_full'" [class.fa-clock]="autoExitKind === 'time_stop'"></i>
+                          {{ exitLabel }}
+                      </span>
                   </div>
                   <div class="detail-row">
                       <span class="label">Close reason</span>

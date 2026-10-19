@@ -4,13 +4,39 @@ import { RouterModule, ActivatedRoute } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { TradeService } from '../../../core/services/trade.service';
 import { AgentService } from '../../../core/services/agent.service';
-import { TradeRulesService } from '../../../core/services/trade-rules.service';
 import { Navbar } from '../../navbar/navbar';
 import { Trade } from '../../../core/models/trade.model';
+import { TradeChatMessage, ChatRuleSuggestion, ChatRuleScope } from '../../../core/models/trade.model';
 import { TitleizePipe } from '../../../core/pipes/titleize.pipe';
 import { BehaviorSubject, Subject, of } from 'rxjs';
 import { switchMap, catchError, tap, takeUntil } from 'rxjs/operators';
 import { environment } from '../../../../environments/environment';
+
+/**
+ * Does this message read like "don't do this again"?
+ *
+ * Client-side HINT only: it labels the send button and clears on send. The backend's
+ * `detectRuleIntent()` is authoritative — it parses the same wording (latin + cyrillic)
+ * and decides whether the "Activate rule" card is offered, so a mismatch here can never
+ * create or hide a rule on its own.
+ */
+function looksLikeRuleInstruction(text: string): boolean {
+  const t = (text || '').trim();
+  if (t.length < 4 || t.endsWith('?')) return false;
+  if (/^\s*(why|what|how|when|where|who|which|should|would|could|can|is|are|was|did|do|does|za[sš]to|šta|sta|kako|kad|kada|gde|gdje|da li|je li|jel|treba li)\b/i.test(t)) {
+    return false;
+  }
+  return (
+    /\b(never|not|don'?t|do not|stop)\b[^.?!]{0,40}\b(tak(e|ing)|trad(e|ing)|enter(ing)?|open(ing)?|repeat(ing)?)\b/i.test(t) ||
+    /\b(never|not|don'?t|do not|stop)\b[^.?!]{0,25}\bagain\b/i.test(t) ||
+    /\b(block|ban|forbid|prevent)\b/i.test(t) ||
+    /\bne(?:moj|mojmo)?\b[^.?!]{0,40}\b(tr|ulaz|otvar|ponavl|uzim)/i.test(t) ||
+    /\bvi[šs]e\b[^.?!]{0,40}\bne\b/i.test(t) ||
+    /\b(zabrani|blokiraj|preveniraj)\b/i.test(t) ||
+    /(?:^|\s)не(?:мој|мојмо)?[\s\S]{0,40}(?:рад|трејд|улаз|отвар|понавл)/i.test(t) ||
+    /(?:^|\s)више[\s\S]{0,40}не(?:\s|$)/i.test(t)
+  );
+}
 
 /**
  * Convert a (possibly) HTML-formatted string into clean PLAIN TEXT.
@@ -82,7 +108,7 @@ export class TradeDetail implements OnInit, OnDestroy {
   // ── Per-trade AI chat ──────────────────────────────────────────────────
   // The thread renders UNDER the review text inside the AI Review section, so the
   // conversation always sits next to the analysis it is about.
-  chatMessages: { role: 'user' | 'assistant'; content: string; at: string }[] = [];
+  chatMessages: TradeChatMessage[] = [];
   chatInput: string = '';
   chatSending: boolean = false;
   chatError: string = '';
@@ -90,11 +116,35 @@ export class TradeDetail implements OnInit, OnDestroy {
   reviewContext: { approvedBy?: string; reviewedBy?: string; model?: string } | null = null;
   approvingThesis: { approvedBy?: string; confidence?: number | null; reasoning?: string | null } | null = null;
   loadingChat: boolean = false;
+  /**
+   * WHO opened this trade — the bot (an engine) or the trader by hand.
+   * Read from the trade's own `setup_snapshot` (source + approvalPath), so it shows
+   * immediately without waiting for the chat thread.
+   */
+  provenance: 'engine' | 'manual' | null = null;
+  provenanceLabel: string | null = null;
+  /**
+   * The rule the AI's last reply was about ("don't do this again") — rendered as an
+   * "Activate rule" card under the thread. Nothing is saved until the user clicks.
+   */
+  chatRule: ChatRuleSuggestion | null = null;
+  /** Scopes already covered by an active rule ("setup" | "pair_direction" | "pair"). */
+  chatRuleExistingScopes: ChatRuleScope[] = [];
+  /** The suggested rule was activated from this page. */
+  chatRuleActivated: boolean = false;
+  chatRuleSaving: boolean = false;
+  chatRuleError: string = '';
+  /** A different (narrower/wider) scope was chosen for the offered rule. */
+  chatRuleOverrideScope: ChatRuleScope | null = null;
 
   // ── Trade Rules ("don't approve this setup again") ─────────────────────
   ruleSaving: boolean = false;
   ruleMessage: string = '';
   ruleMessageIsError: boolean = false;
+  /** Scope used by the row of rule buttons under the review (context / pair). */
+  ruleScope: ChatRuleScope = 'setup';
+  /** This trade already has an active rule (so the buttons read as "already active"). */
+  ruleExists: boolean = false;
 
   preTradeEmotions = [
     "FOMO", "Fear of Loss (Hesitation)", "Calm", "Anxious", 
@@ -113,7 +163,6 @@ export class TradeDetail implements OnInit, OnDestroy {
     private route: ActivatedRoute,
     public tradeService: TradeService,
     private agentService: AgentService,
-    private tradeRulesService: TradeRulesService,
     private cdr: ChangeDetectorRef
   ) {}
 
@@ -480,13 +529,15 @@ export class TradeDetail implements OnInit, OnDestroy {
   // ============================================================
 
   /**
-   * Create a "never take this setup again" rule from THIS trade.
+   * Create a "never take this setup again" rule from THIS trade, with the scope
+   * chosen in the row of buttons (context / whole pair).
    *
-   * Only offered when the trade carries a setup signature — without one the backend
-   * cannot build a matchable rule, so the button is hidden rather than offering an
-   * action that would fail.
+   * Works for EVERY trade: when the engine recorded a setup signature the rule is
+   * exact; a hand-opened trade falls back to its own context (pair + direction +
+   * entry-candle pattern + trend). Previously this was hidden unless a signature
+   * existed, which is why no rule could ever be created from real trades.
    */
-  createRuleFromThisTrade() {
+  createRuleFromThisTrade(scope: ChatRuleScope = this.ruleScope) {
     const id = this.documentId || this.tradeId;
     if (!id || this.ruleSaving) return;
 
@@ -494,32 +545,49 @@ export class TradeDetail implements OnInit, OnDestroy {
     this.ruleMessage = '';
     this.ruleMessageIsError = false;
 
-    this.tradeRulesService
-      .createFromTrade({ tradeId: id, scope: 'setup', severity: 'block' })
-      .subscribe({
-        next: (res) => {
-          this.ruleSaving = false;
-          this.ruleMessageIsError = false;
-          this.ruleMessage =
-            `Rule created: "${res?.data?.title || 'rule'}". ` +
-            `Future entries matching this setup will be blocked. Manage it on the Discipline page.`;
-          this.cdr.detectChanges();
-        },
-        error: (err) => {
-          this.ruleSaving = false;
-          this.ruleMessageIsError = true;
-          const msg =
-            err?.error?.error?.message || err?.error?.message || err?.message || '';
-          this.ruleMessage = msg || 'Could not create the rule. Please try again.';
-          this.cdr.detectChanges();
-        },
-      });
+    this.tradeService.createTradeRule(id, scope, 'block').subscribe({
+      next: (res) => {
+        this.ruleSaving = false;
+        this.ruleMessageIsError = false;
+        this.ruleExists = true;
+        this.ruleScope = scope;
+        this.ruleMessage =
+          `Rule active: "${res?.data?.title || 'rule'}". ` +
+          `Future matching entries will be blocked. Manage it on the Discipline page.`;
+        this.cdr.detectChanges();
+      },
+      error: (err) => {
+        this.ruleSaving = false;
+        this.ruleMessageIsError = true;
+        const msg =
+          err?.error?.error?.message || err?.error?.message || err?.message || '';
+        this.ruleMessage = msg || 'Could not create the rule. Please try again.';
+        this.cdr.detectChanges();
+      },
+    });
   }
 
-  /** True when this trade has enough recorded context for a setup rule. */
+  /** The pair this trade was on (label for the "never trade X" button). */
+  get tradePairLabel(): string {
+    const snap = this.tradeService.getTradeData(this.tradeData, 'setup_snapshot');
+    return snap?.pair || this.instrument_name || 'this pair';
+  }
+
+  /** Direction of the trade (label for the "never BUY X" button). */
+  get tradeDirectionLabel(): string {
+    const snap = this.tradeService.getTradeData(this.tradeData, 'setup_snapshot');
+    const dir = String(snap?.direction || this.tradeService.getTradeData(this.tradeData, 'direction') || '').toUpperCase();
+    return dir || '';
+  }
+
+  /**
+   * True when this trade recorded enough context for a rule. Any trade with a pair
+   * qualifies (at minimum a "never trade this pair" rule); engine trades additionally
+   * support the exact-setup rule.
+   */
   get canCreateSetupRule(): boolean {
     const snap = this.tradeService.getTradeData(this.tradeData, 'setup_snapshot');
-    return !!(snap && typeof snap === 'object' && snap.signature);
+    return !!(snap && typeof snap === 'object' && (snap.pair || snap.signature));
   }
 
 
@@ -532,6 +600,12 @@ export class TradeDetail implements OnInit, OnDestroy {
     const id = this.documentId || this.tradeId;
     if (!id) return;
 
+    // The trade row itself already answers "who opened this?" — derive it first so the
+    // badge is correct even if the chat endpoint is unavailable.
+    this.applyProvenanceFromSnapshot(
+      this.tradeService.getTradeData(this.tradeData, 'setup_snapshot')
+    );
+
     this.loadingChat = true;
     this.tradeService.getTradeChat(id).subscribe({
       next: (res) => {
@@ -539,6 +613,10 @@ export class TradeDetail implements OnInit, OnDestroy {
         this.chatMessages = Array.isArray(data.messages) ? data.messages : [];
         this.approvingThesis = data.approvingThesis || null;
         if (data.reviewContext) this.reviewContext = data.reviewContext;
+        if (data.provenanceLabel) {
+          this.provenance = data.provenance ?? null;
+          this.provenanceLabel = data.provenanceLabel;
+        }
         this.loadingChat = false;
         this.cdr.detectChanges();
         this.scrollChatToBottom();
@@ -549,6 +627,72 @@ export class TradeDetail implements OnInit, OnDestroy {
         this.cdr.detectChanges();
       },
     });
+  }
+
+  /**
+   * Why the SYSTEM closed this trade (time-stop or scalping 1R exit), if it did.
+   *
+   * Read from `close_reason`, which the trade sync fills from the Trade Manager BEFORE
+   * untracking. The broker reports `USER` for any close we sent ourselves, so without
+   * this the UI could not tell a time-stop from a manual close.
+   */
+  get autoExitKind(): 'time_stop' | 'first_target_full' | null {
+    const reason = String(this.tradeService.getTradeData(this.tradeData, 'close_reason') || '').toLowerCase();
+    if (!reason) return null;
+    if (reason.startsWith('time stop')) return 'time_stop';
+    if (reason.startsWith('first target reached')) return 'first_target_full';
+    return null;
+  }
+
+  /** Display label for the system-close badge (null when the trade was not auto-closed). */
+  get autoExitLabel(): string | null {
+    const kind = this.autoExitKind;
+    if (!kind) return null;
+    const raw = String(this.tradeService.getTradeData(this.tradeData, 'close_reason') || '');
+    // Keep the stored text as-is (it is already written for humans).
+    return raw;
+  }
+
+  /**
+   * Derive the "Opened by" badge from the trade's snapshot.
+   *
+   * Mirrors the backend's `summarizeProvenance()`: an engine `source` means the bot
+   * opened it (whichever engine), `approvalPath: 'manual'` means the trader did, and an
+   * unset origin is reported as unknown rather than assumed manual.
+   *
+   * Legacy rows (all `source: 'manual'`, no `approvalPath`) carry NO provenance — they
+   * are left unlabelled instead of being retroactively declared manual or automated.
+   */
+  private applyProvenanceFromSnapshot(snapshot: any) {
+    if (!snapshot || typeof snapshot !== 'object') {
+      this.provenance = null;
+      this.provenanceLabel = null;
+      return;
+    }
+    const source = typeof snapshot.source === 'string' ? snapshot.source : null;
+    if (snapshot.approvalPath === 'unknown') {
+      this.provenance = null;
+      this.provenanceLabel = 'Unknown origin (could not be established)';
+      return;
+    }
+    if (source && source !== 'manual') {
+      const engine =
+        source === 'price-engine' ? 'Price Engine'
+          : source === 'auto-trader' ? 'Auto-Trader'
+            : source === 'ai-monitor' ? 'AI Monitor'
+              : source;
+      this.provenance = 'engine';
+      this.provenanceLabel = `${engine} — automated`;
+      return;
+    }
+    if (snapshot.approvalPath === 'manual') {
+      this.provenance = 'manual';
+      this.provenanceLabel = 'Manual (opened by the trader)';
+      return;
+    }
+    // No recorded origin (legacy trade) — say nothing rather than guess.
+    this.provenance = null;
+    this.provenanceLabel = null;
   }
 
   /** Send the typed message and append the reply. */
@@ -565,6 +709,12 @@ export class TradeDetail implements OnInit, OnDestroy {
     this.chatError = '';
     this.chatSending = true;
     this.chatInput = '';
+    // A new turn replaces the previous offer.
+    this.chatRule = null;
+    this.chatRuleExistingScopes = [];
+    this.chatRuleActivated = false;
+    this.chatRuleError = '';
+    this.chatRuleOverrideScope = null;
 
     // Optimistically show the user's message so the send feels instant.
     this.chatMessages = [
@@ -581,6 +731,13 @@ export class TradeDetail implements OnInit, OnDestroy {
         this.chatMessages = Array.isArray(data.messages) ? data.messages : this.chatMessages;
         this.chatSending = false;
         if (data.error) this.chatError = data.error;
+
+        // The AI (or the intent detector) turned this turn into a "don't do this
+        // again" instruction → offer the one-click "Activate rule" card.
+        this.chatRule = data.suggestedRule || null;
+        this.chatRuleExistingScopes = Array.isArray(data.ruleExistingScopes) ? data.ruleExistingScopes : [];
+        if (this.chatRuleExistingScopes.length > 0) this.ruleExists = true;
+
         this.persistChatLocally();
         this.cdr.detectChanges();
         this.scrollChatToBottom();
@@ -594,6 +751,78 @@ export class TradeDetail implements OnInit, OnDestroy {
         this.cdr.detectChanges();
       },
     });
+  }
+
+  /** True while the typed message reads like "don't do this again" (send-button hint). */
+  get chatLooksLikeRule(): boolean {
+    return looksLikeRuleInstruction(this.chatInput);
+  }
+
+  // ── "Activate rule" (the card offered by the chat) ─────────────────────
+
+  /** Scope the offered rule will use (the suggestion's own, unless the user changed it). */
+  get chatRuleScope(): ChatRuleScope {
+    return this.chatRuleOverrideScope || this.chatRule?.scope || 'setup';
+  }
+
+  /** True when an active rule already covers the CURRENTLY chosen scope. */
+  get chatRuleScopeCovered(): boolean {
+    return this.chatRuleExistingScopes.includes(this.chatRuleScope);
+  }
+
+  /** Save the offered rule for the selected scope — this is what the user's click does. */
+  activateChatRule() {
+    if (this.chatRuleSaving || this.chatRuleActivated) return;
+    if (this.chatRuleScopeCovered) return; // already enforced for this scope
+
+    const id = this.documentId || this.tradeId;
+    if (!id) {
+      this.chatRuleError = 'Cannot save the rule: this trade has no id yet.';
+      return;
+    }
+
+    this.chatRuleSaving = true;
+    this.chatRuleError = '';
+
+    const scope = this.chatRuleScope;
+    this.tradeService
+      .createTradeRule(id, scope, this.chatRule?.severity || 'block')
+      .subscribe({
+        next: (res) => {
+          this.chatRuleSaving = false;
+          this.chatRuleActivated = true;
+          this.ruleExists = true;
+          this.ruleScope = scope;
+          if (!this.chatRuleExistingScopes.includes(scope)) this.chatRuleExistingScopes = [...this.chatRuleExistingScopes, scope];
+          this.ruleMessage = `Rule active: "${res?.data?.title || this.chatRule?.title || 'rule'}". ` +
+            `It now blocks matching future entries and is listed on the Discipline page.`;
+          this.ruleMessageIsError = false;
+          this.cdr.detectChanges();
+        },
+        error: (err) => {
+          this.chatRuleSaving = false;
+          this.chatRuleError =
+            err?.error?.error?.message ||
+            err?.error?.message ||
+            'Could not activate the rule. Please try again.';
+          this.cdr.detectChanges();
+        },
+      });
+  }
+
+  /** Change which dimension the offered rule covers (context → pair, etc.). */
+  setChatRuleScope(scope: ChatRuleScope) {
+    if (this.chatRuleSaving || this.chatRuleActivated) return;
+    this.chatRuleOverrideScope = scope;
+    this.cdr.detectChanges();
+  }
+
+  /** Hide the offer without saving anything. */
+  dismissChatRule() {
+    if (this.chatRuleSaving) return;
+    this.chatRule = null;
+    this.chatRuleError = '';
+    this.cdr.detectChanges();
   }
 
   /** Enter sends; Shift+Enter inserts a newline. */

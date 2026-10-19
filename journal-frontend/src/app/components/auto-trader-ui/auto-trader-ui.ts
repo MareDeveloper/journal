@@ -9,6 +9,7 @@ import { AgentService, MarketSnapshot, ChatMessage } from '../../core/services/a
 import { AiTraderService, AccountInfo, OpenPosition } from '../../core/services/ai-trader.service';
 import { TradeService } from '../../core/services/trade.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
+import { TradingPlanService } from '../../core/services/trading-plan.service';
 import { SocketService, PriceEngineLogEvent, AiReasoningEvent, ThinkingStep } from '../../core/services/socket.service';
 import { Subscription, timer } from 'rxjs';
 import { retryWhen, mergeMap } from 'rxjs/operators';
@@ -94,7 +95,9 @@ export class AutoTraderUi implements OnInit, OnDestroy {
   engineLogsCollapsed: boolean = false;
 
   /** Active "paused by trading session" banner (red). null = not paused. */
-  sessionGate: { names: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null } | null = null;
+  sessionGate: { names: string; resumeAt: string; resumeAtUtc: string; timeZone: string | null; strategyName?: string; cause?: 'inactive' | 'style_window' } | null = null;
+  /** Strategies with auto-trade ON — only THOSE can justify a paused banner here. */
+  autoTradeStrategyIds: Set<string> = new Set();
   private sessionGateSub: Subscription | null = null;
   private sessionGateExpiryTimer: any = null;
   private readonly MAX_ENGINE_LOGS = 500;
@@ -138,6 +141,7 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     private tradeService: TradeService,
     private aiMonitorService: AiMonitorService,
     private socketService: SocketService,
+    private planService: TradingPlanService,
     private renderer: Renderer2,
     private cdr: ChangeDetectorRef
   ) {}
@@ -210,10 +214,13 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     // Red "paused by trading session" banner.
     this.sessionGateSub = this.socketService.onSessionGate().subscribe((log) => {
       if ((log as any).source && (log as any).source !== 'auto-trader') return;
-      this.showSessionGate(log.sessionNames || 'market', log.resumeAtLocal || '', log.resumeAtUtc || '', log.timeZone ?? null);
+      this.showSessionGate(log.sessionNames || 'market', log.resumeAtLocal || '', log.resumeAtUtc || '', log.timeZone ?? null, (log as any).strategyName, (log as any).gateCause);
     });
     // Also surface a gate already present in the restored logs (page just opened).
     this.restoreSessionGateFromLogs();
+    // Which strategies does this page supervise? Only their pauses deserve a banner.
+    this.loadAutoTradeStrategies();
+
     // Deterministic: ask the server which strategies are paused right now, so the
     // banner shows on load even if no socket emit happens (e.g. no tick yet).
     this.checkSessionGate();
@@ -242,6 +249,22 @@ export class AutoTraderUi implements OnInit, OnDestroy {
     return this.settings.environment === 'real' ? 'real' : 'demo';
   }
 
+  /** Remember which strategies have auto-trade ON (the ones this page drives). */
+  private loadAutoTradeStrategies(): void {
+    this.planService.getMine().subscribe({
+      next: (plan) => {
+        this.autoTradeStrategyIds = new Set(
+          (plan?.strategies || [])
+            .filter((st: any) => st?.autoTradeEnabled === true)
+            .map((st: any) => String(st?.id))
+        );
+        // Plan arrived after the first gate check → re-check with the filter applied.
+        this.checkSessionGate();
+      },
+      error: () => { /* non-fatal: no filter, banner falls back to any paused strategy */ },
+    });
+  }
+
   /**
    * Ask the server which strategies are paused right now and show the banner.
    * Deterministic fallback for the socket emit (fires only while a tick runs).
@@ -256,9 +279,26 @@ export class AutoTraderUi implements OnInit, OnDestroy {
           this.authService.syncTimezone(true);
           return;
         }
-        const gate = res?.activeGate && res.activeGate[0];
+        // Only report strategies THIS page actually supervises (auto-trade enabled).
+        // Otherwise a paused scalping strategy on another pair would freeze a banner
+        // over an Auto-Trader page that is in fact trading.
+        const supervised = this.autoTradeStrategyIds;
+        const gates: any[] = Array.isArray(res?.activeGate) ? res.activeGate : [];
+        const gate = gates.find((g: any) => supervised.size === 0 || supervised.has(String(g?.strategyId)));
         if (gate) {
-          this.showSessionGate(gate.sessionNames || 'market', gate.resumeAt || '', gate.resumeAtUtc || '', gate.timeZone ?? null);
+          this.showSessionGate(
+            gate.sessionNames || 'market',
+            gate.resumeAt || '',
+            gate.resumeAtUtc || '',
+            gate.timeZone ?? null,
+            gate.strategyName,
+            gate.cause
+          );
+        } else {
+          // Server says nothing is paused (any more) → clear a stale banner now instead
+          // of waiting for it to expire.
+          this.sessionGate = null;
+          this.cdr.detectChanges();
         }
       },
       error: () => { /* non-fatal */ },
@@ -269,14 +309,40 @@ export class AutoTraderUi implements OnInit, OnDestroy {
    * Show the red "paused by trading session" banner. Auto-hides after the TTL
    * (the backend re-emits every 5 min while the session is active, refreshing it).
    */
-  private showSessionGate(names: string, resumeAt: string, resumeAtUtc: string, timeZone: string | null): void {
-    this.sessionGate = { names, resumeAt, resumeAtUtc, timeZone };
+  private showSessionGate(
+    names: string,
+    resumeAt: string,
+    resumeAtUtc: string,
+    timeZone: string | null,
+    strategyName?: string,
+    cause?: 'inactive' | 'style_window'
+  ): void {
+    this.sessionGate = { names, resumeAt, resumeAtUtc, timeZone, strategyName, cause };
     if (this.sessionGateExpiryTimer) clearTimeout(this.sessionGateExpiryTimer);
-    // 6 minutes > the backend's 5-minute re-emit interval.
+    // Re-ask the SERVER a moment after the advertised resume time: the banner then
+    // disappears exactly when the session ends, instead of lingering for 6 minutes or
+    // clearing on a blind timeout.
+    const localToUtcMinutes = (label: string): number | null => {
+      const m = /^(\d{2}):(\d{2})$/.exec(String(label || '').trim());
+      return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+    };
+    let delayMs = 6 * 60 * 1000; // > the backend's 5-minute re-emit interval
+    if (cause === 'style_window') {
+      const mins = localToUtcMinutes(resumeAtUtc);
+      if (mins !== null) {
+        const now = new Date();
+        const nowMins = now.getUTCHours() * 60 + now.getUTCMinutes();
+        let delta = mins - nowMins;
+        if (delta <= 0) delta += 24 * 60; // window ends today or tomorrow
+        delayMs = Math.min(delayMs, Math.max(5_000, delta * 60_000 + 15_000));
+      }
+    }
     this.sessionGateExpiryTimer = setTimeout(() => {
       this.sessionGate = null;
       this.cdr.detectChanges();
-    }, 6 * 60 * 1000);
+      // Ask again — if the session is really over, nothing comes back.
+      this.checkSessionGate();
+    }, delayMs);
     this.cdr.detectChanges();
   }
 

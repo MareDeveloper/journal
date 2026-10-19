@@ -1,15 +1,31 @@
-import { Component, OnInit, ChangeDetectorRef, ViewChild } from '@angular/core';
+import { Component, OnInit, OnDestroy, ChangeDetectorRef, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { RouterModule, ActivatedRoute, Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { Navbar } from '../navbar/navbar';
-import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnalysis, ZoneAnalysisItem, AiZoneAnalysis } from '../../core/services/trading-plan.service';
+import { TradingPlanService, TradingPlan, CheckListItem, Tag, Strategy, PlanAnalysis, ZoneAnalysisItem, AiZoneAnalysis, StylePreset } from '../../core/services/trading-plan.service';
 import { AuthService } from '../../core/services/auth.service';
 import { AiMonitorService } from '../../core/services/ai-monitor.service';
 import { ToastService } from '../../core/services/toast.service';
 import { TradeRulesService, TradeRule } from '../../core/services/trade-rules.service';
 import { ConfirmDialog } from '../confirm-dialog/confirm-dialog';
 import { ToastContainer } from '../toast-container/toast-container';
+
+type SessionWindow = { label: string; from: number; to: number; crosses: boolean };
+
+/**
+ * Session windows in UTC — single source for the whole component.
+ *
+ * Module-level (not an instance field) because template expressions call helpers like
+ * `sessionLabel` through `Array.map`, which passes them UNBOUND: inside such a helper
+ * `this` is `undefined`. Reading the map from module scope keeps those helpers safe.
+ */
+const SESSION_WINDOWS_UTC: Record<string, SessionWindow> = {
+  asia: { label: 'Asia', from: 0, to: 540, crosses: false },
+  australia: { label: 'Australia', from: 1260, to: 360, crosses: true },
+  london: { label: 'London', from: 420, to: 960, crosses: false },
+  newyork: { label: 'New York', from: 720, to: 1260, crosses: false },
+};
 
 @Component({
   selector: 'app-discipline',
@@ -18,7 +34,7 @@ import { ToastContainer } from '../toast-container/toast-container';
   templateUrl: './discipline.html',
   styleUrl: './discipline.scss',
 })
-export class Discipline implements OnInit {
+export class Discipline implements OnInit, OnDestroy {
   @ViewChild('confirmDialog') confirmDialog!: ConfirmDialog;
 
   // Plan data
@@ -58,6 +74,15 @@ export class Discipline implements OnInit {
     { value: 'combined', label: 'Combined (all levels equally)' },
   ];
 
+  /**
+   * Preseti po stilu sa backend-a. Drže UI i engine na istim vrednostima: kada korisnik
+   * izabere npr. `scalping`, forma se popuni RR-om, gates-ima, izlazom i sesijama koje
+   * backend STVARNO primenjuje (STYLE_PROFILES).
+   */
+  stylePresets: Record<string, StylePreset> = {};
+  /** Sažetak primenjenog preseta (prikazuje se pod selektom stila). */
+  stylePresetInfo: string = '';
+
   // Risk:Reward Ratio (opciono — ako je null/0, PE dinamički računa)
   strategyFormRR: number | null = null;
 
@@ -75,6 +100,8 @@ export class Discipline implements OnInit {
   strategyFormPairs: string[] = [];
   /** Parovi koje je korisnik selektovao u Settings strani (učitava se na otvaranju forme) */
   availablePairs: string[] = [];
+  /** Objašnjenje kada lista parova nije učitana (prazna ili greška) — da prazan dropdown ne izgleda kao bug. */
+  pairsLoadError: string = '';
   strategyFormPairInput: string = '';
 
   // Auto-update zone toggle
@@ -91,9 +118,17 @@ export class Discipline implements OnInit {
   strategyFormInactiveSessions: string[] = [];
   /**
    * Per-strategy: close 50% at 1R and move SL to breakeven, then trail the rest.
-   * Default ON (matches the backend default of `partialTpEnabled !== false`).
+   * Ostaje ON kao prikaz; backend koristi vrednost SAMO ako je korisnik eksplicitno izabrao.
    */
   strategyFormPartialTp: boolean = true;
+  /**
+   * Da li je korisnik EKSPLICITNO izabrao partial TP u ovoj formi.
+   *
+   * Ako nije, strategija se ne izjašnjava i izlaznu politiku bira profil stila
+   * (scalping = 100% na 1R). Bez ovog flag-a se „polje nije postavljeno" pretvaralo u
+   * „korisnik želi 50% + BE", pa je partial TP + BE radio i kad ga strategija nije tražila.
+   */
+  strategyFormPartialTpTouched: boolean = false;
 
   readonly sessionOptions: { value: string; label: string }[] = [
     { value: 'asia', label: 'Asia' },
@@ -103,12 +138,7 @@ export class Discipline implements OnInit {
   ];
 
   /** Session windows in UTC (canonical definition — mirrors the backend). */
-  private readonly sessionWindowsUtc: Record<string, { label: string; from: number; to: number; crosses: boolean }> = {
-    asia: { label: 'Asia', from: 0, to: 540, crosses: false },
-    australia: { label: 'Australia', from: 1260, to: 360, crosses: true },
-    london: { label: 'London', from: 420, to: 960, crosses: false },
-    newyork: { label: 'New York', from: 720, to: 1260, crosses: false },
-  };
+  private readonly sessionWindowsUtc: Record<string, { label: string; from: number; to: number; crosses: boolean }> = SESSION_WINDOWS_UTC;
 
   /** This browser's IANA timezone (e.g. "Europe/Zagreb"). */
   readonly browserTimeZone: string = (() => {
@@ -169,6 +199,20 @@ export class Discipline implements OnInit {
   // Save state
   isSaving: boolean = false;
 
+  /**
+   * Reason the LAST save was rejected (cleared on the next successful save).
+   *
+   * IMPORTANT: when a save is rejected the engines keep running the PREVIOUS plan while
+   * the UI shows the new toggles — the user sees "OFF" but the bot still trades. This is
+   * surfaced loudly instead of a generic toast.
+   */
+  saveError: {
+    message: string;
+    status: number | null;
+    /** State that was being saved when it failed (id/title/toggles). */
+    strategies: { id: string; title: string; active?: boolean; autoTradeEnabled?: boolean }[];
+  } | null = null;
+
   // Trading Rules (user-authored, enforced by the engines at entry)
   rules: TradeRule[] = [];
   rulesLoading: boolean = false;
@@ -227,6 +271,200 @@ export class Discipline implements OnInit {
 
     this.loadPlan();
     this.loadRules();
+    // Preseti po stilu (backend = izvor istine) za auto-fill forme strategije.
+    this.loadStylePresets();
+    // Session-dependent UI must refresh by itself when a session window ends.
+    this.startSessionTicker();
+  }
+
+  ngOnDestroy() {
+    if (this.sessionTicker) {
+      clearInterval(this.sessionTicker);
+      this.sessionTicker = null;
+    }
+  }
+
+  // ============================================================
+  // TRADING STYLE PRESETS
+  // ============================================================
+
+  /** Učitaj presete po stilu sa backend-a (jedan izvor istine sa engine-ima). */
+  private loadStylePresets() {
+    this.planService.getStylePresets().subscribe({
+      next: (presets) => {
+        this.stylePresets = Object.fromEntries((presets || []).map((p) => [p.style, p]));
+        // Ako je forma već otvorena sa izabranim stilom, prikaži njegov sažetak.
+        this.stylePresetInfo = this.stylePresets[this.strategyFormStyle]?.summary || '';
+        this.cdr.detectChanges();
+      },
+      error: () => {
+        // Non-critical: forma radi i bez preseta (backend svejedno primenjuje profil).
+        this.stylePresets = {};
+      },
+    });
+  }
+
+  /**
+   * Korisnik je izabrao stil u formi.
+   *
+   * NOVA strategija: preset se primenjuje odmah — cilj je da izbor "scalping" sam
+   * podesi sve što taj stil znači (RR, gates, izlaz, sesije, timeframe).
+   * POSTOJEĆA strategija: preset se NE primenjuje tiho (pregazio bi sačuvane izbore);
+   * prikaže se sažetak + dugme "Apply preset" u formi.
+   */
+  onStyleChange(style: string) {
+    const preset = this.stylePresets[style];
+    this.stylePresetInfo = preset?.summary || '';
+    if (!preset) {
+      this.cdr.detectChanges();
+      return;
+    }
+    if (!this.editingStrategy) {
+      this.applyStylePreset(preset);
+    }
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Primeni preset na formu (dugme za postojeću strategiju + auto za novu).
+   *
+   * ⚠️ Preset NIKAD ne dira `strategyFormInactiveSessions`. To polje je korisnikova
+   * odluka i čuva se u strategiji; stilski prozor (npr. scalping = samo London + New York)
+   * engine primenjuje sam preko `isWithinStyleSessions`. Kada je preset upisivao
+   * `['asia','australia']` u polje, checkbox-ovi su izgledali čekirani iako ih korisnik
+   * nikad nije označio — i vraćali su se posle svakog „Apply preset".
+   */
+  applyStylePreset(preset?: StylePreset) {
+    const p = preset || this.stylePresets[this.strategyFormStyle];
+    if (!p) return;
+
+    this.strategyFormStyle = p.style;
+    this.strategyFormRR = p.riskRewardRatio;
+    this.strategyFormTimeframe = p.timeframe;
+    this.strategyFormEnforceRR = p.enforceTargetRR;
+    this.strategyFormAvoidRange = p.avoidRangingMarket;
+    this.strategyFormConfirmation = p.requireConfirmationCandle;
+    this.strategyFormTrendMode = p.trendMode;
+    this.strategyFormPartialTp = p.partialTpEnabled;
+    this.strategyFormPartialTpTouched = true;
+    this.stylePresetInfo = p.summary;
+    this.toastService.success(`Applied the "${p.style}" preset.`);
+    this.cdr.detectChanges();
+  }
+
+  /** Postoji li preset za trenutno izabrani stil (za dugme u formi). */
+  get hasStylePreset(): boolean {
+    return !!this.stylePresets[this.strategyFormStyle];
+  }
+
+  /** Da li je AI trenutno piše predlog (blokira dugme). */
+  draftingStrategy: boolean = false;
+  /** Info/upozorenje posle generisanja. */
+  draftInfo: string = '';
+  draftError: string = '';
+
+  /**
+   * AI predlog naslova + opisa za izabrani stil.
+   *
+   * - opis nastaje iz ISTIH pravila koje engine primenjuje (STYLE_PROFILES), pa ne
+   *   sadrži kriterijume koje mašina ne proverava;
+   * - nikada ne briše tekst koji je korisnik već uneo bez pitanja: ako polja nisu
+   *   prazna, traži eksplicitnu potvrdu pre zamene;
+   * - korisnik tekst posle može slobodno menjati (textareas ostaju uređene).
+   */
+  /**
+   * AI piše OPIS iz naslova koji je korisnik uneo.
+   *
+   * Naslov se NE menja — on je izvor strategije. Prekratak naslov ("Breakout") se
+   * odbija PRE zahteva: bez namere u naslovu LLM spoji dva suprotna setup-a
+   * (compression PRE proboja i retest POSLE) i opis postane kontradiktoran.
+   */
+  /**
+   * Mirror backend `validateStrategyTitle()` — isti uslovi, ista poruka.
+   *
+   * Duplirano namerno: korisnik treba da vidi problem DOK kuca, a ne posle round-tripa.
+   * Backend ostaje autoritet (proverava ponovo), pa ova funkcija ne sme biti stroža.
+   */
+  strategyTitleIssue(title: string): string {
+    const text = (title || '').trim();
+    if (!text) return 'Enter a strategy title — the setup is written from it.';
+
+    const words = text.split(/\s+/).filter(Boolean);
+    if (words.length < 3) {
+      return `The title is too short (${words.length} word${words.length === 1 ? '' : 's'}). ` +
+        'A one-word title does not say what to trade, so the setup ends up contradictory. ' +
+        'Add context, e.g. "15m Support Breakout and Close" instead of "Breakout".';
+    }
+
+    const subject = /\b(zone|zones|level|levels|support|resistance|supply|demand|ema|vwap|trend|range|breakout|break|pullback|retest|rejection|engulfing|pin\s?bar|hammer|doji|structure|swing|high|low)\b/i;
+    if (!subject.test(text)) {
+      return 'The title does not name what the setup trades. Mention the level or pattern, e.g. ' +
+        '"5m Trend Pullback to Zone", "15m Support Breakout and Close".';
+    }
+
+    const context = /\b(\d+\s*(m|h|min|d|hour|day|minute)s?|[1-4]h|daily|weekly|\d{1,2}\s*:\s*\d{1,2}|long|short|buy|sell|continuation|reversal|close|confirm\w*|reject\w*)\b/i;
+    if (!context.test(text)) {
+      return 'The title has no context. Add a timeframe or the action, e.g. ' +
+        '"15m Support Breakout and Close", "5m Zone Rejection".';
+    }
+
+    return '';
+  }
+
+  /** Da li naslov prolazi proveru (za disabled stanje dugmeta). */
+  get canDraftFromTitle(): boolean {
+    return this.strategyTitleIssue(this.strategyFormTitle) === '';
+  }
+
+  generateStrategyDraft() {
+    if (this.draftingStrategy) return;
+
+    const title = this.strategyFormTitle.trim();
+    const titleIssue = this.strategyTitleIssue(title);
+    if (titleIssue) {
+      this.draftError = titleIssue;
+      this.cdr.detectChanges();
+      return;
+    }
+    this.draftError = '';
+    // Opis je kriterijum po kome engine odlučuje o trejdovima — nikad ga ne prekrivaj tiho.
+    if (this.strategyFormDesc.trim()) {
+      const ok = typeof window !== 'undefined'
+        ? window.confirm(`Replace the current description with a setup written for "${title}"?`)
+        : true;
+      if (!ok) return;
+    }
+
+    this.draftingStrategy = true;
+    this.draftInfo = '';
+    this.draftError = '';
+
+    this.planService
+      .draftStrategy({
+        title,
+        style: this.strategyFormStyle,
+        timeframe: this.strategyFormTimeframe,
+        pairs: this.strategyFormPairs.length > 0 ? this.strategyFormPairs : this.availablePairs,
+        riskRewardRatio: this.strategyFormRR && this.strategyFormRR > 0 ? this.strategyFormRR : null,
+      })
+      .subscribe({
+        next: (draft) => {
+          this.draftingStrategy = false;
+          // Samo opis — naslov ostaje onaj koji je korisnik uneo.
+          if (draft?.description) this.strategyFormDesc = draft.description;
+          this.draftInfo =
+            draft?.source === 'ai'
+              ? `Setup written for "${title}". Check the trigger, entry and stop before saving.`
+              : `Written from the title without AI (${draft?.fallbackReason || 'AI not available'}). Review it before saving.`;
+          this.cdr.detectChanges();
+        },
+        error: (err) => {
+          this.draftingStrategy = false;
+          this.draftError =
+            err?.error?.error?.message || err?.error?.message || 'Could not generate the strategy draft.';
+          this.cdr.detectChanges();
+        },
+      });
   }
 
   // ============================================================
@@ -236,15 +474,24 @@ export class Discipline implements OnInit {
   /** Load the user's rules. Failures are non-blocking — the page still works. */
   loadRules() {
     this.rulesLoading = true;
+    this.rulesMessage = '';
     this.tradeRulesService.list().subscribe({
       next: (res) => {
         this.rules = res?.data || [];
         this.rulesLoading = false;
         this.cdr.detectChanges();
       },
-      error: () => {
+      error: (err) => {
         this.rulesLoading = false;
-        this.rulesMessage = 'Could not load your rules.';
+        // Surface the real reason (403 → the route is not granted, 401 → session):
+        // a silent empty list looks exactly like "no rules yet" and hides the bug.
+        const msg =
+          err?.error?.error?.message || err?.error?.message || '';
+        this.rulesMessage =
+          err?.status === 403
+            ? 'Could not load your rules: this API call is not permitted. Check the Trade Rules route permissions on the server.'
+            : msg || 'Could not load your rules.';
+        this.rules.length = 0;
         this.cdr.detectChanges();
       },
     });
@@ -356,21 +603,66 @@ export class Discipline implements OnInit {
     // by deferring state changes outside of Angular's current change detection cycle
     setTimeout(() => {
       this.isSaving = true;
+      // Snapshot the EXACT state we are about to persist, so a rejected save can be
+      // reported together with the values that did not reach the database.
+      const snapshot = this.plan.strategies.map((s) => ({
+        id: s.id,
+        title: s.title,
+        active: s.active,
+        autoTradeEnabled: s.autoTradeEnabled,
+      }));
+
       this.planService.saveMine({
         checklistItems: this.plan.checklistItems,
         tags: this.plan.tags,
         strategies: this.plan.strategies,
       }).subscribe({
-        next: (res) => {
+        next: () => {
           this.isSaving = false;
+          this.saveError = null;
+          this.cdr.detectChanges();
         },
         error: (err) => {
-          console.error('[Discipline] Auto-save failed:', err);
           this.isSaving = false;
-          this.toastService.error('Auto-save failed. Your changes may not have been saved.');
+
+          // A trade engine acting on the OLD plan is a trading risk, not a cosmetic
+          // problem — so a failed save must be loud and specific, never a generic toast.
+          const body = err?.error || {};
+          const details: string[] =
+            (Array.isArray(body?.errors) && body.errors) ||
+            (body?.error?.details?.errors ? body.error.details.errors : []) ||
+            [];
+          const message =
+            details.length > 0
+              ? details.join(' · ')
+              : body?.error?.message || body?.message || err?.message || 'Unknown error';
+
+          this.saveError = {
+            message,
+            strategies: snapshot,
+            status: err?.status ?? null,
+          };
+          console.error('[Discipline] Auto-save failed:', err);
+          this.toastService.error(
+            'Save FAILED — the engine is still using the PREVIOUS settings. ' +
+            'Fix the error shown on the page and save again.'
+          );
+          this.cdr.detectChanges();
         },
       });
     });
+  }
+
+  /**
+   * Retry the pending save (see `saveError`).
+   *
+   * The plan only reaches the engines when the server accepts it; when the server
+   * rejects it the UI keeps showing the new toggles while the engines keep the old
+   * ones. This button re-sends the CURRENT plan so the two can be re-aligned once the
+   * reported problem (e.g. a missing zone value) is fixed.
+   */
+  retrySave() {
+    this.autoSave();
   }
 
   /**
@@ -508,6 +800,10 @@ export class Discipline implements OnInit {
     this.strategyFormAvoidRange = false;
     this.strategyFormInactiveSessions = [];
     this.strategyFormPartialTp = true; // default ON
+    this.strategyFormPartialTpTouched = false;
+    this.stylePresetInfo = this.stylePresets[this.strategyFormStyle]?.summary || '';
+    this.draftInfo = '';
+    this.draftError = '';
     this.uploadError = null;
     this.showStrategyForm = true;
     this.loadAvailablePairs();
@@ -519,6 +815,9 @@ export class Discipline implements OnInit {
     this.strategyFormDesc = strategy.description;
     this.strategyFormTagIds = [...strategy.tagIds];
     this.strategyFormStyle = strategy.style || 'combined';
+    this.stylePresetInfo = this.stylePresets[this.strategyFormStyle]?.summary || '';
+    this.draftInfo = '';
+    this.draftError = '';
     this.strategyFormFile = null;
     this.strategyFormImagePreview = null;
     this.strategyFormImageUrl = strategy.imageUrl || null;
@@ -550,6 +849,9 @@ export class Discipline implements OnInit {
     this.strategyFormAvoidRange = strategy.avoidRangingMarket || false;
     this.strategyFormInactiveSessions = strategy.inactiveSessions ? [...strategy.inactiveSessions] : [];
     this.strategyFormPartialTp = strategy.partialTpEnabled !== false;
+    // Eksplicitno je samo ako je strategija to stvarno zapisala; legacy zapisi bez
+    // polja prepuštaju odluku profilu stila.
+    this.strategyFormPartialTpTouched = (strategy as any).partialTpExplicit === true;
     this.strategyFormPairInput = '';
     this.uploadError = null;
     this.showStrategyForm = true;
@@ -618,13 +920,168 @@ export class Discipline implements OnInit {
   // ============================================================
 
   /**
+   * A ticking clock so session-dependent UI (strategy card, presets hint) updates the
+   * moment a session window opens or closes — without a page refresh or a server push.
+   * Bumped every 30s; all session getters read `nowBasis` instead of `new Date()`.
+   */
+  nowBasis: Date = new Date();
+  private sessionTicker: any = null;
+
+  private startSessionTicker() {
+    if (this.sessionTicker) return;
+    this.sessionTicker = setInterval(() => {
+      this.nowBasis = new Date();
+      this.cdr.detectChanges();
+    }, 30_000);
+  }
+
+  /** Minutes since UTC midnight for the current tick. */
+  private nowUtcMinutes(): number {
+    return this.nowBasis.getUTCHours() * 60 + this.nowBasis.getUTCMinutes();
+  }
+
+  /** Is `id` running right now (UTC windows, DST-independent)? */
+  isSessionActiveNow(id: string): boolean {
+    const s = this.sessionWindowsUtc[id];
+    if (!s) return false;
+    const m = this.nowUtcMinutes();
+    return s.crosses ? m >= s.from || m < s.to : m >= s.from && m < s.to;
+  }
+
+  /**
+   * Sessions the SELECTED STYLE trades in (from the backend preset), or [] when the
+   * style has no session window (day_trading, swing, S/R, S&D, combined).
+   */
+  /**
+   * Sessions the strategy's STYLE never trades (from the backend preset).
+   *
+   * Deliberately separate from the user's `inactiveSessions`: this window cannot be
+   * toggled off per strategy — it follows the style and is enforced by the engines.
+   */
+  styleBlockedSessions(style?: string | null): string[] {
+    const key = String(style || '').toLowerCase();
+    const preset = this.stylePresets[key];
+    if (!preset) return [];
+    const blocked = Array.isArray(preset.styleBlockedSessions) ? preset.styleBlockedSessions : [];
+    return blocked.filter((id) => this.sessionWindowsUtc[id]);
+  }
+
+  /** Sessions the strategy's style DOES trade (complement of `styleBlockedSessions`). */
+  styleAllowedSessions(style?: string | null): string[] {
+    const blocked = this.styleBlockedSessions(style);
+    if (blocked.length === 0) return [];
+    return this.sessionOptions.map((o) => o.value).filter((id) => !blocked.includes(id));
+  }
+
+  /** Sessions the strategy effectively does NOT trade (user's inactive + style window). */
+  effectiveBlockedSessions(strategy: Strategy): string[] {
+    const userBlocked = Array.isArray(strategy.inactiveSessions) ? strategy.inactiveSessions : [];
+    return Array.from(new Set([...userBlocked, ...this.styleBlockedSessions(strategy.style)]));
+  }
+
+  /**
+   * Why this strategy is paused RIGHT NOW, or null when it is free to trade.
+   *
+   * Two causes, reported separately so the card can explain itself:
+   *  - 'style_window' → the trading style only trades certain sessions (scalping)
+   *  - 'inactive'     → the user unticked this session on the strategy
+   */
+  strategyPauseNow(strategy: Strategy): { cause: 'inactive' | 'style_window'; sessionLabel: string; resumesAt: string } | null {
+    const activeStyleAllowed = this.styleAllowedSessions(strategy.style);
+    const styleBlockedIds = this.sessionOptions
+      .map((o) => o.value)
+      .filter((id) => activeStyleAllowed.length > 0 && !activeStyleAllowed.includes(id));
+    const styleHit = styleBlockedIds.filter((id) => this.isSessionActiveNow(id));
+    if (styleHit.length > 0) {
+      const id = styleHit[0];
+      return {
+        cause: 'style_window',
+        sessionLabel: this.sessionWindowsUtc[id]?.label || id,
+        resumesAt: this.sessionLocalWindow(id)?.toLabel || '',
+      };
+    }
+
+    const userBlocked = Array.isArray(strategy.inactiveSessions) ? strategy.inactiveSessions : [];
+    const userHit = userBlocked.filter((id) => this.isSessionActiveNow(id));
+    if (userHit.length > 0) {
+      const id = userHit[0];
+      return {
+        cause: 'inactive',
+        sessionLabel: this.sessionWindowsUtc[id]?.label || id,
+        resumesAt: this.sessionLocalWindow(id)?.toLabel || '',
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Compact "when does this strategy trade?" text for the card.
+   * e.g. "Trades: London + New York only (style)" · "Off: Asia · next: 11:00".
+   *
+   * The style's blocked sessions are listed EXPLICITLY (Asia/Australia for scalping)
+   * instead of only naming the allowed ones: the strategy form has per-session
+   * checkboxes of its own, so a card saying "Asia, Australia are out" used to be read
+   * as "those are ticked in the form" — they are not, and could not be unticked there.
+   */
+  strategySessionsSummary(strategy: Strategy): string {
+    const allowed = this.styleAllowedSessions(strategy.style);
+    const styleBlocked = this.styleBlockedSessions(strategy.style);
+    const userBlocked = Array.isArray(strategy.inactiveSessions) ? strategy.inactiveSessions : [];
+    const label = (id: string) => this.sessionWindowsUtc[id]?.label || id;
+
+    // Sessions the user's own list repeats from the style window are NOT the user's
+    // choice — they were written there by the old `applyStylePreset()`. Calling them
+    // "your checkboxes" is what made the user believe they had blocked Asia/Australia.
+    const userOnly = userBlocked.filter((id) => !styleBlocked.includes(id));
+    const redundant = userBlocked.filter((id) => styleBlocked.includes(id));
+
+    const parts: string[] = [];
+    if (allowed.length > 0) {
+      parts.push(
+        `Style (${this.styleLabel(strategy.style)}): ${allowed.map(label).join(' + ')} only` +
+          (styleBlocked.length > 0 ? ` — not ${styleBlocked.map(label).join(', ')}` : '')
+      );
+    }
+    if (userOnly.length > 0) {
+      parts.push(`Your checkboxes: off ${userOnly.map(label).join(', ')}`);
+    }
+    if (redundant.length > 0) {
+      parts.push(`(leftover from an old preset: ${redundant.map(label).join(', ')} — already covered by the style)`);
+    }
+    if (parts.length === 0) {
+      parts.push('No session restrictions');
+    }
+    return parts.join(' · ');
+  }
+
+  /**
+   * Human label for a session id (e.g. 'asia' → 'Asia').
+   *
+   * Read from the module-level map, NOT from `this`. This is called as `map(sessionLabel)`
+   * from the template, which passes the function unbound — with `this.sessionWindowsUtc`
+   * the instance is lost and Angular threw
+   * "Cannot read properties of undefined (reading 'sessionWindowsUtc')" on every render.
+   */
+  sessionLabel(id: string): string {
+    return SESSION_WINDOWS_UTC[id]?.label || id;
+  }
+
+  /** Human label for a trading style id (falls back to the raw id). */
+  styleLabel(style?: string | null): string {
+    const key = String(style || '').toLowerCase();
+    const opt = this.styleOptions?.find((o) => o.value === key);
+    if (opt?.label) return opt.label.replace(/\s*\(.*\)$/, '');
+    return key ? key.replace(/_/g, ' ') : 'combined';
+  }
+
+  /**
    * Label of the currently-active inactive session, or '' if none.
    * Evaluated in the browser's LOCAL timezone (matching the backend, which now reads
    * the session window as the user's local wall clock). Returns e.g. "Asia".
    */
   getActiveInactiveSession(strategy: Strategy): string {
     if (!strategy.inactiveSessions || strategy.inactiveSessions.length === 0) return '';
-    const nowUtcMinutes = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
+    const nowUtcMinutes = this.nowUtcMinutes();
     const off = this.zoneOffsetMinutes(this.browserTimeZone);
     for (const id of strategy.inactiveSessions) {
       const s = this.sessionWindowsUtc[id];
@@ -641,8 +1098,9 @@ export class Discipline implements OnInit {
     return '';
   }
 
+  /** Paused right now — by the user's ticked-off session OR by the style's session window. */
   isStrategyInactiveBySession(strategy: Strategy): boolean {
-    return this.getActiveInactiveSession(strategy) !== '';
+    return this.strategyPauseNow(strategy) !== null;
   }
 
   toggleInactiveSession(sessionId: string, event: any) {
@@ -696,9 +1154,11 @@ export class Discipline implements OnInit {
               requireConfirmationCandle: this.strategyFormConfirmation || undefined,
               avoidRangingMarket: this.strategyFormAvoidRange || undefined,
               inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
-              // Partial TP + SL→BE is opt-out: store `false` explicitly, omit when ON
-              // (so the default stays true and matches the engines).
-              partialTpEnabled: this.strategyFormPartialTp ? undefined : false,
+              // Izlaz iz strategije: zapisujemo SAMO kada je korisnik stvarno izabrao.
+              // Ako nije, strategija ne tvrdi ništa i izlaznu politiku bira profil stila
+              // (scalping = 100% na 1R, ostali = 50% na 1R + BE).
+              partialTpEnabled: this.strategyFormPartialTpTouched ? this.strategyFormPartialTp : undefined,
+              partialTpExplicit: this.strategyFormPartialTpTouched || undefined,
             };
           }
         } else {
@@ -724,7 +1184,9 @@ export class Discipline implements OnInit {
             requireConfirmationCandle: this.strategyFormConfirmation || undefined,
             avoidRangingMarket: this.strategyFormAvoidRange || undefined,
             inactiveSessions: this.strategyFormInactiveSessions.length > 0 ? this.strategyFormInactiveSessions : undefined,
-            partialTpEnabled: this.strategyFormPartialTp ? undefined : false,
+            // Isto pravilo kao u update grani iznad: samo eksplicitan izbor se zapisuje.
+            partialTpEnabled: this.strategyFormPartialTpTouched ? this.strategyFormPartialTp : undefined,
+            partialTpExplicit: this.strategyFormPartialTpTouched || undefined,
           });
         }
 
@@ -956,14 +1418,44 @@ export class Discipline implements OnInit {
     return this.availablePairs.filter(p => !this.strategyFormPairs.includes(p));
   }
 
-  /** Učitaj parove koje je korisnik selektovao u Settings strani */
-  private loadAvailablePairs() {
+  /**
+   * Učitaj parove koje je korisnik selektovao u Settings strani.
+   *
+   * A single failed request used to leave `availablePairs` EMPTY for the rest of the
+   * session: the dropdown showed nothing, and `addPair()` rejected every pair with
+   * "not found in your monitored pairs" — even though the pairs were saved fine. The
+   * request is cheap, so retry transient failures and say so in the UI instead of
+   * silently presenting an empty list.
+   */
+  private loadAvailablePairs(attempt = 0) {
+    const MAX_ATTEMPTS = 3;
+    this.pairsLoadError = '';
+
     this.aiMonitorService.getSettings().subscribe({
       next: (res) => {
-        this.availablePairs = res.data.pairs || [];
+        const pairs = res?.data?.pairs;
+        this.availablePairs = Array.isArray(pairs) ? pairs : [];
+
+        // An empty array is a legitimate answer (user has no monitored pairs), so do not
+        // retry on it — but DO tell the user where pairs come from, otherwise the empty
+        // dropdown looks like a bug in this page.
+        if (this.availablePairs.length === 0) {
+          this.pairsLoadError =
+            'No tracked pairs found. Add pairs in Settings → Trading Settings, then reopen this form.';
+        }
+        this.cdr.detectChanges();
       },
-      error: () => {
+      error: (err) => {
+        if (attempt < MAX_ATTEMPTS - 1) {
+          // Backoff: the backend may be restarting (very common during development).
+          setTimeout(() => this.loadAvailablePairs(attempt + 1), 400 * (attempt + 1));
+          return;
+        }
+        console.error('[Discipline] Failed to load monitored pairs:', err);
         this.availablePairs = [];
+        this.pairsLoadError =
+          'Could not load your tracked pairs. Check that the backend is running, then reopen this form.';
+        this.cdr.detectChanges();
       },
     });
   }

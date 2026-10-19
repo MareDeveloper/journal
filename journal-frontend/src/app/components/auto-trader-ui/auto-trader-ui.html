@@ -6,13 +6,16 @@
     {{ errorMessage }}
   </div>
 
-  <!-- Trading-session pause banner (red) -->
+  <!-- Trading-session pause banner (red). Shown when a SUPERVISED strategy is paused
+       right now — either because the user marked this session inactive on the strategy,
+       or because the trading style only trades certain sessions (scalping). -->
   <div class="session-gate-banner" *ngIf="sessionGate">
     <i class="fa-solid fa-clock"></i>
     <span class="session-gate-text">
-      <strong>Trading paused</strong> — {{ sessionGate.names }} session active.
+      <strong>Trading paused</strong> — {{ sessionGate.names }} session active<ng-container *ngIf="sessionGate.strategyName"> (strategy “{{ sessionGate.strategyName }}”)</ng-container>.
+      <ng-container *ngIf="sessionGate.cause === 'style_window'">This trading style only trades certain sessions.</ng-container>
       <ng-container *ngIf="sessionGate.resumeAt">Resumes at {{ sessionGate.resumeAt }} local<ng-container *ngIf="sessionGate.timeZone"> ({{ sessionGate.timeZone }})</ng-container><ng-container *ngIf="sessionGate.resumeAtUtc"> / {{ sessionGate.resumeAtUtc }} UTC</ng-container>.</ng-container>
-      The Auto-Trader will resume automatically when the session ends.
+      Trading resumes automatically when the session ends.
     </span>
   </div>
 

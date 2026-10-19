@@ -29,9 +29,10 @@ import {
 import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
 import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
 import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK, STYLE_LLM_CANDLE_COUNT, DEFAULT_LLM_CANDLE_COUNT } from './sl-tp-calculator';
+import { styleCooldownMs, isWithinStyleSessions, timeframeMs, getStyleProfile, normalizeStyle } from './style-profile';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
-import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions } from './trading-sessions';
+import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
@@ -202,7 +203,8 @@ export class PriceEngine {
    * Key: `${userId}:${strategyId}`, Value: timestamp (ms)
    */
   private lastLLMCheck: Map<string, number> = new Map();
-  private readonly LLM_COOLDOWN_MS = 60 * 1000; // 1 minut (bilo 15 min)
+  // Cooldown više nije fiksan — izvodi se iz STYLE_PROFILES.cooldownCandles × trajanje
+  // sveće (styleCooldownMs), pa 5m scalping proverava ~4 min, a 1H ~30 min.
 
   /**
    * Keš pending checklist broja po korisniku — izbegava DB query na svaki tick.
@@ -230,6 +232,9 @@ export class PriceEngine {
 
   /** Timer ID za periodičnu Phase 0 zone validaciju (auto-update zona) */
   private zoneValidationTimer: NodeJS.Timeout | null = null;
+  /** Brza (DB-only) re-sinhronizacija zona sa planom — vidi startZoneReconcileTimer(). */
+  private zoneReconcileTimer: NodeJS.Timeout | null = null;
+  private readonly ZONE_RECONCILE_INTERVAL_MS = 60 * 1000;
   /** Interval za periodičnu zone validaciju — 1 sat (60 * 60 * 1000 ms) */
   private readonly ZONE_VALIDATION_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -383,6 +388,8 @@ export class PriceEngine {
       // zone se validiraju samo na startup-u ili kada korisnik ručno klikne
       // "AI Validate Zones" na Discipline stranici.
       this.startPeriodicZoneValidation();
+      // Plan se menja i van save-a (drugi uređaj, restart) — re-sinhronizuj redovno.
+      this.startZoneReconcileTimer();
 
       this.isActive = true;
 
@@ -400,6 +407,57 @@ export class PriceEngine {
    * Ovo omogućava autoUpdateZones: LLM redovno proverava da li zone treba
    * ažurirati na osnovu trenutnih tržišnih nivoa.
    */
+  /**
+   * Periodična re-sinhronizacija zona sa planom (bez LLM-a, samo DB).
+   *
+   * Zašto: zone se inače menjaju samo na save (refreshUserZones) ili na startu. Ako
+   * save propadne (mreža, restart, izmena sa drugog uređaja), engine bi mogao da
+   * nastavi da trguje po starom planu. Ovaj timer svakih 60s proveri da li je neka
+   * zona u memoriji još uvek dopuštena — i onemogući one koje nisu.
+   */
+  private startZoneReconcileTimer(): void {
+    if (this.zoneReconcileTimer) clearInterval(this.zoneReconcileTimer);
+    this.zoneReconcileTimer = setInterval(() => {
+      this.reconcileZonesWithPlan().catch((err: any) => {
+        this.strapi.log.warn(`[PriceEngine] Zone reconcile failed: ${err.message}`);
+      });
+    }, this.ZONE_RECONCILE_INTERVAL_MS);
+    // Ne drži proces budnim samo zbog ovog tajmera.
+    if (typeof (this.zoneReconcileTimer as any).unref === 'function') {
+      (this.zoneReconcileTimer as any).unref();
+    }
+  }
+
+  /**
+   * Re-sync every in-memory zone against the stored plan.
+   *
+   * Public on purpose: the trading-plan save calls it so a strategy that was just
+   * switched OFF stops trading IMMEDIATELY instead of waiting for the next reconcile
+   * tick. Returns the totals so the caller can log what actually changed — a silent
+   * "0 disabled" is exactly the signal that the plan did not reach this engine.
+   */
+  async reconcileZonesWithPlan(): Promise<{ users: number; disabled: number; added: number }> {
+    const userIds = new Set<number>();
+    for (const zones of this.activeZones.values()) {
+      for (const z of zones) if ((z as any).active !== false) userIds.add(z.userId);
+    }
+
+    let disabled = 0;
+    let added = 0;
+    for (const userId of userIds) {
+      try {
+        const res = await this.refreshUserZones(this.strapi, userId);
+        if (res) {
+          disabled += res.disabled ?? 0;
+          added += res.added ?? 0;
+        }
+      } catch (err: any) {
+        this.strapi.log.warn(`[PriceEngine] Reconcile skipped for user ${userId}: ${err.message}`);
+      }
+    }
+    return { users: userIds.size, disabled, added };
+  }
+
   private startPeriodicZoneValidation(): void {
     if (this.zoneValidationTimer) {
       clearInterval(this.zoneValidationTimer);
@@ -566,36 +624,110 @@ export class PriceEngine {
   /**
    * Osveži zone za jednog korisnika (poziva se nakon save trading plan-a).
    */
-  async refreshUserZones(strapi: any, userId: number): Promise<void> {
-    // Ukloni sve zone ovog korisnika
-    this.removeUserZones(userId);
-
-    // Učitaj korisnika i njegove zone
+  async refreshUserZones(
+    strapi: any,
+    userId: number,
+  ): Promise<{ active: number; added: number; disabled: number }> {
+    // Učitaj korisnika PRE brisanja starih zona: ako je korisnik nestao ili je plan
+    // prazan, ne smemo da ostavimo engine bez ijedne zone (ili, gore, sa pola plana).
     const user = await strapi.db.query('plugin::users-permissions.user').findOne({
       where: { id: userId },
     });
 
-    if (!user) return;
+    const planStrategies: any[] = Array.isArray(user?.trading_plan?.strategies)
+      ? user.trading_plan.strategies
+      : [];
+    const isMonitorEnabled = !!user?.ai_monitor_enabled;
 
-    // Samo ako je monitoring omogućen
-    if (!user.ai_monitor_enabled) {
-      this.strapi.log.info(`[PriceEngine] User ${userId} has monitoring disabled, skipping zone load`);
-      return;
+    const reasonNoUser = !user ? 'user not found' : '';
+    const reasonNoMonitor = user && !isMonitorEnabled ? 'monitoring disabled' : '';
+    const activeIds = new Set(
+      planStrategies
+        .filter((s: any) => s && s.active !== false && (s.title || s.description))
+        .map((s: any) => String(s.id || ''))
+    );
+
+    // Svaka zona u memoriji mora da ima: korisnika, monitoring i AKTIVNU strategiju.
+    const shouldDisable = (zone: ActiveZone): string => {
+      if (reasonNoUser) return reasonNoUser;
+      if (reasonNoMonitor) return reasonNoMonitor;
+      if (!zone.strategyId) return 'strategy id missing';
+      if (!activeIds.has(String(zone.strategyId))) return 'strategy is OFF';
+      return '';
+    };
+
+    if (reasonNoUser || reasonNoMonitor) {
+      // Ništa ne sme da trguje — označi SVE zone ovog korisnika neaktivnim.
+      for (const zones of this.activeZones.values()) {
+        for (const z of zones) {
+          if (z.userId !== userId) continue;
+          this.disableZone(z, shouldDisable(z));
+        }
+      }
+      this.strapi.log.info(
+        `[PriceEngine] User ${userId}: ${reasonNoUser || reasonNoMonitor} — ${this.countUserZones(userId)} zone(s) disabled`
+      );
+      return { active: 0, added: 0, disabled: this.countUserZones(userId) };
     }
 
     const accountType = resolveTradingEnvironment(user);
     const result = parseTradingPlan(user, user.trading_plan, accountType as 'demo' | 'real');
 
-    for (const zone of result.zones) {
-      this.addZone(zone);
+    // 1) PRVO onemogući sve što više nije aktivno (strategija OFF, obrisana, promenjen TF…)
+    //    i ukloni ono što je uklonjeno iz plana.
+    let disabled = 0;
+    for (const [epicRaw, zones] of Array.from(this.activeZones.entries())) {
+      const epic = normalizeEpic(epicRaw);
+      const keep: ActiveZone[] = [];
+      for (const z of zones) {
+        if (z.userId !== userId) {
+          keep.push(z);
+          continue;
+        }
+        const reason = shouldDisable(z);
+        if (reason) {
+          this.disableZone(z, reason);
+          disabled++;
+          continue;
+        }
+        keep.push(z);
+      }
+      if (keep.length === zones.length) continue;
+      if (keep.length === 0) {
+        const env = this.resolveEpicEnvironment(epic, zones);
+        this.activeZones.delete(epic);
+        try {
+          const { getCapitalStreamForEnvironment } = require('./capital-stream');
+          const stream = getCapitalStreamForEnvironment(env);
+          if (stream) stream.unsubscribe(epic);
+        } catch {
+          /* WebSocket not available */
+        }
+      } else {
+        this.activeZones.set(epic, keep);
+      }
     }
 
-    this.strapi.log.info(`[PriceEngine] Refreshed zones for user ${userId}: ${result.zones.length} zones loaded`);
+    // 2) Zatim dodaj NOVE zone (idempotentno: ista zona se ne duplira).
+    let added = 0;
+    for (const zone of result.zones) {
+      if (!this.hasZoneForUser(zone)) {
+        this.addZone(zone);
+        added++;
+      }
+    }
+
+    this.strapi.log.info(
+      `[PriceEngine] Refreshed zones for user ${userId}: ${result.zones.length} active in plan, ` +
+      `${added} added, ${disabled} disabled`
+    );
     if (result.warnings.length > 0) {
       for (const warning of result.warnings) {
         this.strapi.log.warn(`[PriceEngine] 🟡 ${warning}`);
       }
     }
+
+    return { active: result.zones.length, added, disabled };
 
     // ============================================
     // FAZA 0: AI validacija zona (fire-and-forget)
@@ -673,6 +805,112 @@ export class PriceEngine {
     } catch {
       this.strapi.log.warn(`[PriceEngine] Could not create candle builder for ${epic}@${zone.timeframe}`);
     }
+  }
+
+  /**
+   * Označi zonu kao ONEMOGUĆENU bez uklanjanja iz mape.
+   *
+   * Zašto ne obrisati: procesiranje tick-a iterira kroz mapu zona. Ako je obrišemo
+   * usred prolaza (ili ako je drugi tick već uzeo referencu), zona bi mogla da se
+   * izvrši „na staro". Ovako zona ostaje ali je `active: false` i svaki prolaz je
+   * preskače — vidljivo u logu, bezbedno u svakom redosledu.
+   */
+  private disableZone(zone: ActiveZone, reason: string): void {
+    (zone as any).active = false;
+    (zone as any).disabledReason = reason;
+  }
+
+  /**
+   * Da li se ova zona još sme izvršiti — prema TRENUTNOM planu u bazi?
+   *
+   * Provera ide u bazu (nikad u keš) jer je to jedini izvor istine o tome šta je
+   * korisnik uključio. Fail-CLOSED: ako se stanje ne može pročitati, ne trgujemo.
+   */
+  private async isZoneStillTradable(zone: ActiveZone): Promise<{ ok: boolean; reason?: string }> {
+    try {
+      const user = await this.strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: zone.userId },
+        select: ['id', 'ai_monitor_enabled', 'trading_plan'],
+      });
+      if (!user) return { ok: false, reason: 'user not found' };
+      if (!user.ai_monitor_enabled) return { ok: false, reason: 'monitoring disabled' };
+
+      const strategies: any[] = Array.isArray(user.trading_plan?.strategies)
+        ? user.trading_plan.strategies
+        : [];
+      const strategy = zone.strategyId
+        ? strategies.find((s: any) => String(s?.id) === String(zone.strategyId))
+        : null;
+      if (!strategy) return { ok: false, reason: 'strategy no longer exists' };
+      if (strategy.active === false) return { ok: false, reason: 'strategy is OFF' };
+
+      // Ako je korisnik u međuvremenu ugasio zone (nema ih više u strategiji), stara
+      // zona iz memorije više ne sme da trguje.
+      const zones = Array.isArray(strategy.zones)
+        ? strategy.zones
+        : strategy.entryZoneMin != null && strategy.entryZoneMax != null
+          ? [{ min: strategy.entryZoneMin, max: strategy.entryZoneMax }]
+          : [];
+      if (zones.length === 0) return { ok: false, reason: 'strategy has no entry zones' };
+
+      const stillExists = zones.some((z: any) => {
+        const lo = Math.min(Number(z?.min), Number(z?.max));
+        const hi = Math.max(Number(z?.min), Number(z?.max));
+        return (
+          Math.abs(lo - zone.entryZoneMin) < 1e-9 &&
+          Math.abs(hi - zone.entryZoneMax) < 1e-9
+        );
+      });
+      if (!stillExists) return { ok: false, reason: 'zone was removed from the strategy' };
+
+      return { ok: true };
+    } catch (err: any) {
+      // Fail-closed: nepoznato stanje = ne trguj.
+      return { ok: false, reason: `plan check failed (${err?.message || 'unknown error'})` };
+    }
+  }
+
+  /** Označi alert kao preskočen umesto izvršen (da UI ne prikaže lažni trejd). */
+  private async markAlertSkipped(alertId: number, reason: string): Promise<void> {
+    try {
+      await this.strapi.db.query('api::ai-monitor.ai-monitor').update({
+        where: { id: alertId },
+        data: {
+          status: 'skipped',
+          is_auto_executed: false,
+          reasoning: `[SKIPPED] Not executed — ${reason}.`,
+        },
+      });
+    } catch (err: any) {
+      this.strapi.log.warn(`[PriceEngine] Could not mark alert #${alertId} as skipped: ${err.message}`);
+    }
+  }
+
+  /**
+   * Postoji li već identična zona za korisnika? (epic + timeframe + opseg + smer + strategija)
+   * Sprečava dupliranje pri višestrukom refresh-u.
+   */
+  private hasZoneForUser(zone: ActiveZone): boolean {
+    const epic = normalizeEpic(zone.epic);
+    const list = this.activeZones.get(epic) || [];
+    return list.some(
+      (z: any) =>
+        z.userId === zone.userId &&
+        z.strategyId === zone.strategyId &&
+        z.timeframe === zone.timeframe &&
+        z.zoneDirection === zone.zoneDirection &&
+        Math.abs(z.entryZoneMin - zone.entryZoneMin) < 1e-9 &&
+        Math.abs(z.entryZoneMax - zone.entryZoneMax) < 1e-9
+    );
+  }
+
+  /** Koliko zona jedan korisnik ima u memoriji (za log/dijagnostiku). */
+  private countUserZones(userId: number): number {
+    let n = 0;
+    for (const zones of this.activeZones.values()) {
+      n += zones.filter((z) => z.userId === userId).length;
+    }
+    return n;
   }
 
   /**
@@ -1008,6 +1246,10 @@ export class PriceEngine {
     }
     const isZoneGated = (z: any): boolean => {
       const gate = gateByUser.get(z.userId);
+      // Style-level session window (STYLE_PROFILES.sessions): scalping trguje samo u
+      // likvidnim satima (London + NY). Ostali stilovi imaju prazan spisak pa se ovde
+      // ništa ne menja za njih.
+      if (!isWithinStyleSessions(z.style)) return true;
       if (!gate) return false;
       // Prefer the LIVE per-strategy list; fall back to the zone's parsed copy when
       // the strategy id is unknown (legacy zone) so we never fail-open unexpectedly.
@@ -1018,6 +1260,9 @@ export class PriceEngine {
     // strategy), so the UI can explain why nothing is happening instead of going dark.
     const hiddenBySession: any[] = [];
     const zones = allZones.filter(z => {
+      // Zona koju je refresh označio neaktivnom (strategija OFF / obrisana) ne sme
+      // uopšte da uđe u obradu — ovo je prva, najjeftinija linija odbrane.
+      if ((z as any).active === false) return false;
       if (isZoneGated(z)) {
         hiddenBySession.push(z);
         return false;
@@ -1214,8 +1459,11 @@ export class PriceEngine {
       // Proveri cooldown — ne pozivaj LLM za istu zonu češće od 15 min
       const cooldownKey = `${zone.userId}:${zone.strategyId}`;
       const lastCheck = this.lastLLMCheck.get(cooldownKey) || 0;
-      if (Date.now() - lastCheck < this.LLM_COOLDOWN_MS) {
-        const remainingSec = Math.round((this.LLM_COOLDOWN_MS - (Date.now() - lastCheck)) / 1000);
+      // Cooldown skalira sa svećom i stilom (STYLE_PROFILES.cooldownCandles) — na 5m
+      // skalpu fiksnih 60s je preskakalo sveću, na 1H je zvalo LLM prečesto.
+      const llmCooldownMs = styleCooldownMs(zone.style, zone.timeframe);
+      if (Date.now() - lastCheck < llmCooldownMs) {
+        const remainingSec = Math.round((llmCooldownMs - (Date.now() - lastCheck)) / 1000);
         this.strapi.log.info(
           `[PriceEngine] ⏳ Cooldown active for zone ${zone.strategyId} user ${zone.userId} — ${Math.round(remainingSec / 60)}min ${remainingSec % 60}s remaining`
         );
@@ -1329,8 +1577,12 @@ export class PriceEngine {
       // KRAJ HARD LIMIT
       // ============================================
 
+      // Live spread (ask - bid) iz TICK-a: node ga koristi kao donji prag za SL
+      // (min × spread) i za costR filter. Bez toga scalping ne zna koliko ulaz košta.
+      const liveSpread = Math.abs(Number(tick?.ask) - Number(tick?.bid));
+
       const llmResult = await this.callLLMForConfirmation(
-        zone, candleEvent
+        zone, candleEvent, Number.isFinite(liveSpread) && liveSpread > 0 ? liveSpread : undefined
       );
 
       // Note: `this.stats.llmCalls` se nowa inkrementira u callLLMForConfirmation
@@ -2259,7 +2511,9 @@ Respond with this EXACT JSON structure. No other text:
             ? { suggestedMin: z.suggestedMin, suggestedMax: z.suggestedMax }
             : {}),
         })) : [],
-        styleDetected: ['swing', 'day_trading', 's_and_r', 's_and_d', 'combined'].includes(parsed.styleDetected)
+        // `scalping` MORA biti u listi: bez njega je AI analiza zona vraćala 'unknown'
+        // za skalperske strategije i stil se razilazio između validacije i runtime-a.
+        styleDetected: (['swing', 'day_trading', 'scalping', 's_and_r', 's_and_d', 'combined'] as string[]).includes(parsed.styleDetected)
           ? parsed.styleDetected : 'unknown',
         summary: parsed.summary || 'No summary provided',
       };
@@ -2484,7 +2738,9 @@ Respond with this EXACT JSON structure. No other text:
    */
   private async callLLMForConfirmation(
     zone: ActiveZone,
-    candleEvent: CandleCloseEvent
+    candleEvent: CandleCloseEvent,
+    /** Live spread (ask - bid) u ceni; prosleđuje se node funnel-u (SL floor + costR). */
+    spread?: number
   ): Promise<LLMConfirmation> {
     try {
       const { getUserAiConfig, callLLM } = await import('../api/agent/services/agent.js');
@@ -2699,6 +2955,8 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         requireConfirmationCandle: zone.requireConfirmationCandle === true,
         avoidRangingMarket: zone.avoidRangingMarket === true,
         prevCandle: prevCandleForGate,
+        // Scalping filteri: stop mora biti bar min×spread, a trosak (spread/R) ispod maxCostR.
+        spread,
       });
 
       this.strapi.log.info(
@@ -2777,49 +3035,52 @@ Last Analyzed: ${hoursSinceAnalysis}h ago`;
             return `## TRADING STYLE: SCALPING
 RULES:
 - Focus on IMMEDIATE rejection signals on the candle itself
-- Volume must spike (high relative to recent candles) — low volume = ranging, DO NOT enter
 - Enter on the signal candle itself; do NOT wait for confirmation candles
-- Higher timeframe trend is LESS important — micro-structure and order flow matter more
+- Do NOT invent extra confluence: if the zone, direction and candle reaction are valid, APPROVE
 - The entry zone is tight; any hesitation from price means skip
+- Do NOT judge volume — volume is not available for this instrument type and is already
+  accounted for by the spread/cost filter in the system
 - Confidence < 60 = skip, no matter what`;
           case 'swing':
             return `## TRADING STYLE: SWING
 RULES:
 - You receive ${styleCandleCount} candles of context — use ALL of them to assess the full setup
-- Look for a clear Price Action signal that user wrote in strategy FIRST
-- Then look for CONFIRMATION — the next 1-2 candles must move in the expected direction
-- Volume must confirm: high volume on PA signal + increasing volume on confirmation candles
-- Low volume during the PA signal = ranging = DO NOT enter
-- The entry should be on the 3rd+ candle after the PA signal, NEVER on the signal candle itself
-- Higher timeframe trend is CRITICAL — must be aligned. If HT trend conflicts, require EXTRA confirmation
-- Only enter if you can clearly see: PA signal → confirmation → valid retest of zone`;
+- Look for the Price Action signal that the user wrote in the strategy FIRST
+- Then look for CONFIRMATION — the following 1-2 candles must move in the expected direction
+- Do NOT judge volume — it is not available for this instrument type and is already
+  accounted for by the spread/cost filter in the system
+- The entry should come AFTER the PA signal, NEVER on the signal candle itself
+- Trend alignment is CRITICAL for swing: reject when the structure clearly contradicts it
+- Only approve when you can clearly see: PA signal → confirmation → valid retest of zone`;
           case 's_and_r':
-            return `## TRADING STYLE: SUPPORT & RESISTANCE
+            return `## TRADING STYLE: SUPPORT & RESISTANCE (mean-reversion)
 RULES:
 - Focus on STRUCTURAL levels (Support/Resistance), NOT EMAs or VWAP
 - Price must approach a key S/R level and show a clear rejection (long wick, small body)
-- Volume must confirm the rejection — low volume at S/R = fakeout, DO NOT enter
-- Wait for the candle AFTER the rejection to confirm direction before entering
+- Trading AGAINST the short-term trend FROM a level is this style's NORMAL setup —
+  do NOT reject a valid level rejection just because the trend points the other way
+- Wait for the candle to close with the rejection before approving
 - Higher timeframe S/R levels carry more weight than lower timeframe ones
-- If price is between two S/R levels with no clear bias → it is ranging → DO NOT enter`;
+- Reject only genuine chop: price stuck between two levels with no rejection at either`;
           case 's_and_d':
-            return `## TRADING STYLE: SUPPLY & DEMAND
+            return `## TRADING STYLE: SUPPLY & DEMAND (mean-reversion)
 RULES:
-- Focus ONLY on Supply/Demand zones from high-volume candles — ignore S/R and EMAs unless very close
+- Focus ONLY on Supply/Demand zones — ignore S/R and EMAs unless very close
 - Price must enter the S/D zone and show a clear rejection pattern (pinbar, engulfing)
-- Volume is your PRIMARY filter: the S/D zone must have been created with high volume
-- Low volume in the zone = weak zone = DO NOT enter
-- Wait for the candle to close INSIDE the S/D zone with a rejection wick
-- The next candle should confirm direction before entry`;
+- Trading AGAINST the short-term trend FROM a zone is NORMAL for this style —
+  do NOT reject a valid zone rejection just because the trend points the other way
+- Do NOT judge volume — it is not available for this instrument type; judge the zone by
+  the candle reaction itself (how price left the zone)
+- The candle must close inside (or just outside) the zone WITH a rejection wick`;
           case 'combined':
             return `## TRADING STYLE: COMBINED
 RULES:
 - ALL levels are equally important: EMAs, S/R, S/D zones, VWAP
 - Cross-reference multiple confirmations before entering
-- Do NOT enter if only ONE level confirms but others contradict
-- Volume must support the move across all timeframes
-- If you can see conflicting signals between different types of levels → it is ranging → DO NOT enter
-- Wait for at least 2 levels to align with the price action signal before entering`;
+- Do NOT approve if only ONE level confirms and the others clearly contradict
+- Do NOT judge volume — it is not available for this instrument type
+- If different level types clearly conflict → treat it as chop → DO NOT enter
+- Approve when at least 2 level types align with the price action signal`;
           default: // day_trading
             return `## TRADING STYLE: DAY TRADING
 RULES:
@@ -3398,6 +3659,24 @@ requirements that are literally listed in the strategy description or the checkl
     //    autoExecute se kontroliše preko Trading Settings → Auto Execute Toggle
     // ============================================
     if (zone.autoExecute && alertId) {
+      // ============================================
+      // ZADNJA LINIJA ODBRANE: proveri plan u BAZI pre slanja naloga
+      // ============================================
+      // Zona u memoriji može biti zastarela (strategija ugašena u UI, monitoring
+      // isključen, strategija obrisana). Bez ove provere engine je izvršavao trade
+      // iako je korisnik sve isključio — jedina zaštita bila je provera PRI PARSIRANJU.
+      // Ovo je namerno tik pre naloga (najmanji prozor za trku sa UI-jem).
+      const planState = await this.isZoneStillTradable(zone);
+      if (!planState.ok) {
+        this.strapi.log.warn(
+          `[PriceEngine] ⛔ SKIPPING execution for ${zone.pair} / "${zone.strategyName}": ${planState.reason}. ` +
+          `(zone was loaded from an older plan — it will be disabled now)`
+        );
+        this.disableZone(zone, planState.reason || 'strategy inactive');
+        await this.markAlertSkipped(alertId, planState.reason || 'strategy inactive');
+        return;
+      }
+
       this.strapi.log.info(
         `[PriceEngine] ⚡ Auto-executing ${direction} ${finalSize} ${zone.pair} @ ${entryPrice} (no delay)...`
       );
@@ -3518,11 +3797,17 @@ requirements that are literally listed in the strategy description or the checkl
               environment: zone.environment,
               epic: zone.epic,
               positionId: orderResult.positionId,
+              // Stil + timeframe vode izlaznu politiku (scalping: 100% na 1R,
+              // 0.5×ATR trail, time-stop) — vidi resolveExitPolicy.
+              style: zone.style,
+              timeframeMs: timeframeMs(zone.timeframe),
               direction: direction as 'BUY' | 'SELL',
               entryLevel: trackedEntry,
               stopLoss: trackedSl,
               takeProfit: trackedTp,
-              partialTpEnabled: zone.partialTpEnabled !== false,
+              // Menadžer poštuje strategiju; nedefinisano prepušta odluku profilu stila.
+              partialTpEnabled: zone.partialTpEnabled,
+              partialTpExplicit: zone.partialTpExplicit === true,
               size: finalSize,
               partialDone: false,
               // ATR(14) at entry — drives the volatility-aware trailing stop.
@@ -3533,6 +3818,8 @@ requirements that are literally listed in the strategy description or the checkl
               // entry candles at the trade's OWN timeframe.
               setupSnapshot: buildSetupSnapshot({
                 source: 'price-engine',
+                approvalPath: 'trade_manager',
+                tradeOrigin: 'engine',
                 reasoning: llmResult.reasoning,
                 confidence: llmResult.confidence,
                 strategyName: zone.strategyName,
@@ -3802,7 +4089,7 @@ requirements that are literally listed in the strategy description or the checkl
     // ============================================
     // NIVO 3: AI DYNAMIC — PE izračunava iz dostupnih podataka
     // ============================================
-    const dynamicRR = this.calculateDynamicRR(llmResult, candleEvent, atr, entryPrice);
+    const dynamicRR = this.calculateDynamicRR(llmResult, candleEvent, atr, entryPrice, zone.style);
     return { ratio: dynamicRR, source: 'ai_dynamic_calculated' };
 
     // NIVO 4: DEFAULT (1:2) — ovo se nikad ne bi trebalo desiti jer calculateDynamicRR uvek vraća >= 1.0
@@ -3823,14 +4110,17 @@ requirements that are literally listed in the strategy description or the checkl
     llmResult: LLMConfirmation,
     candleEvent: CandleCloseEvent,
     atr: number,
-    entryPrice: number
+    entryPrice: number,
+    tradingStyle?: string
   ): number {
     return calculateDynamicRR(
       llmResult.confidence,
       candleEvent.candle,
       llmResult.direction,
       entryPrice,
-      atr
+      atr,
+      undefined,
+      tradingStyle // bazni RR iz STYLE_PROFILES (scalping = niži)
     );
   }
 
@@ -4107,12 +4397,24 @@ requirements that are literally listed in the strategy description or the checkl
     for (const z of zones) {
       const gate = gateByUser.get(z.userId);
       if (!gate) continue;
-      const live = z.strategyId ? gate.byStrategyId.get(z.strategyId) : undefined;
-      const sessions = live !== undefined ? live : (Array.isArray(z.inactiveSessions) ? z.inactiveSessions : []);
-      if (sessions.length === 0) continue;
-      if (!isStrategyGatedBySessions(gate.byStrategyId, z.strategyId, z.inactiveSessions, gate.timeZone)) continue;
 
-      const key = `session_gate:${z.userId}:${z.strategyId || z.strategyName || '?'}`;
+      // TWO causes, both must reach the UI the same way:
+      //  - the STYLE only trades certain sessions (scalping → London + NY);
+      //  - the user ticked a session OFF on the strategy (inactiveSessions).
+      const styleAllowed = getStyleProfile(z.style).sessions;
+      const styleBlocked = styleAllowed.length > 0 && !isWithinStyleSessions(z.style);
+
+      const live = z.strategyId ? gate.byStrategyId.get(z.strategyId) : undefined;
+      const inactive = live !== undefined ? live : (Array.isArray(z.inactiveSessions) ? z.inactiveSessions : []);
+      const inactiveGated = inactive.length > 0 &&
+        isStrategyGatedBySessions(gate.byStrategyId, z.strategyId, z.inactiveSessions, gate.timeZone);
+
+      if (!styleBlocked && !inactiveGated) continue;
+
+      const cause: 'inactive' | 'style_window' = inactiveGated ? 'inactive' : 'style_window';
+      const blocked = cause === 'style_window' ? sessionsBlockedByStyle(styleAllowed) : inactive;
+
+      const key = `session_gate:${z.userId}:${z.strategyId || z.strategyName || '?'}:${cause}`;
       if (seen.has(key)) continue;
       seen.add(key);
 
@@ -4120,11 +4422,15 @@ requirements that are literally listed in the strategy description or the checkl
       if (Date.now() - last < 300_000) continue;
       this.sessionGateLogAt.set(key, Date.now());
 
-      const names = sessions.map((id: string) => getTradingSession(id)?.label || id).join(', ');
+      // Name only the session that is ACTUALLY running now, never one that ended.
+      const activeNow = sessionsActiveNow(blocked);
+      const shown = activeNow.length > 0 ? activeNow : blocked;
+      const names = shown.map((id: string) => getTradingSession(id)?.label || id).join(', ');
+
       // Compute the local + UTC resume time (first matching session's end).
       let resume = '';
       let resumeUtc = '';
-      for (const id of sessions) {
+      for (const id of shown) {
         const s = getTradingSession(id);
         if (!s) continue;
         const win = sessionLocalWindow(id, gate.timeZone);
@@ -4133,6 +4439,13 @@ requirements that are literally listed in the strategy description or the checkl
         if (win || s) break;
       }
 
+      const reason =
+        cause === 'style_window'
+          ? `the "${normalizeStyle(z.style)}" style trades only ${
+              styleAllowed.map((id: string) => getTradingSession(id)?.label || id).join(' + ')
+            }`
+          : `${names} session${shown.length > 1 ? 's' : ''} active`;
+
       this.emitSocketEvent('price-engine:log', {
         userId: z.userId,
         phase: 'session_gate',
@@ -4140,12 +4453,13 @@ requirements that are literally listed in the strategy description or the checkl
         pair: z.pair,
         timeframe: z.timeframe,
         strategyName: z.strategyName,
+        gateCause: cause,
         sessionNames: names,
         resumeAtLocal: resume,
         resumeAtUtc: resumeUtc,
         timeZone: gate.timeZone,
         message:
-          `⏸️ Paused — ${names} session${sessions.length > 1 ? 's' : ''} active` +
+          `⏸️ Paused — ${reason}` +
           `${resume ? ` (resumes ${resume} local${resumeUtc ? ` / ${resumeUtc} UTC` : ''})` : ''}. ` +
           `Strategy "${z.strategyName || 'n/a'}" is not trading.`,
         timestamp: Date.now(),

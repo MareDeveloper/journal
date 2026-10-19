@@ -329,6 +329,8 @@ export default {
         // Without these grants the routes answer 403 (see the note above).
         'api::trade.trade-chat.getThread',
         'api::trade.trade-chat.postMessage',
+        // "Activate rule" from the per-trade chat (creates the rule the chat offered).
+        'api::trade.trade-chat.createRule',
         // Trade Rules — user-authored rules shown on the Discipline page.
         'api::trade-rules.trade-rules.list',
         'api::trade-rules.trade-rules.createFromTrade',
@@ -341,7 +343,13 @@ export default {
         'api::tag.tag.update',
         'api::tag.tag.delete',
         'api::trading-plan.trading-plan.getMine',
+        // Trading-style presets (RR/gates/exit/sessions) za auto-fill forme.
+        'api::trading-plan.trading-plan.stylePresets',
+        // AI predlog naslova/opisa strategije po izabranom stilu.
+        'api::trading-plan.trading-plan.draftStrategy',
         'api::trading-plan.trading-plan.saveMine',
+        // One-off repair: sklanja iz strategija sesije koje stil ionako blokira.
+        'api::trading-plan.trading-plan.cleanupSessions',
         'api::trading-plan.trading-plan.analyze',
         'api::trading-plan.trading-plan.validateZones',
         // Learned Pattern (Playbook / Anti-Pattern memory)

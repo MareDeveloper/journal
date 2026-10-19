@@ -33,6 +33,7 @@
 
 import type { SLTPResult } from './sl-tp-calculator';
 import { calculateSLTP, calculateATRFromCandles } from './sl-tp-calculator';
+import { costInR, getStyleProfile, normalizeStyle } from './style-profile';
 
 // ================================================
 // TIPOVI
@@ -107,6 +108,14 @@ export interface NodeFunnelInput {
   /** Maksimalna strukturalna SL distanca (prag stiil-okvira). Opciono. */
   maxStructuralSLDistance?: number;
   /**
+   * Trenutni spread (ask - bid) iz live tick-a. Koristi se u `calculateSLTP` kao
+   * donji prag za SL (`minSlSpreadMult × spread`) i za costR filter (`maxCostR`).
+   * Bez njega scalping nema pojma koliko ga ulaz realno košta.
+   */
+  spread?: number;
+  /** Ukupna komisija po jedinici (ulaz+izlaz), 0 ako broker ne naplaćuje. */
+  commissionPerUnit?: number;
+  /**
    * Broj pending (neoznačenih) checklist stavki.
    *
    * Kada je > 0, node NIKADA ne daje 'accept' — Setup se prisilno šalje
@@ -179,6 +188,7 @@ export type NodeRejectCategory =
   | 'none'
   | 'sl_out_of_bounds'
   | 'rr_below_min'
+  | 'cost_too_high'             // spread(+komisija) pojede previše R-a (scalping filter)
   | 'primary_trend_against'     // trading-timeframe trend protiv smera
   | 'trend_not_confirmed'       // trendMode 'strict': neutral/unknown ne prolazi
   | 'rr_below_target'           // enforceTargetRR: actualRR < strategijin target
@@ -239,6 +249,19 @@ function resolveTrendMode(input: NodeFunnelInput): TrendMode {
 }
 
 /**
+ * Trend filter koji uvаžava STIL.
+ *
+ * S/R i S/D (mean-reversion sa nivoa) moraju da smeju protiv trenda: odbijanje sa
+ * resistance-a u uptrendu je njihov NORMALAN setup, a generički trend gate bi ga
+ * ubio. Za sve ostale stilove ponašanje ostaje nepromenjeno (`allowCounterTrend: false`).
+ */
+function resolveTrendModeForStyle(input: NodeFunnelInput): TrendMode {
+  const mode = resolveTrendMode(input);
+  if (getStyleProfile(input.tradingStyle).allowCounterTrend) return 'off';
+  return mode;
+}
+
+/**
  * Proceni wick rejection jačinu (0-100) na poslednjoj sveći.
  * Za BUY traži donji tail (long lower wick), za SELL gornji wick.
  */
@@ -290,11 +313,18 @@ function assessClosePosition(
  * 'ranging' = EMA20 i EMA50 su blizu (flat, nema trenda) ILI dolazi do čestih
  * promena smera (choppy/whipsaw) uz slabu separaciju EMA. 'trending' = EMA jasno
  * razdvojene i bez whipsaw-a. 'unknown' = nedovoljno podataka (ne blokira).
+ *
+ * PRAGOVI SU PO STILU: isti EMA20/50 rastojanje je za 4H swing signal trenda, a za 5m
+ * scalping može biti šum. Zato pragovi dolaze iz STYLE_PROFILES
+ * (trendingEmaSepPct / flatEmaSepPct / chopRatio), a ne iz hardkodovanih konstanti.
+ * Bez stila koriste se konzervativne (day_trading) vrednosti.
  */
 function assessMarketRegime(
   ctx: NodeFunnelInput['marketCtx'] | undefined,
-  price: number
+  price: number,
+  style?: string | null
 ): { regime: 'trending' | 'ranging' | 'unknown'; reason: string } {
+  const profile = getStyleProfile(style);
   const ema20 = ctx?.ema20;
   const ema50 = ctx?.ema50;
   const emaSepPct =
@@ -318,27 +348,22 @@ function assessMarketRegime(
 
   const trend = (ctx?.trend || '').toLowerCase();
 
-  // Pragovi EMA separacije (u % cene).
-  // `trending` = EMA dovoljno razdvojene za čitanje trenda. Ranije 0.25% je bilo
-  // previsoko — na 5m (i za kripto) EMA20/50 su često razdvojene < 0.25% i u
-  // pravom trendu, pa je gate sve svodio na `unknown` i blokirao trejdove.
-  // 0.12% je realniji prag (i dalje zahteva jasnu separaciju, ali ne traži
-  // ekstrem). `flat` prag je ispod njega da ne postoji mrtva zona.
-  const TRENDING_EMA_SEP_PCT = 0.12;
-  const FLAT_EMA_SEP_PCT = 0.08;
+  // Pragovi EMA separacije (u % cene) — po stilu.
+  const TRENDING_EMA_SEP_PCT = profile.trendingEmaSepPct;
+  const FLAT_EMA_SEP_PCT = profile.flatEmaSepPct;
 
-  // Jasno trending: EMA dobro razdvojene i bez izraženog whipsaw-a.
-  if (emaSepPct !== null && emaSepPct >= TRENDING_EMA_SEP_PCT && (chopRatio === null || chopRatio < 0.55)) {
+  // Jasno trending: EMA dovoljno razdvojene i bez izraženog whipsaw-a.
+  if (emaSepPct !== null && emaSepPct >= TRENDING_EMA_SEP_PCT && (chopRatio === null || chopRatio < profile.chopRatio)) {
     return {
       regime: 'trending',
-      reason: `EMA20/50 separated ${emaSepPct.toFixed(3)}% of price, no whipsaw`,
+      reason: `EMA20/50 separated ${emaSepPct.toFixed(3)}% of price (≥${TRENDING_EMA_SEP_PCT}% for this style), no whipsaw`,
     };
   }
 
   const flatEma = emaSepPct !== null && emaSepPct < FLAT_EMA_SEP_PCT;
   const choppy =
-    chopRatio !== null && chopRatio >= 0.55 && (emaSepPct === null || emaSepPct < 0.22);
-  const neutralFlat = trend === 'neutral' && (emaSepPct === null || emaSepPct < 0.15);
+    chopRatio !== null && chopRatio >= profile.chopRatio && (emaSepPct === null || emaSepPct < TRENDING_EMA_SEP_PCT * 1.8);
+  const neutralFlat = trend === 'neutral' && (emaSepPct === null || emaSepPct < FLAT_EMA_SEP_PCT * 1.9);
 
   if (flatEma || choppy || neutralFlat) {
     const bits: string[] = [];
@@ -382,6 +407,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
     riskRewardRatio: targetRR,
     tradingStyle: input.tradingStyle,
     maxStructuralSLDistance: input.maxStructuralSLDistance,
+    spread: input.spread,
   });
 
   // aktualni RR iz izračunatog SL/TP-a
@@ -419,6 +445,32 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
     };
   }
 
+  // 2b. TROŠAK U R — spread (+ komisija) ne sme da pojede previše planiranog rizika.
+  //
+  // Ovo je filter koji scalping najviše treba: kod 5m ulaza spread je realno 20-40%
+  // RR-a, pa trejd sa RR 1.4 može biti neto gubitnik i kad je smer tačan. Prag je iz
+  // STYLE_PROFILES (`maxCostR`) i skalira sa rizikom — nije vezan za instrument.
+  // Kada spread nije poznat, filter se preskače (nikad se ne odbija naslepo).
+  const spreadInput = Number(input.spread);
+  if (Number.isFinite(spreadInput) && spreadInput > 0 && sltp.stopLoss) {
+    const riskDistance = Math.abs(entryPrice - sltp.stopLoss);
+    const { costR } = costInR(spreadInput, riskDistance, Number(input.commissionPerUnit) || 0);
+    const profile = getStyleProfile(input.tradingStyle);
+    if (riskDistance > 0 && costR > profile.maxCostR) {
+      return {
+        classification: 'reject',
+        reason:
+          `Spread cost is ${(costR * 100).toFixed(0)}% of the risk (max ` +
+          `${(profile.maxCostR * 100).toFixed(0)}% for style "${normalizeStyle(input.tradingStyle)}") — ` +
+          `the stop is too tight relative to the spread.`,
+        rejectCategory: 'cost_too_high',
+        confidence: 0,
+        actualRR,
+        sltp,
+      };
+    }
+  }
+
   // 3. TRADING-TIMEFRAME trend PROTIV smera → odbaci (osim kada je trend režim 'off').
   //
   // Arhitektura: trend PRIMARNOG timeframe-a (timeframe na kom strategija trguje) je
@@ -427,7 +479,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   // confidence (vidi KORAK C). Zato se ovde NE traži "oba protiv" kao ranije.
   //
   // `trendMode: 'off'` isključuje ovaj filter (trend tada samo utiče na confidence).
-  const trendModeForGate = resolveTrendMode(input);
+  const trendModeForGate = resolveTrendModeForStyle(input);
   if (trendModeForGate !== 'off' && isTrendAgainst(input.primaryTrend, direction)) {
     return {
       classification: 'reject',
@@ -459,7 +511,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   //      'off'    → ništa ne odbija
   //      'soft'   → odbija samo ako je primarni trend PROTIV ('neutral' prolazi)  ← default
   //      'strict' → traži da primarni trend bude EKSPLICITNO usklađen ('neutral' = fail)
-  const trendMode = resolveTrendMode(input);
+  const trendMode = resolveTrendModeForStyle(input);
   if (trendMode !== 'off') {
     const primaryAgainst = isTrendAgainst(input.primaryTrend, direction);
     const primaryConfirmed = isTrendConfirmedAligned(input.primaryTrend, direction);
@@ -537,7 +589,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   //    is naturally small), so a range-averse strategy effectively never traded.
   //    We now fail-OPEN on 'unknown': only actual flat/choppy structure blocks.
   if (input.avoidRangingMarket) {
-    const regime = assessMarketRegime(input.marketCtx, entryPrice);
+    const regime = assessMarketRegime(input.marketCtx, entryPrice, input.tradingStyle);
     if (regime.regime === 'ranging') {
       return {
         classification: 'reject',

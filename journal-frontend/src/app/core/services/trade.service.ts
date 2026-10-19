@@ -4,7 +4,8 @@ import { Observable } from 'rxjs';
 import { map, switchMap } from 'rxjs/operators';
 import { environment } from '../../../environments/environment';
 import { AuthService } from './auth.service';
-import { TradeResponse, Trade, TradeChatThread } from '../models/trade.model';
+import { TradeResponse, Trade, TradeChatThread, ChatRuleScope } from '../models/trade.model';
+import { TradeRule } from '../models/trade-rule.model';
 import { catchError, throwError, tap } from 'rxjs';
 
 @Injectable({
@@ -42,6 +43,25 @@ export class TradeService {
   sendTradeChatMessage(id: string, message: string): Observable<{ data: TradeChatThread }> {
     return this.http.post<{ data: TradeChatThread }>(`${this.apiUrl}/trades/${id}/chat`, {
       message,
+    });
+  }
+
+  /**
+   * Activate a rule from THIS trade ("don't do this again").
+   *
+   * The backend builds the rule from the trade itself (its setup signature, or — for
+   * hand-opened trades — its pair + direction + entry-candle context), saves it as an
+   * active Trade Rule and returns it. It is then enforced by the engines on future
+   * entries and listed on the Discipline page.
+   */
+  createTradeRule(
+    id: string,
+    scope: ChatRuleScope = 'setup',
+    severity: 'block' | 'warning' = 'block'
+  ): Observable<{ data: TradeRule }> {
+    return this.http.post<{ data: TradeRule }>(`${this.apiUrl}/trades/${id}/rule`, {
+      scope,
+      severity,
     });
   }
 
