@@ -98,43 +98,33 @@ export function isStrategyInactiveBySession(
  * Same check as {@link isStrategyInactiveBySession}, but for a single session id list.
  * Exposed separately so callers that already normalised the list can reuse it.
  *
- * `timeZone` (optional, IANA): when set, the window boundaries are interpreted as
- * LOCAL WALL-CLOCK times in that zone. e.g. a user in Europe/Zagreb marks "Asia"
- * (00:00–09:00) off — they mean 00:00–09:00 on THEIR clock, which is the same
- * instants as 22:00–07:00 UTC. We shift the boundaries by the zone's current offset
- * (DST-correct) and compare against the UTC instant, so the pause matches the user's
- * wall clock. Omitted = the boundaries are read as UTC (legacy behaviour).
+ * SESSION WINDOWS ARE GLOBAL MARKET HOURS, ALWAYS EVALUATED IN UTC.
+ *
+ * `fromUtc`/`toUtc` in {@link TRADING_SESSIONS} describe real market opens/closes
+ * (London opens 07:00 UTC whether you live in Belgrade or Tokyo). `timeZone` must
+ * therefore NOT shift the window — it is only used for DISPLAY (see
+ * `sessionLocalWindow`), where the user sees the same window on their own clock.
+ *
+ * This used to shift the boundaries by the user's offset, which broke the gate:
+ * for a Europe/Belgrade user (+120) Australia (21:00–06:00 UTC) was evaluated as
+ * 19:00–04:00 UTC, so the strategy paused two hours early — every day — and the
+ * banner still claimed "Australia session active" when it was not. The `timeZone`
+ * parameter is kept for signature compatibility but no longer affects the result.
  */
 export function isInAnyInactiveSession(
   inactiveSessions: string[],
   now: Date = new Date(),
-  timeZone?: string | null
+  // Kept for signature compatibility; session windows are UTC market hours and must
+  // NOT be shifted (see the doc comment above).
+  _timeZone?: string | null
 ): boolean {
   if (inactiveSessions.length === 0) return false;
   const nowUtcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
-  // Offset to SUBTRACT from a local wall-clock boundary to get its UTC minute.
-  let offset = 0;
-  if (timeZone) {
-    try {
-      offset = zoneOffsetMinutes(timeZone, now);
-    } catch {
-      offset = 0;
-    }
-  }
+
   return inactiveSessions.some((id) => {
     const session = getTradingSession(id);
     if (!session) return false;
-    // Shift the (local) boundaries back into UTC minutes. Recompute `crossesMidnight`
-    // because a shift can turn a normal window into a wrapping one (and vice versa).
-    const fromUtc = (((session.fromUtc - offset) % 1440) + 1440) % 1440;
-    const toUtc = (((session.toUtc - offset) % 1440) + 1440) % 1440;
-    const shifted: TradingSession = {
-      ...session,
-      fromUtc,
-      toUtc,
-      crossesMidnight: fromUtc > toUtc,
-    };
-    return isTimeInSession(shifted, nowUtcMinutes);
+    return isTimeInSession(session, nowUtcMinutes);
   });
 }
 

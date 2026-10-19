@@ -3120,6 +3120,11 @@ ${checklistStr}
 
     // Only list the session(s) ACTUALLY running now (not every blocked one), so the
     // banner reads "Asia session active" instead of naming sessions that ended.
+    //
+    // ⚠️ The gate is evaluated in UTC (sessions are global market hours). If `activeNow`
+    // is empty while we are pausing, the gate and the clock disagree — say so instead of
+    // claiming a session is active. That mismatch is exactly what made this look like a
+    // wrong pause ("Australia session active" at 19:00 UTC, two hours before it opens).
     const activeNow = sessionsActiveNow(ids);
     const shown = activeNow.length > 0 ? activeNow : ids;
 
@@ -3141,7 +3146,11 @@ ${checklistStr}
               .map((id) => getTradingSession(id)?.label || id)
               .join(' + ')
           }`
-        : `${names} session active`;
+        : activeNow.length > 0
+          ? `${names} session active`
+          : // Defensive: the gate is pausing but no window is open per the UTC clock.
+            // Never present this as a normal session pause.
+            `inactive-session rule matched (${names}) but no session window is open in UTC right now`;
 
     this.strapi.log.info(
       `[AutoTrader] ⏸️ Paused — ${reason} — ${config.pair} / ${config.strategyName}` +
