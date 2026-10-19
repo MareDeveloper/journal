@@ -70,6 +70,15 @@ export default {
     },
     // Owner-only: Toggle Auto-Trade access for a user
     {
+      method: 'GET',
+      path: '/user-settings/auto-trade-diagnose',
+      handler: 'user-settings.diagnoseAutoTrade',
+      config: {
+        policies: [],
+        middlewares: [],
+      },
+    },
+    {
       method: 'POST',
       path: '/user-settings/toggle-auto-trade-access',
       handler: 'user-settings.toggleAutoTradeAccess',

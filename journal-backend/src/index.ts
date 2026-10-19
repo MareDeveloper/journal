@@ -379,6 +379,8 @@ export default {
         'api::user-settings.user-settings.toggleAutoExecute',
         'api::user-settings.user-settings.toggleAiTraderAccess',
         'api::user-settings.user-settings.toggleAutoTradeAccess',
+        // Diagnostika: zašto auto-trade ne trguje za datog korisnika.
+        'api::user-settings.user-settings.diagnoseAutoTrade',
       ];
 
       for (const action of permissionsToGrant) {
