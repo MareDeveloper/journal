@@ -1,5 +1,6 @@
 import { encrypt } from '../../../utils/encryption';
 import { isNewsProviderConfigured } from '../../../services/news-filter';
+import { isUserInAccessList, normalizeIdList } from '../../../services/access-list';
 import { TRADING_SESSIONS, sessionLocalWindow, isInAnyInactiveSession, getTradingSession, sessionsBlockedByStyle, sessionsActiveNow } from '../../../services/trading-sessions';
 import { getStyleProfile, isWithinStyleSessions } from '../../../services/style-profile';
 
@@ -196,8 +197,9 @@ export default {
           });
           if (ownerUser) {
             const rawAccess = ownerUser.ai_trader_access_users;
-            const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
-            hasAiTraderAccess = accessUsers.includes(numericId);
+            // Type-safe: a JSON column can hold "7"/null and `includes()` would deny a
+            // user the owner genuinely approved.
+            hasAiTraderAccess = isUserInAccessList(rawAccess, numericId);
           }
         } catch (e) {
           // Default to false on error
@@ -213,8 +215,7 @@ export default {
           });
           if (ownerUser) {
             const rawAccess = ownerUser.ai_auto_trade_users;
-            const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
-            hasAutoTradeAccess = accessUsers.includes(numericId);
+            hasAutoTradeAccess = isUserInAccessList(rawAccess, numericId);
           }
         } catch (e) {
           // Default to false on error
@@ -748,6 +749,123 @@ export default {
   },
 
   /**
+   * GET /user-settings/auto-trade-diagnose
+   *
+   * "Why is auto-trade not trading for user X?" — answered from the data the engines
+   * actually read, instead of guessing from the UI flag.
+   *
+   * IMPORTANT: `hasAutoTradeAccess` is only a UI permission (whether the toggle can be
+   * switched on). The engine's own gate is `ai_monitor_enabled` + a strategy with
+   * `autoTradeEnabled: true` + resolvable pairs. A user can therefore have access and
+   * still not trade — this endpoint reports every condition.
+   *
+   * Owner may inspect any user: ?userId=<id>. A regular user may only inspect themselves.
+   */
+  async diagnoseAutoTrade(ctx) {
+    const caller = ctx.state.user;
+    if (!caller) return ctx.unauthorized('You must be logged in');
+
+    try {
+      const callerId =
+        typeof caller.id === 'number'
+          ? caller.id
+          : /^\d+$/.test(String(caller.id))
+            ? parseInt(String(caller.id), 10)
+            : (await strapi.db.query('plugin::users-permissions.user').findOne({
+                where: { documentId: String(caller.id) },
+              }))?.id;
+      if (!callerId) return ctx.unauthorized('You must be logged in');
+
+      const ownerEmail = process.env.JOURNAL_USER_EMAIL;
+      if (!ownerEmail) {
+        return ctx.badRequest('JOURNAL_USER_EMAIL is not configured on this server');
+      }
+
+      const callerRow = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: callerId },
+      });
+      const isOwner = callerRow?.email === ownerEmail;
+
+      const requested = ctx.query?.userId;
+      const targetId = requested !== undefined ? Number(requested) : callerId;
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return ctx.badRequest(`Invalid userId: ${JSON.stringify(requested)}`);
+      }
+      if (!isOwner && targetId !== callerId) {
+        return ctx.forbidden('Only the owner can inspect another user');
+      }
+
+      const user = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { id: targetId },
+      });
+      if (!user) return ctx.notFound(`User ${targetId} does not exist`);
+
+      const owner = await strapi.db.query('plugin::users-permissions.user').findOne({
+        where: { email: ownerEmail },
+      });
+
+      const hasAccess = isUserInAccessList(owner?.ai_auto_trade_users, targetId);
+      const hasAiTrader = isUserInAccessList(owner?.ai_trader_access_users, targetId);
+
+      const strategies: any[] = Array.isArray(user.trading_plan?.strategies)
+        ? user.trading_plan.strategies
+        : [];
+      const autoStrategy = strategies.find(
+        (s: any) => s && s.autoTradeEnabled === true && s.active !== false && s.title,
+      );
+
+      // The engine's own gate, in the same order auto-trader.ts applies it.
+      const blocking: string[] = [];
+      if (!user.ai_monitor_enabled) blocking.push('ai_monitor_enabled is false — engine skips this user');
+      if (!autoStrategy) {
+        blocking.push(
+          'no strategy with autoTradeEnabled: true AND active !== false — nothing to auto-trade',
+        );
+      } else if (!Array.isArray(autoStrategy.pairs) || autoStrategy.pairs.length === 0) {
+        blocking.push(`strategy "${autoStrategy.title}" has no pairs — engine skips it`);
+      }
+      if (!hasAccess) {
+        blocking.push("user is NOT in the owner's ai_auto_trade_users list (UI toggle stays disabled)");
+      }
+
+      return {
+        data: {
+          userId: targetId,
+          email: user.email,
+          /** UI permission only — not the engine gate. */
+          hasAutoTradeAccess: hasAccess,
+          hasAiTraderAccess: hasAiTrader,
+          /** The engine's actual gates. */
+          aiMonitorEnabled: !!user.ai_monitor_enabled,
+          runsWhenLoggedOut: user.auto_trade_runs_logged_out !== false,
+          riskPercent: typeof user.ai_trader_risk_percent === 'number' ? user.ai_trader_risk_percent : 1.0,
+          environment: user.ai_trader_environment || null,
+          hasCapitalCredentials:
+            user.trading_provider === 'Capital' && !!user.api_key && !!user.api_identifier && !!user.api_password,
+          strategy: autoStrategy
+            ? {
+                id: autoStrategy.id,
+                title: autoStrategy.title,
+                style: autoStrategy.style || null,
+                timeframe: autoStrategy.timeframe || null,
+                pairs: Array.isArray(autoStrategy.pairs) ? autoStrategy.pairs : [],
+                inactiveSessions: Array.isArray(autoStrategy.inactiveSessions)
+                  ? autoStrategy.inactiveSessions
+                  : [],
+              }
+            : null,
+          /** Raw stored list, so a type mismatch ("7" vs 7) is visible, not inferred. */
+          rawAccessList: owner?.ai_auto_trade_users ?? null,
+          blocking,
+        },
+      };
+    } catch (error: any) {
+      strapi.log.error('Auto-trade diagnose failed:', error);
+      return ctx.badRequest(error.message);
+    }
+  },
+
+  /**
    * POST /user-settings/toggle-auto-trade-access
    * Toggle Auto-Trade approved permission for a user.
    * Body: { userId: number, allow: boolean }
@@ -793,18 +911,29 @@ export default {
         return ctx.forbidden('Only the app owner can manage Auto-Trade access');
       }
 
-      const rawAccess = dbUser.ai_auto_trade_users;
-      const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
+      // Normalizuj postojeću listu PRE upisa: JSON kolona može da sadrži "7", null ili
+      // mixed zapise — bez ovoga `includes()` u getMe() bi i dalje odbijao validne naloge.
+      const accessUsers = normalizeIdList(dbUser.ai_auto_trade_users);
 
+      // Target id MORA biti numerički. Ranije je `Number(garbage)` dao NaN i u listu bi
+      // otišao `null` — pristup je bio „odobren" a korisnik nikad nije dobio pristup.
       const targetId = Number(targetUserId);
+      if (!Number.isInteger(targetId) || targetId <= 0) {
+        return ctx.badRequest(
+          `Invalid userId: ${JSON.stringify(targetUserId)}. Expected the user's numeric id.`,
+        );
+      }
+
+      const target = await strapi.db
+        .query('plugin::users-permissions.user')
+        .findOne({ where: { id: targetId } });
+      if (!target) {
+        return ctx.notFound(`User ${targetId} does not exist`);
+      }
 
       let updatedList;
       if (allow) {
-        if (!accessUsers.includes(targetId)) {
-          updatedList = [...accessUsers, targetId];
-        } else {
-          updatedList = accessUsers;
-        }
+        updatedList = accessUsers.includes(targetId) ? accessUsers : [...accessUsers, targetId];
       } else {
         updatedList = accessUsers.filter(id => id !== targetId);
       }
@@ -814,11 +943,16 @@ export default {
         data: { ai_auto_trade_users: updatedList },
       });
 
-      strapi.log.info('[UserSettings] Auto-Trade access ' + (allow ? 'granted' : 'revoked') + ' for user ' + targetUserId + ' by owner (' + ownerEmail + ')');
+      strapi.log.info(
+        `[UserSettings] Auto-Trade access ${allow ? 'granted' : 'revoked'} for user ${targetId} ` +
+          `(${target.email}) by owner (${ownerEmail}). List is now: ${JSON.stringify(updatedList)}`,
+      );
 
       return {
         ok: true,
         autoTradeUsers: updatedList,
+        /** Šta korisnik treba da vidi posle reload-a (da se ne oslanja na keš). */
+        target: { id: targetId, email: target.email, hasAutoTradeAccess: allow },
       };
     } catch (error) {
       strapi.log.error('Failed to toggle Auto-Trade access:', error);

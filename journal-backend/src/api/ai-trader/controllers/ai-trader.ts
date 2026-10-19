@@ -3,6 +3,7 @@ import { MAX_REQUESTED_SIZE } from '../../../services/position-sizing';
 import { executeWithRetry } from '../../agent/services/capital-auth';
 import { resolveEpic } from '../../agent/services/market-data';
 import { isFuturesOrWalletCrypto } from '../../agent/services/market-hours';
+import { isUserInAccessList } from '../../../services/access-list';
 
 // Default instrument pairs (shown as fallback if Capital API is unreachable)
 const DEFAULT_PAIRS = [
@@ -36,9 +37,9 @@ async function hasAiTraderAccess(strapi, userId) {
       where: { email: ownerEmail },
     });
     if (!ownerUser) return false;
-    const rawAccess = ownerUser.ai_trader_access_users;
-    const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
-    return accessUsers.includes(userId);
+    // Type-safe: the JSON column may hold "7"/null, where a strict includes() would
+    // deny a user the owner genuinely approved.
+    return isUserInAccessList(ownerUser.ai_trader_access_users, userId);
   } catch (e) {
     return false;
   }
@@ -64,9 +65,7 @@ async function hasAutoTradeAccess(strapi, userId) {
       where: { email: ownerEmail },
     });
     if (!ownerUser) return false;
-    const rawAccess = ownerUser.ai_auto_trade_users;
-    const accessUsers: number[] = Array.isArray(rawAccess) ? rawAccess : [];
-    return accessUsers.includes(userId);
+    return isUserInAccessList(ownerUser.ai_auto_trade_users, userId);
   } catch (e) {
     return false;
   }
