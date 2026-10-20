@@ -14,6 +14,20 @@ import { AuthService } from '../../core/services/auth.service';
 import { CommonModule } from '@angular/common';
 import { CaptchaComponent } from '../shared/captcha/captcha.component';
 import { environment } from '../../../environments/environment';
+import {
+  INCOMPLETE_FORM_MESSAGE,
+  syncFormFromDom,
+  type DomFieldBinding,
+} from '../../core/utils/autofill-sync';
+
+/** Inputs that autofill can fill without Angular noticing (see autofill-sync.ts). */
+const REGISTER_FIELDS: DomFieldBinding[] = [
+  { id: 'username', control: 'username' },
+  { id: 'email', control: 'email' },
+  { id: 'password', control: 'password' },
+  { id: 'passwordConfirmation', control: 'passwordConfirmation' },
+  { id: 'terms', control: 'terms' },
+];
 
 /**
  * Mirrors the server-side policy in `password-policy.ts` so the user gets instant
@@ -86,6 +100,15 @@ export class RegisterComponent implements OnInit {
 
   ngOnInit(): void {}
 
+  /**
+   * Template hook for `(blur)` — reconciles autofilled values as soon as a field loses
+   * focus, so validation state is correct before the user submits.
+   * Public because Angular templates cannot call private members.
+   */
+  syncFromDomFromTemplate(): void {
+    this.registerForm.markAllAsTouched();
+  }
+
   // ===== password UX helpers =====
 
   get passwordValue(): string {
@@ -135,10 +158,21 @@ export class RegisterComponent implements OnInit {
   }
 
   onSubmit(): void {
-    if (this.registerForm.invalid || this.isSubmitting) return;
+    // Autofill writes into the DOM without emitting `input`, leaving the FormGroup
+    // `invalid` while the fields look filled. Reconcile BEFORE validating.
+    syncFormFromDom(this.registerForm, REGISTER_FIELDS);
+    if (this.isSubmitting) return;
+
+    if (this.registerForm.invalid) {
+      this.registerForm.markAllAsTouched();
+      this.errorMessage = this.passwordError || INCOMPLETE_FORM_MESSAGE;
+      return;
+    }
 
     if (this.captchaEnabled && !this.captchaToken) {
-      this.errorMessage = 'Please complete the CAPTCHA verification.';
+      // Invisible widget that expired/failed — request a fresh challenge.
+      this.captcha?.reset();
+      this.errorMessage = 'The security check expired. Please verify again.';
       return;
     }
 

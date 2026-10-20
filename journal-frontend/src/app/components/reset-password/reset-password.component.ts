@@ -7,12 +7,23 @@ import { AuthService } from '../../core/services/auth.service';
 import { CaptchaComponent } from '../shared/captcha/captcha.component';
 import { environment } from '../../../environments/environment';
 import {
+  INCOMPLETE_FORM_MESSAGE,
+  syncFormFromDom,
+  type DomFieldBinding,
+} from '../../core/utils/autofill-sync';
+import {
   passwordPolicyError,
   passwordPolicyValidator,
   passwordStrength,
   STRENGTH_CLASSES,
   STRENGTH_LABELS
 } from '../../core/validators/password.validator';
+
+/** Inputs that autofill can fill without Angular noticing (see autofill-sync.ts). */
+const RESET_FIELDS: DomFieldBinding[] = [
+  { id: 'password', control: 'password' },
+  { id: 'passwordConfirmation', control: 'passwordConfirmation' },
+];
 
 @Component({
   selector: 'app-reset-password',
@@ -61,6 +72,14 @@ export class ResetPasswordComponent implements OnInit {
     }
   }
 
+  /**
+   * Template hook for `(blur)` — reconciles autofilled values as soon as a field loses
+   * focus. Public because Angular templates cannot call private members.
+   */
+  syncFromDomFromTemplate(): void {
+    this.resetForm.markAllAsTouched();
+  }
+
   get passwordValue(): string {
     return this.resetForm.get('password')?.value ?? '';
   }
@@ -86,10 +105,20 @@ export class ResetPasswordComponent implements OnInit {
   }
 
   onSubmit(): void {
-    if (this.resetForm.invalid || this.isSubmitting || !this.code) return;
+    // Autofill writes into the DOM without emitting `input` — reconcile first.
+    syncFormFromDom(this.resetForm, RESET_FIELDS);
+    if (this.isSubmitting) return;
+
+    if (this.resetForm.invalid || !this.code) {
+      this.resetForm.markAllAsTouched();
+      this.errorMessage = this.passwordError || INCOMPLETE_FORM_MESSAGE;
+      return;
+    }
 
     if (this.captchaEnabled && !this.captchaToken) {
-      this.errorMessage = 'Please complete the CAPTCHA verification.';
+      // Invisible widget that expired/failed — request a fresh challenge.
+      this.captcha?.reset();
+      this.errorMessage = 'The security check expired. Please verify again.';
       return;
     }
 

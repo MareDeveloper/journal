@@ -6,6 +6,13 @@ import { AuthService } from '../../core/services/auth.service';
 import { CommonModule } from '@angular/common';
 import { CaptchaComponent } from '../shared/captcha/captcha.component';
 import { environment } from '../../../environments/environment';
+import { syncFormFromDom, type DomFieldBinding } from '../../core/utils/autofill-sync';
+
+/** Inputs that autofill can fill without Angular noticing (see autofill-sync.ts). */
+const LOGIN_FIELDS: DomFieldBinding[] = [
+  { id: 'identifier', control: 'identifier' },
+  { id: 'password', control: 'password' },
+];
 
 @Component({
   selector: 'app-login',
@@ -57,23 +64,13 @@ export class LoginComponent implements OnInit {
    * straight into the input elements WITHOUT emitting an `input` event. Angular's
    * Reactive Forms only learn about changes through those events, so the FormGroup
    * stays `invalid` while the fields look filled in — and the submit button, bound to
-   * `loginForm.invalid`, stays disabled. The user sees a grey button and cannot log in
-   * at all (desktop works because typing emits `input`).
+   * `loginForm.invalid`, stayed disabled. The user saw a grey button and could not log
+   * in at all (desktop worked because typing emits `input`).
    *
-   * Reads by element id, which is stable in the template. Never overwrites a value the
-   * user typed (only assigns when it actually differs) so change detection stays quiet.
+   * Delegates to the shared helper so every auth form behaves identically.
    */
   private syncFromDom(): void {
-    if (typeof document === 'undefined') return;
-    const read = (id: string): string =>
-      (document.getElementById(id) as HTMLInputElement | null)?.value ?? '';
-
-    const controls = this.loginForm.controls;
-    const identifier = read('identifier');
-    const password = read('password');
-
-    if (controls['identifier'].value !== identifier) controls['identifier'].setValue(identifier);
-    if (controls['password'].value !== password) controls['password'].setValue(password);
+    syncFormFromDom(this.loginForm, LOGIN_FIELDS);
   }
 
   /**

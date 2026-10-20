@@ -6,6 +6,13 @@ import { AuthService } from '../../core/services/auth.service';
 import { CommonModule } from '@angular/common';
 import { CaptchaComponent } from '../shared/captcha/captcha.component';
 import { environment } from '../../../environments/environment';
+import {
+  syncFormFromDom,
+  type DomFieldBinding,
+} from '../../core/utils/autofill-sync';
+
+/** Inputs that autofill can fill without Angular noticing (see autofill-sync.ts). */
+const FORGOT_FIELDS: DomFieldBinding[] = [{ id: 'email', control: 'email' }];
 
 @Component({
   selector: 'app-forgot-password',
@@ -34,11 +41,29 @@ export class ForgotPasswordComponent implements OnInit {
 
   ngOnInit(): void {}
 
+  /**
+   * Template hook for `(blur)` — reconciles autofilled values as soon as the field loses
+   * focus. Public because Angular templates cannot call private members.
+   */
+  syncFromDomFromTemplate(): void {
+    this.forgotForm.markAllAsTouched();
+  }
+
   onSubmit(): void {
-    if (this.forgotForm.invalid || this.isSubmitting) return;
+    // Autofill writes into the DOM without emitting `input` — reconcile first.
+    syncFormFromDom(this.forgotForm, FORGOT_FIELDS);
+    if (this.isSubmitting) return;
+
+    if (this.forgotForm.invalid) {
+      this.forgotForm.markAllAsTouched();
+      this.errorMessage = 'Enter a valid email address.';
+      return;
+    }
 
     if (this.captchaEnabled && !this.captchaToken) {
-      this.errorMessage = 'Please complete the CAPTCHA verification.';
+      // Invisible widget that expired/failed — request a fresh challenge.
+      this.captcha?.reset();
+      this.errorMessage = 'The security check expired. Please verify again.';
       return;
     }
 
