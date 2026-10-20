@@ -50,17 +50,68 @@ export class LoginComponent implements OnInit {
     }
   }
 
+  /**
+   * Pull the REAL values out of the DOM into the Angular form.
+   *
+   * WHY: mobile password managers, autofill services and some in-app browsers write
+   * straight into the input elements WITHOUT emitting an `input` event. Angular's
+   * Reactive Forms only learn about changes through those events, so the FormGroup
+   * stays `invalid` while the fields look filled in — and the submit button, bound to
+   * `loginForm.invalid`, stays disabled. The user sees a grey button and cannot log in
+   * at all (desktop works because typing emits `input`).
+   *
+   * Reads by element id, which is stable in the template. Never overwrites a value the
+   * user typed (only assigns when it actually differs) so change detection stays quiet.
+   */
+  private syncFromDom(): void {
+    if (typeof document === 'undefined') return;
+    const read = (id: string): string =>
+      (document.getElementById(id) as HTMLInputElement | null)?.value ?? '';
+
+    const controls = this.loginForm.controls;
+    const identifier = read('identifier');
+    const password = read('password');
+
+    if (controls['identifier'].value !== identifier) controls['identifier'].setValue(identifier);
+    if (controls['password'].value !== password) controls['password'].setValue(password);
+  }
+
+  /**
+   * Template hook for `(blur)` — reconciles autofilled values as soon as a field loses
+   * focus, so the form (and its field errors) is already correct before the user submits.
+   * Public because Angular templates cannot call private members.
+   */
+  syncFromDomFromTemplate(): void {
+    this.syncFromDom();
+    this.loginForm.markAllAsTouched();
+  }
+
   onSubmit(): void {
-    if (this.loginForm.invalid || this.isSubmitting) return;
+    // Autofill must be reconciled BEFORE validating — otherwise a filled-in form is
+    // rejected as empty (see syncFromDom).
+    this.syncFromDom();
+
+    if (this.isSubmitting) return;
+
+    if (this.loginForm.invalid) {
+      // Say what is missing instead of leaving a dead button (see the template).
+      this.loginForm.markAllAsTouched();
+      this.errorMessage = 'Please enter your email and password.';
+      return;
+    }
+
+    this.errorMessage = '';
+    this.infoMessage = '';
 
     if (this.captchaEnabled && !this.captchaToken) {
-      this.errorMessage = 'Please complete the CAPTCHA verification.';
+      // The widget is usually invisible (managed) and solves itself — if its token is
+      // missing it has expired or failed. Ask for a fresh challenge explicitly.
+      this.captcha?.reset();
+      this.errorMessage = 'The security check expired. Please verify again.';
       return;
     }
 
     this.isSubmitting = true;
-    this.errorMessage = '';
-    this.infoMessage = '';
 
     const { rememberMe, ...credentials } = this.loginForm.value;
     const payload: any = { ...credentials };
