@@ -1083,6 +1083,34 @@ async function moveStopLoss(strapi: any, rule: TrackedRule, level: number): Prom
   const isBuy = rule.direction === 'BUY';
   const current = rule.currentStopLoss ?? rule.stopLoss;
 
+  // CEILING — the stop never passes 25% of the entry→TP distance.
+  //
+  // This is the model's hard edge: BE at 50%, one move to 25% at 75%, then the stop
+  // stays put and the TARGET is the exit. Without this cap a stop that keeps chasing
+  // price ends up at/near the target, the broker drops `profitLevel`, and the trade
+  // silently stops following the plan (that is the reported "TP disappeared" bug).
+  //
+  // Applied HERE, not only in nextTrailStop(), so no caller (and no future one) can
+  // move the stop past the line by accident.
+  const tp = Number(rule.takeProfit);
+  if (Number.isFinite(tp) && tp > 0) {
+    const profit = Math.abs(tp - rule.entryLevel);
+    if (profit > 0) {
+      const ceiling = isBuy
+        ? rule.entryLevel + profit * 0.25
+        : rule.entryLevel - profit * 0.25;
+      const beyondCeiling = isBuy ? level > ceiling : level < ceiling;
+      if (beyondCeiling) {
+        strapi.log.warn(
+          `[TradeManager] ⛔ Capping SL ${level.toFixed(5)} → ${ceiling.toFixed(5)} for ` +
+          `${rule.direction} ${rule.positionId}: the stop may not pass 25% of the way to TP ` +
+          `${tp} (entry ${rule.entryLevel}). The target stays live.`
+        );
+        level = ceiling;
+      }
+    }
+  }
+
   // Ratchet: only ever tighten.
   if (isBuy && level <= current) return true; // already at/above — nothing to do
   if (!isBuy && level >= current) return true;
@@ -1141,43 +1169,29 @@ async function persistStopToJournal(strapi: any, rule: TrackedRule, level: numbe
     // best-effort only
   }
 }
-
-/**
- * Trailing stop after the 1R partial has fired.
- *
- * The 50% partial + SL→breakeven happen at 1R (see firePartialAndBreakeven). This
- * function then ratchets the stop ONCE, once price is deep in profit:
- *
- *   at 75% of the entry→TP distance → SL to 25% of that distance
- *
- * Deliberately LOOSER than an earlier design that moved the stop to 25% at only
- * 50% of profit: that intermediate step sat inside the normal pullback range and
- * got shaken out of otherwise-good runners right before they continued to TP.
- * Waiting until 75% (and stopping at 25% profit, not 50%) gives the trade room to
- * retest without giving back the locked profit.
- *
- * Guarded by `trailStage` so it fires at most once and never moves the SL backwards.
- */
+ 
 /**
  * Pure trailing-step decision for a tracked rule.
  *
- * MODEL (post-1R, after breakeven is confirmed):
- *   Trail the stop at a VOLATILITY BUFFER behind price:
- *     BUY  → SL = price − (ATR × multiplier)
- *     SELL → SL = price + (ATR × multiplier)
- *   The stop only ever moves in the favourable direction (ratchet).
+ * MODEL (post-1R, after breakeven is confirmed) — ONE step, then it STOPS:
  *
- * WHY ATR: a fixed %-of-profit level can sit inside the instrument's normal
- * pullback range and clip an otherwise-good runner (exactly what happened on a
- * real XAU/USD trade). An ATR buffer scales with the instrument's own noise, so a
- * routine retest does not touch the stop, and it adapts per instrument.
+ *   entry ─50%─ BE ─75%─ SL→25% ───────── TP
+ *                       ↑ moved here once, never again
  *
- * FALLBACK: when no ATR is available, keep the previous fixed step
- * (at 75% of the entry→TP distance → SL to 25% of that distance), so behaviour
- * never silently breaks.
+ *   - at 75% of the entry→TP distance → move SL to 25% of that distance
+ *   - stage 2 means the step already happened → return null forever after
  *
- * Returns the stop level to move to (or null when no move applies), plus the next
- * stage. Kept pure + exported so the model is locked in by tests.
+ * WHY IT STOPS: this used to trail at `price − ATR×mult` on EVERY tick with no upper
+ * bound. That is not a strategy exit — it walks the stop up behind price until the
+ * broker drops `profitLevel` (the position is effectively "already out"), so the
+ * take-profit silently disappeared and the trade no longer followed the plan.
+ * The model above is the trader's own rule: one protective move, then let the
+ * target do its job.
+ *
+ * The ATR trail is deliberately NOT used any more. ATR belongs in sizing and in the
+ * initial SL cap, not in an unbounded ratchet behind price.
+ *
+ * Kept pure + exported so the model is locked in by tests.
  */
 export function nextTrailStop(
   rule: {
@@ -1186,38 +1200,34 @@ export function nextTrailStop(
     stopLoss: number;
     takeProfit: number;
     trailStage?: number;
+    /** @deprecated No longer used — kept so existing callers/tests don't break. */
     atr?: number;
+    /** @deprecated No longer used (see above). */
     atrTrailMultiplier?: number;
   },
   price: number
 ): { level: number; nextStage: number } | null {
   const stage = rule.trailStage ?? 0;
-  if (stage < 1) return null; // breakeven not confirmed yet
+  // Stage 1 = breakeven confirmed. Once we reach stage 2 the single step is done:
+  // no more moves, ever — the target is the exit from here on.
+  if (stage < 1 || stage >= 2) return null;
 
   const isBuy = rule.direction === 'BUY';
+  const tp = Number(rule.takeProfit);
+  // Without a target there is no "percent of profit" to measure against, so there is
+  // nothing to trail relative to. (Never fall back to chasing price itself.)
+  if (!Number.isFinite(tp) || tp <= 0) return null;
 
-  // ---- Preferred: ATR-based trail -------------------------------------------
-  const atr = Number(rule.atr);
-  const mult = Number(rule.atrTrailMultiplier ?? 1.0);
-  if (Number.isFinite(atr) && atr > 0 && Number.isFinite(mult) && mult > 0) {
-    const buffer = atr * mult;
-    const candidate = isBuy ? price - buffer : price + buffer;
-    return { level: candidate, nextStage: 2 };
-  }
-
-  // ---- Fallback: fixed %-of-profit step -------------------------------------
-  const tp = rule.takeProfit;
-  if (!tp || tp <= 0) return null;
   const profit = Math.abs(tp - rule.entryLevel);
   if (profit <= 0) return null;
+
   const profitLevel = (pct: number) =>
     isBuy ? rule.entryLevel + profit * pct : rule.entryLevel - profit * pct;
 
-  if (stage <= 1) {
-    const hit75 = isBuy ? price >= profitLevel(0.75) : price <= profitLevel(0.75);
-    if (hit75) return { level: profitLevel(0.25), nextStage: 2 };
-  }
-  return null;
+  const hit75 = isBuy ? price >= profitLevel(0.75) : price <= profitLevel(0.75);
+  if (!hit75) return null;
+
+  return { level: profitLevel(0.25), nextStage: 2 };
 }
 
 /**
@@ -1228,16 +1238,10 @@ async function trailStop(strapi: any, rule: TrackedRule, tick: { bid: number }):
   const decision = nextTrailStop(rule, tick.bid);
   if (!decision) return;
 
-  // moveStopLoss() enforces the ratchet (only ever tightens), so repeated calls
-  // that would move the stop backwards are cheap no-ops — this is what lets the
-  // ATR trail follow price up on every tick.
-  const usedAtr = Number.isFinite(Number(rule.atr)) && Number(rule.atr) > 0;
-  if (usedAtr) {
-    log(strapi, `📈 ${rule.direction} ${rule.epic} ATR trail → SL ${decision.level.toFixed(5)} ` +
-      `(price ${tick.bid.toFixed(5)}, ${(Number(rule.atrTrailMultiplier ?? 1)).toFixed(2)}×ATR=${(Number(rule.atr) * Number(rule.atrTrailMultiplier ?? 1)).toFixed(5)}).`);
-  } else {
-    log(strapi, `📈 ${rule.direction} ${rule.epic} at 75% profit → SL to 25% (${decision.level.toFixed(5)}).`);
-  }
+  // moveStopLoss() enforces the ratchet, so calling this on every tick is harmless —
+  // and because nextTrailStop() returns null past stage 2, the stop moves exactly once.
+  log(strapi, `📈 ${rule.direction} ${rule.epic} at 75% profit → SL to 25% (${decision.level.toFixed(5)}), ` +
+    `then held — the target stays the exit.`);
   // Only advance when the broker confirms — otherwise retry next tick.
   if (await moveStopLoss(strapi, rule, decision.level)) rule.trailStage = decision.nextStage;
 }
