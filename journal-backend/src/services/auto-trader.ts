@@ -2308,14 +2308,65 @@ ${checklistStr}
       return;
     }
 
-    const stopLoss = sltpResult.stopLoss;
-    const takeProfit = sltpResult.takeProfit;
+    // NOTE: `stopLoss` / `takeProfit` are declared as `let` further down (the broker
+    // minimum stop distance can widen them before sizing — see the block below).
     const { priceRisk, slMethod, tpMethod } = sltpResult;
+
+    // ================================================
+    // BROKER MINIMUM STOP DISTANCE — proširi SL PRE sizinga
+    // ================================================
+    // `executeTradeOnCapital()` proširi SL koji je bliži od `minStopDistance` (inače
+    // broker odbije ceo nalog sa `error.invalid.stoploss.minvalue`). Ali ako se to uradi
+    // POSLE izračuna veličine, `size × plannedRisk` je prevelik: stvarni rizik u dolarima
+    // raste, a veličina ostaje ista → trejd rizikuje više od podešenog risk %.
+    //
+    // Zato proširimo SL/TP ovde, pre sizinga, pa se veličina računa na STVARNU distancu
+    // stopa. (TP se skalira istim faktorom, pa R:R ostaje isti.)
+    let stopLoss = sltpResult.stopLoss;
+    let takeProfit = sltpResult.takeProfit;
+    let priceRiskEffective = priceRisk;
+    try {
+      const { getDealingRules, adjustSltpForMinStopDistance } = await import(
+        '../api/ai-trader/services/ai-trader.js'
+      );
+      const preEpic = config.epic || (await resolveEpicDynamic(this.strapi, config.userId, config.pair, config.environment));
+      if (preEpic) {
+        const preRules = await getDealingRules(this.strapi, config.userId, config.environment, preEpic);
+        if (preRules.minStopDistance > 0) {
+          const widened = adjustSltpForMinStopDistance({
+            direction: llmResult.direction as 'BUY' | 'SELL',
+            entryPrice,
+            stopLoss,
+            takeProfit,
+            minStopDistance: preRules.minStopDistance,
+          });
+          if (widened.adjusted && widened.stopLoss !== undefined) {
+            this.strapi.log.warn(
+              `[AutoTrader] 🛡️ SL widened ${stopLoss.toFixed(5)}→${widened.stopLoss} (TP ` +
+              `${takeProfit.toFixed(5)}→${(widened.takeProfit ?? takeProfit).toFixed(5)}, same R:R) ` +
+              `because the broker minimum stop distance is ${preRules.minStopDistance}. ` +
+              `Sizing against the REAL risk ${Math.abs(entryPrice - widened.stopLoss).toFixed(5)} ` +
+              `instead of ${priceRisk.toFixed(5)} — otherwise the position would risk more than the configured %.`
+            );
+            stopLoss = widened.stopLoss;
+            if (widened.takeProfit !== undefined) takeProfit = widened.takeProfit;
+            priceRiskEffective = Math.abs(entryPrice - stopLoss);
+          }
+        }
+      }
+    } catch (err: any) {
+      // Ne blokiraj trejd zbog ovoga — `executeTradeOnCapital` i dalje ima svoju
+      // pre-send korekciju i runtime guard (C2) koji drži rizik.
+      this.strapi.log.warn(
+        `[AutoTrader] Could not pre-widen SL to broker minimum for ${config.pair}: ${err?.message}`
+      );
+    }
 
     this.strapi.log.info(
       `[AutoTrader] 📐 SL/TP: ${llmResult.direction} ${config.pair} | ` +
       `Entry: ${entryPrice.toFixed(5)} SL: ${stopLoss.toFixed(5)} TP: ${takeProfit.toFixed(5)} | ` +
-      `ATR: ${atr.toFixed(5)} SL:${slMethod} TP:${tpMethod} RR:1:${rrMultiplier}(${rrSource}) | Risk: ${priceRisk.toFixed(5)}`
+      `ATR: ${atr.toFixed(5)} SL:${slMethod} TP:${tpMethod} RR:1:${rrMultiplier}(${rrSource}) | ` +
+      `Risk: ${priceRiskEffective.toFixed(5)}${priceRiskEffective !== priceRisk ? ` (widened from ${priceRisk.toFixed(5)})` : ''}`
     );
 
     // Risk % — resolved LIVE from Trading Settings, not from the value baked into
@@ -2369,7 +2420,8 @@ ${checklistStr}
       // Verifikovano na realnim izvršenim trejdovima (EUR/USD, XAU/USD,
       // OIL_CRUDE, US500): Capital.com `size` je u jedinicama instrumenta, pa je
       // money = size × priceRisk sa faktorom TAČNO 1.0 → direktna formula je ispravna.
-      const calculatedSize = riskAmount > 0 && priceRisk > 0 ? riskAmount / priceRisk : 0;
+      const calculatedSize =
+        riskAmount > 0 && priceRiskEffective > 0 ? riskAmount / priceRiskEffective : 0;
 
       // Guard against a pathologically tight SL producing an absurd notional
       // size (tight SL → huge risk-based size). Parity with Price Engine:
@@ -2389,10 +2441,18 @@ ${checklistStr}
       // 🔴 Ako je rizikom-definisana veličina ispod minimuma brokera, PRESKOČI trejd.
       // Upsizing na minDealSize bi riskirao VIŠE od korisnikovog risk %.
       if (belowMinimum) {
+        // Reci KOLIKO fali. Bez toga poruka "would exceed risk" ne kaže korisniku šta
+        // da promeni, pa izgleda kao da engine samo odbija bez razloga.
+        const riskAtMin = rules.minDealSize * priceRiskEffective;
+        const pctAtMin = accountBalance > 0 ? (riskAtMin / accountBalance) * 100 : 0;
+        const neededBalance = riskPercent > 0 ? (riskAtMin / riskPercent) * 100 : 0;
+
         this.strapi.log.warn(
           `[AutoTrader] 🔴 Skipping ${config.pair}: risk-based size ${calculatedSize.toFixed(4)} ` +
           `is below minDealSize ${rules.minDealSize} (risk=${riskPercent}%). ` +
-          `Trading the broker minimum would exceed the configured risk %.`
+          `The broker minimum at this SL (${priceRiskEffective.toFixed(5)}) would risk $${riskAtMin.toFixed(2)} ` +
+          `= ${pctAtMin.toFixed(2)}% of balance — above your ${riskPercent}%. ` +
+          `Needs balance ≥ $${neededBalance.toFixed(0)} at this SL distance.`
         );
         this.emitSocketEvent('price-engine:log', {
           userId: config.userId,
@@ -2402,7 +2462,10 @@ ${checklistStr}
           timeframe: config.timeframe,
           direction: llmResult.direction,
           confidence: llmResult.confidence,
-          message: `🔴 Auto-Trader skipped ${config.pair}: position too small (below min ${rules.minDealSize}) — would exceed ${riskPercent}% risk.`,
+          message:
+            `🔴 Auto-Trader skipped ${config.pair}: broker minimum ${rules.minDealSize} would risk ` +
+            `${pctAtMin.toFixed(2)}% of your balance (your limit ${riskPercent}%). ` +
+            `Needs balance ≥ $${neededBalance.toFixed(0)} at this stop distance.`,
           timestamp: Date.now(),
         });
         return;
@@ -2414,7 +2477,7 @@ ${checklistStr}
       dealingRulesForSnapshot = rules;
       sizeMathSnapshot = {
         riskAmount: Math.round(riskAmount * 100) / 100,
-        priceRisk: Number(priceRisk.toFixed(6)),
+        priceRisk: Number(priceRiskEffective.toFixed(6)),
         calculatedSize: Number(calculatedSize.toFixed(6)),
         cappedSize,
         finalSize,
@@ -2423,7 +2486,7 @@ ${checklistStr}
       this.strapi.log.info(
         `[AutoTrader] 📐 Position size: balance=$${accountBalance.toFixed(2)}, ` +
         `risk=${riskPercent}% ($${riskAmount.toFixed(2)}), ` +
-        `SL=$${priceRisk.toFixed(5)} (direct risk/priceRisk), ` +
+        `SL=$${priceRiskEffective.toFixed(5)} (direct risk/priceRisk), ` +
         `dealSize=${calculatedSize.toFixed(4)} → size=${finalSize.toFixed(4)} lots ` +
         `(min=${rules.minDealSize}, inc=${rules.increment}, pipValue=$${rules.pipValue.toFixed(2)})`
       );
@@ -2434,7 +2497,7 @@ ${checklistStr}
       // than riskAmount. Without dealing rules we don't know the increment, so we
       // just floor to 2dp and clamp by the notional ceiling. (The old fallback
       // divided by 10000 AND forced a 0.01 minimum, both of which broke risk.)
-      const safeRaw = riskAmount > 0 && priceRisk > 0 ? riskAmount / priceRisk : 0;
+      const safeRaw = riskAmount > 0 && priceRiskEffective > 0 ? riskAmount / priceRiskEffective : 0;
       finalSize = capSizeByNotional(Math.floor(safeRaw * 100) / 100, entryPrice, accountBalance).size;
     }
 
@@ -2663,7 +2726,7 @@ ${checklistStr}
                 },
                 sizeMath: {
                   riskAmount: Math.round(riskAmount * 100) / 100,
-                  priceRisk: Number(priceRisk.toFixed(6)),
+                  priceRisk: Number(priceRiskEffective.toFixed(6)),
                   ...(sizeMathSnapshot || {}),
                   submittedSize: result.actualSize || finalSize,
                 },

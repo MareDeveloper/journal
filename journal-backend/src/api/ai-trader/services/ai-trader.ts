@@ -668,7 +668,9 @@ export async function executeTrade(
   // 1. Fetch dealing rules for this instrument and validate/adjust size
   // ---------------------------------------------------------------
   const { minDealSize, increment, minStopDistance } = await getDealingRules(strapi, userId, environment, epic);
-  const { adjustedSize, wasAdjusted, belowMinimum } = adjustSizeForDealingRules(params.size, minDealSize, increment);
+  const { adjustedSize: initialSize, wasAdjusted, belowMinimum } = adjustSizeForDealingRules(params.size, minDealSize, increment);
+  // `let`: the minimum-stop-distance guard below can shrink it further (C2).
+  let adjustedSize = initialSize;
 
   // 🔴 SAFETY: never upsize a trade to the broker minimum. Doing so would risk
   // MORE than the user's configured risk %. If the risk-based size is below the
@@ -710,6 +712,43 @@ export async function executeTrade(
         `widened SL ${finalStopLoss}→${fix.stopLoss} and TP ${finalTakeProfit ?? '-'}→${fix.takeProfit ?? '-'} ` +
         `(same R:R) to avoid error.invalid.stoploss.minvalue.`
       );
+
+      // ---------------------------------------------------------------
+      // RISK INTEGRITY: a wider stop means MORE money at risk for the same size.
+      // `adjustedSize` was computed from the ORIGINAL stop distance, so sending it
+      // with the widened stop would risk more than the user's configured risk %.
+      // Shrink the size by exactly the same factor. (Normally the engine already
+      // widened the SL before sizing — this is the fail-safe for the retry path and
+      // for callers that pass raw levels.)
+      // ---------------------------------------------------------------
+      const plannedRisk = entryAnchor !== undefined ? Math.abs(entryAnchor - finalStopLoss) : 0;
+      const widenedRisk = entryAnchor !== undefined && fix.stopLoss !== undefined
+        ? Math.abs(entryAnchor - fix.stopLoss)
+        : 0;
+
+      if (plannedRisk > 0 && widenedRisk > plannedRisk) {
+        const sizeBefore = adjustedSize;
+        const riskSafe = adjustedSize * (plannedRisk / widenedRisk);
+        const shrunk = adjustSizeForDealingRules(riskSafe, minDealSize, increment);
+
+        if (shrunk.belowMinimum) {
+          // Can't keep the risk: the smallest tradable size would still over-risk.
+          const reason =
+            `Stop widened ${plannedRisk.toFixed(5)}→${widenedRisk.toFixed(5)} for the broker minimum. ` +
+            `Risk-safe size ${riskSafe.toFixed(4)} is below minDealSize ${minDealSize} for ${epic} — ` +
+            `trading it would exceed the configured risk %. Trade skipped.`;
+          strapi.log.warn(`[AITrader] 🔴 ${reason}`);
+          return { dealReference: '', status: 'REJECTED', reason };
+        }
+
+        adjustedSize = shrunk.adjustedSize;
+        strapi.log.warn(
+          `[AITrader] ⚖️ Stop widened ${plannedRisk.toFixed(5)}→${widenedRisk.toFixed(5)}; ` +
+          `size cut ${sizeBefore}→${adjustedSize} (×${(plannedRisk / widenedRisk).toFixed(4)}) ` +
+          `so the risk in dollars stays unchanged.`
+        );
+      }
+
       finalStopLoss = fix.stopLoss;
       finalTakeProfit = fix.takeProfit;
     }
@@ -772,6 +811,29 @@ export async function executeTrade(
           const round = (v: number) => Math.round(v * 100000) / 100000;
           const retryPayload = { ...orderPayload, stopLevel: round(correctedSl) };
           if (correctedTp !== undefined) retryPayload.profitLevel = round(correctedTp);
+
+          // RISK INTEGRITY: this stop is wider than the one `adjustedSize` was sized
+          // from, so the same size would now risk more. Cut the size by the same factor
+          // (or skip when the risk-safe size is below the broker minimum).
+          const widenedRisk = Math.abs(entryAnchor - correctedSl);
+          if (widenedRisk > plannedRisk) {
+            const riskSafe = adjustedSize * (plannedRisk / widenedRisk);
+            const shrunk = adjustSizeForDealingRules(riskSafe, minDealSize, increment);
+            if (shrunk.belowMinimum) {
+              const reason =
+                `Broker requires a stop at ${round(correctedSl)} (wider than planned). ` +
+                `Risk-safe size ${riskSafe.toFixed(4)} is below minDealSize ${minDealSize} for ${epic} — ` +
+                `trading it would exceed the configured risk %. Trade skipped.`;
+              strapi.log.warn(`[AITrader] 🔴 ${reason}`);
+              return { dealReference: '', status: 'REJECTED', reason };
+            }
+            strapi.log.warn(
+              `[AITrader] ⚖️ Retry widens the stop ${plannedRisk.toFixed(5)}→${widenedRisk.toFixed(5)}; ` +
+              `size cut ${adjustedSize}→${shrunk.adjustedSize} so the risk in dollars stays unchanged.`
+            );
+            adjustedSize = shrunk.adjustedSize;
+            retryPayload.size = adjustedSize;
+          }
 
           strapi.log.warn(
             `[AITrader] 🛡️ ${firstCode} — retrying with SL ${orderPayload.stopLevel}→${retryPayload.stopLevel} ` +

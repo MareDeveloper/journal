@@ -97,6 +97,12 @@ export class Settings implements OnInit {
   customPairs: string[] = [];
 
   saveTradingStatus: string = '';
+  /**
+   * Detail for the save result. The status alone hid failures: the message used to
+   * disappear after 3s and never named the value that was (not) stored, so a rejected
+   * risk % looked identical to a successful save.
+   */
+  saveTradingMessage: string = '';
 
   // Auto-execute user management (owner only)
   /** All registered users fetched from backend */
@@ -612,6 +618,7 @@ export class Settings implements OnInit {
 
   saveTradingSettings() {
     this.saveTradingStatus = 'saving';
+    this.saveTradingMessage = '';
     this.cdr.detectChanges();
 
     // Save AI Trader settings + autoExecute via user profile
@@ -632,29 +639,44 @@ export class Settings implements OnInit {
         // Also save AI Trader settings + autoExecute
         this.authService.updateProfile(updateData).subscribe({
           next: () => {
+            // ⚠️ Do NOT trust the form values — re-read what the server actually stored.
+            // A silently failed save used to leave the UI showing one risk % while the
+            // engines sized positions from another (1% shown, 1.5% stored).
+            this.loadUserProfile();
             this.saveTradingStatus = 'success';
+            this.saveTradingMessage = `Saved. Risk per trade: ${this.traderRiskPercent}%`;
             setTimeout(() => {
               this.saveTradingStatus = '';
+              this.saveTradingMessage = '';
               this.cdr.detectChanges();
-            }, 3000);
+            }, 8000);
           },
-          error: () => {
+          error: (err) => {
+            // Round 1 (monitor settings) succeeded; be explicit that Trading Settings did not.
             this.saveTradingStatus = 'error';
+            this.saveTradingMessage =
+              'Trading Settings were NOT saved: ' +
+              (err?.error?.error?.message || err?.error?.message || err?.message || 'unknown error');
             this.cdr.detectChanges();
             setTimeout(() => {
               this.saveTradingStatus = '';
+              this.saveTradingMessage = '';
               this.cdr.detectChanges();
-            }, 3000);
+            }, 8000);
           }
         });
       },
-      error: () => {
+      error: (err) => {
         this.saveTradingStatus = 'error';
+        this.saveTradingMessage =
+          'Trade monitor settings were NOT saved: ' +
+          (err?.error?.error?.message || err?.error?.message || err?.message || 'unknown error');
         this.cdr.detectChanges();
         setTimeout(() => {
           this.saveTradingStatus = '';
+          this.saveTradingMessage = '';
           this.cdr.detectChanges();
-        }, 3000);
+        }, 8000);
       },
     });
   }
