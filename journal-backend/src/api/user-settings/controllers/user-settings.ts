@@ -1,6 +1,7 @@
 import { encrypt } from '../../../utils/encryption';
 import { isNewsProviderConfigured } from '../../../services/news-filter';
 import { isUserInAccessList, normalizeIdList } from '../../../services/access-list';
+import { MAX_RISK_PERCENT, MIN_RISK_PERCENT } from '../../../services/risk-settings';
 import { TRADING_SESSIONS, sessionLocalWindow, isInAnyInactiveSession, getTradingSession, sessionsBlockedByStyle, sessionsActiveNow } from '../../../services/trading-sessions';
 import { getStyleProfile, isWithinStyleSessions } from '../../../services/style-profile';
 
@@ -261,7 +262,19 @@ export default {
     if (account_type !== undefined) updateData.account_type = account_type;
     if (ai_provider !== undefined) updateData.ai_provider = ai_provider;
     if (ai_api_key !== undefined) updateData.ai_api_key = ai_api_key;
-    if (ai_trader_risk_percent !== undefined) updateData.ai_trader_risk_percent = ai_trader_risk_percent;
+    if (ai_trader_risk_percent !== undefined) {
+      // ⚠️ Validate here: `strapi.db.query().update()` bypasses the schema min/max for
+      // custom fields, so an out-of-range or non-numeric value used to be stored as-is.
+      // The engines then sized positions from it (a stored 1.5% while the UI showed 1%).
+      const risk = Number(ai_trader_risk_percent);
+      if (!Number.isFinite(risk) || risk < MIN_RISK_PERCENT || risk > MAX_RISK_PERCENT) {
+        return ctx.badRequest(
+          `Risk per trade must be between ${MIN_RISK_PERCENT} and ${MAX_RISK_PERCENT} ` +
+            `(received ${JSON.stringify(ai_trader_risk_percent)}).`,
+        );
+      }
+      updateData.ai_trader_risk_percent = risk;
+    }
     if (ai_trader_max_daily_trades !== undefined) updateData.ai_trader_max_daily_trades = ai_trader_max_daily_trades;
     if (ai_trader_environment !== undefined) updateData.ai_trader_environment = ai_trader_environment;
     if (ai_monitor_auto_execute !== undefined) updateData.ai_monitor_auto_execute = ai_monitor_auto_execute;

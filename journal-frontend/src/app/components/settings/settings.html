@@ -412,8 +412,8 @@
                         <span *ngIf="saveTradingStatus === 'saving'">Saving...</span>
                     </button>
                     <span class="status-msg" [class.success]="saveTradingStatus === 'success'" [class.error]="saveTradingStatus === 'error'">
-                        <span *ngIf="saveTradingStatus === 'success'">✓ Settings saved successfully!</span>
-                        <span *ngIf="saveTradingStatus === 'error'">✗ Failed to save settings.</span>
+                        <span *ngIf="saveTradingStatus === 'success'">✓ {{ saveTradingMessage || 'Settings saved successfully!' }}</span>
+                        <span *ngIf="saveTradingStatus === 'error'">✗ {{ saveTradingMessage || 'Failed to save settings.' }}</span>
                     </span>
                 </div>
 
