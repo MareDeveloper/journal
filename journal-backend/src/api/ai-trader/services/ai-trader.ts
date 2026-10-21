@@ -643,6 +643,16 @@ export async function executeTrade(
     takeProfit?: number;
     /** Price the SL/TP were computed from — enables post-fill SL/TP re-anchoring. */
     expectedEntryPrice?: number;
+    /**
+     * Maximum money (account currency) this trade may risk, from the user's risk %.
+     * Optional so manual/AI-trader callers keep working unchanged.
+     *
+     * Used for the POST-FILL RISK CHECK: the broker can fill far from the planned
+     * price, and if the SL/TP re-anchor cannot resolve the fill, the position sits
+     * with the PLANNED stop — which at the real fill risks more than planned.
+     * e.g. planned risk 0.35 at entry 98.85 → fill 99.068 with SL 98.5 = 0.568/trade.
+     */
+    maxRiskAmount?: number;
   }
 ): Promise<{
   dealReference: string;
@@ -656,6 +666,8 @@ export async function executeTrade(
   stopLoss?: number;
   takeProfit?: number;
   reanchored?: boolean;
+  /** Post-fill measurement of the money actually at risk (see POST-FILL RISK CHECK). */
+  riskCheck?: { riskAmount: number; maxRiskAmount: number; exceeded: boolean };
 }> {
   // Resolve EPIC dynamically — supports ANY pair from Capital.com
   // Uses the shared runtime cache from market-data.ts, with API fallback
@@ -888,12 +900,59 @@ export async function executeTrade(
       });
     }
 
+    // ---------------------------------------------------------------
+    // POST-FILL RISK CHECK (D)
+    // ---------------------------------------------------------------
+    // Everything above sizes the position from the PLANNED entry. The broker can fill
+    // far from it (a market order on a fast instrument), and when the SL/TP re-anchor
+    // cannot resolve the fill — or the fill lands between the tolerance thresholds —
+    // the position keeps the PLANNED stop while sitting at a different price:
+    //
+    //   planned: size 1.71 × stop distance 0.35063 = $0.60 risk
+    //   filled:  size 1.71 × (99.068 − 98.5) = $0.97 risk  → 1.6% instead of 1%
+    //
+    // This check measures the risk that ACTUALLY exists right now and reports it to the
+    // caller, which decides whether to keep, trim or close the position.
+    const effectiveSize = adjustedSize;
+    const effectiveStop = anchor?.stopLoss ?? finalStopLoss;
+    const effectiveFill = anchor?.fillPrice ?? confirmed.fillLevel ?? params.expectedEntryPrice;
+    let riskCheck: { riskAmount: number; maxRiskAmount: number; exceeded: boolean } | undefined;
+
+    if (
+      params.maxRiskAmount !== undefined &&
+      params.maxRiskAmount > 0 &&
+      effectiveFill !== undefined &&
+      effectiveFill > 0 &&
+      effectiveStop !== undefined
+    ) {
+      const stopDistance = Math.abs(effectiveFill - effectiveStop);
+      const riskAmount = effectiveSize * stopDistance;
+      const exceeded = riskAmount > params.maxRiskAmount * 1.001; // 0.1% tolerance for rounding
+
+      riskCheck = { riskAmount, maxRiskAmount: params.maxRiskAmount, exceeded };
+
+      if (exceeded) {
+        strapi.log.warn(
+          `[AITrader] ⚠️ POST-FILL RISK EXCEEDED: ${(riskAmount).toFixed(2)} at risk ` +
+          `(size ${effectiveSize} × stop distance ${stopDistance.toFixed(5)}, fill ${effectiveFill}, ` +
+          `SL ${effectiveStop}) — allowed ${params.maxRiskAmount.toFixed(2)}. ` +
+          `Planned entry was ${params.expectedEntryPrice ?? 'n/a'}.`
+        );
+      } else {
+        strapi.log.info(
+          `[AITrader] ⚖️ Post-fill risk check OK: ${riskAmount.toFixed(2)} at risk ` +
+          `(allowed ${params.maxRiskAmount.toFixed(2)}) at fill ${effectiveFill}.`
+        );
+      }
+    }
+
     // Return actualSize so the caller (controller) can log the real executed size
     return {
       dealReference,
       positionId,
       status: 'ACCEPTED',
       actualSize: adjustedSize,
+      ...(riskCheck ? { riskCheck } : {}),
       ...(anchor
         ? {
             fillPrice: anchor.fillPrice,

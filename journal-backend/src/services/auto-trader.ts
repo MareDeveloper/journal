@@ -2562,6 +2562,10 @@ ${checklistStr}
             // Lets the executor re-anchor SL/TP to the ACTUAL fill so the realized
             // risk and R:R match the plan even when the broker fills elsewhere.
             expectedEntryPrice: entryPrice,
+            // Hard ceiling for the POST-FILL risk check: everything above is sized from
+            // the planned entry, but the broker can fill far from it — which silently
+            // increases the money at risk. The executor reports back what actually exists.
+            maxRiskAmount: riskAmount,
           }
         );
 
@@ -2601,6 +2605,33 @@ ${checklistStr}
         // Nova pozicija postoji — keš bi inače prikazivao "nema pozicije" do 5s i
         // dozvolio ponovni ulaz. Invalidiraj odmah.
         this.openPositionsCache.delete(`${config.userId}:${config.environment}`);
+
+        // POST-FILL RISK CHECK — nikad tiho. Ako stvarni fill + stop rizikuju više od
+        // podešenog risk %, to mora biti vidljivo i u logu i u UI (inаče izgleda kao da
+        // je sve u redu, a pozicija rizikuje više nego što je korisnik dozvolio).
+        if (result.riskCheck?.exceeded) {
+          this.strapi.log.error(
+            `[AutoTrader] 🚨 RISK OVERSHOOT on ${config.pair} ${llmResult.direction}: ` +
+            `$${result.riskCheck.riskAmount.toFixed(2)} at risk vs allowed ` +
+            `$${result.riskCheck.maxRiskAmount.toFixed(2)} (risk=${riskPercent}%). ` +
+            `The broker filled away from the planned entry — check position ` +
+            `${result.positionId || 'n/a'}.`
+          );
+          this.emitSocketEvent('price-engine:log', {
+            userId: config.userId,
+            phase: 'phase4',
+            status: 'risk_overshoot',
+            pair: config.pair,
+            timeframe: config.timeframe,
+            strategyName: config.strategyName,
+            direction: llmResult.direction,
+            message:
+              `🚨 ${config.pair} ${llmResult.direction}: actual risk $${result.riskCheck.riskAmount.toFixed(2)} ` +
+              `exceeds your ${riskPercent}% limit ($${result.riskCheck.maxRiskAmount.toFixed(2)}). ` +
+              `Fill drifted from the planned entry — review this position.`,
+            timestamp: Date.now(),
+          });
+        }
 
         // Emituj engine log: trade executed (uključuje Strategy / RR / SL / TP)
         this.emitSocketEvent('price-engine:log', {
