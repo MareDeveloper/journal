@@ -7,7 +7,8 @@
     <form [formGroup]="loginForm" (ngSubmit)="onSubmit()">
       <div class="form-group">
         <label for="identifier">Email</label>
-        <input type="email" id="identifier" formControlName="identifier" autocomplete="email" required>
+        <input type="email" id="identifier" name="identifier" formControlName="identifier"
+               autocomplete="email" required (blur)="syncFromDomFromTemplate()">
         <small class="field-error" *ngIf="loginForm.get('identifier')?.touched && loginForm.get('identifier')?.invalid">
           Enter a valid email address.
         </small>
@@ -16,8 +17,9 @@
       <div class="form-group">
         <label for="password">Password</label>
         <div class="input-with-toggle">
-          <input [type]="showPassword ? 'text' : 'password'" id="password" formControlName="password"
-                 autocomplete="current-password" required>
+          <input [type]="showPassword ? 'text' : 'password'" id="password" name="password"
+                 formControlName="password" autocomplete="current-password" required
+                 (blur)="syncFromDomFromTemplate()">
           <button type="button" class="toggle-btn" (click)="showPassword = !showPassword"
                   [attr.aria-label]="showPassword ? 'Hide password' : 'Show password'"
                   [title]="showPassword ? 'Hide password' : 'Show password'">
@@ -40,7 +42,13 @@
         {{ errorMessage }}
       </div>
 
-      <button type="submit" [disabled]="loginForm.invalid || isSubmitting">
+      <!--
+        NOT bound to `loginForm.invalid`: autofill can fill the DOM without Angular
+        seeing an `input` event, which left this button permanently disabled on mobile
+        (looked like the app was broken). onSubmit() reconciles the DOM and explains
+        what is missing instead.
+      -->
+      <button type="submit" [disabled]="isSubmitting">
         {{ isSubmitting ? 'Signing in…' : 'Login' }}
       </button>
     </form>

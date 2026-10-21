@@ -7,7 +7,8 @@
     <form [formGroup]="registerForm" (ngSubmit)="onSubmit()">
       <div class="form-group">
         <label for="username">Username</label>
-        <input type="text" id="username" formControlName="username" autocomplete="username" required>
+        <input type="text" id="username" name="username" formControlName="username"
+               autocomplete="username" required (blur)="syncFromDomFromTemplate()">
         <small class="field-error"
                *ngIf="registerForm.get('username')?.touched && registerForm.get('username')?.invalid">
           Username is required (min. 3 characters).
@@ -16,7 +17,8 @@
 
       <div class="form-group">
         <label for="email">Email</label>
-        <input type="email" id="email" formControlName="email" autocomplete="email" required>
+        <input type="email" id="email" name="email" formControlName="email"
+               autocomplete="email" required (blur)="syncFromDomFromTemplate()">
         <small class="field-error"
                *ngIf="registerForm.get('email')?.touched && registerForm.get('email')?.invalid">
           Enter a valid email address.
@@ -26,8 +28,9 @@
       <div class="form-group">
         <label for="password">Password</label>
         <div class="input-with-toggle">
-          <input [type]="showPassword ? 'text' : 'password'" id="password" formControlName="password"
-                 autocomplete="new-password" required>
+          <input [type]="showPassword ? 'text' : 'password'" id="password" name="password"
+                 formControlName="password" autocomplete="new-password" required
+                 (blur)="syncFromDomFromTemplate()">
           <button type="button" class="toggle-btn" (click)="showPassword = !showPassword"
                   [attr.aria-label]="showPassword ? 'Hide password' : 'Show password'"
                   [title]="showPassword ? 'Hide password' : 'Show password'">
@@ -47,14 +50,15 @@
         <label for="passwordConfirmation">Confirm password</label>
         <div class="input-with-toggle">
           <input [type]="showPassword ? 'text' : 'password'" id="passwordConfirmation"
-                 formControlName="passwordConfirmation" autocomplete="new-password" required>
+                 name="passwordConfirmation" formControlName="passwordConfirmation"
+                 autocomplete="new-password" required (blur)="syncFromDomFromTemplate()">
         </div>
       </div>
 
       <small class="field-error" *ngIf="passwordError">{{ passwordError }}</small>
 
       <label class="checkbox terms-row">
-        <input type="checkbox" formControlName="terms">
+        <input type="checkbox" id="terms" name="terms" formControlName="terms">
         <span>I agree to the Terms of Service and Privacy Policy</span>
       </label>
 
@@ -64,7 +68,7 @@
         {{ errorMessage }}
       </div>
 
-      <button type="submit" [disabled]="registerForm.invalid || isSubmitting">
+      <button type="submit" [disabled]="isSubmitting">
         {{ isSubmitting ? 'Creating account…' : 'Register' }}
       </button>
     </form>
