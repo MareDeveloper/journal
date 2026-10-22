@@ -818,7 +818,26 @@ export class AutoTrader {
         }
       }
     } catch (err: any) {
-      this.strapi.log.warn(`[AutoTrader] ⚠️ Failed to check open positions: ${err.message}`);
+      // FAIL-CLOSED: if the open-position state cannot be resolved we do NOT know
+      // whether a position is already live on this pair. Continuing here could send a
+      // second order on the same instrument — the one thing this guard exists to prevent
+      // — so the tick is skipped instead. The next tick retries the lookup (~5s cache).
+      this.strapi.log.warn(
+        `[AutoTrader] ⛔ Could not read open positions for ${config.pair} (${err.message}) — ` +
+        `skipping analysis this tick rather than risking a duplicate entry.`
+      );
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'skipped_position_unknown',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        message:
+          `[Auto] ⛔ ${config.pair}: could not verify open positions — ` +
+          `skipping this tick (no duplicate-entry risk taken).`,
+        timestamp: Date.now(),
+      });
+      return;
     }
     // ============================================
     // KRAJ HARD LIMIT (RANO)

@@ -1571,7 +1571,26 @@ export class PriceEngine {
           }
         }
       } catch (err: any) {
-        this.strapi.log.warn(`[PriceEngine] ⚠️ Failed to check open positions: ${err.message}`);
+        // FAIL-CLOSED — same rule as the Auto-Trader: when the open-position state
+        // cannot be read we do not know if a position is live on this pair. Skipping the
+        // zone is the only safe choice; sending the order could open a SECOND position on
+        // the same instrument. The next candle/tick retries the lookup.
+        this.strapi.log.warn(
+          `[PriceEngine] ⛔ Could not read open positions for ${zone.pair} (${err.message}) — ` +
+          `skipping this zone instead of risking a duplicate entry.`
+        );
+        if (zone.userId) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase3',
+            status: 'skipped_position_unknown',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            message: `⛔ ${zone.pair}: could not verify open positions — skipping (no duplicate-entry risk taken).`,
+            timestamp: Date.now(),
+          });
+        }
+        continue;
       }
       // ============================================
       // KRAJ HARD LIMIT
