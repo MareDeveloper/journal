@@ -101,10 +101,12 @@ export class LoginComponent implements OnInit {
     this.infoMessage = '';
 
     if (this.captchaEnabled && !this.captchaToken) {
-      // The widget is usually invisible (managed) and solves itself — if its token is
-      // missing it has expired or failed. Ask for a fresh challenge explicitly.
+      // Widget is usually invisible (managed) and solves itself. Distinguish "expired"
+      // from "never loaded" — on mobile a blocked challenge looked identical to an
+      // expired one, and the generic message sent people hunting a widget that wasn't there.
       this.captcha?.reset();
-      this.errorMessage = 'The security check expired. Please verify again.';
+      this.errorMessage =
+        this.captcha?.unavailableReason || 'The security check is not ready yet. Please try again.';
       return;
     }
 
