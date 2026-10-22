@@ -35,6 +35,11 @@ export class CaptchaComponent implements AfterViewInit, OnDestroy {
   readonly containerId = `captcha-${Math.random().toString(36).slice(2)}`;
 
   error = '';
+  /**
+   * True once a token has been RECEIVED at least once. Distinguishes "not solved yet"
+   * from "never worked at all" (blocked script / CSP), which need different messages.
+   */
+  private hasEverHadToken = false;
   private widgetId: any = null;
   private scriptLoaded = false;
   private destroyed = false;
@@ -101,6 +106,23 @@ export class CaptchaComponent implements AfterViewInit, OnDestroy {
   }
 
   /** Reset the widget (e.g. after a failed submit). */
+  /**
+   * Why no token is available yet, in user terms.
+   *
+   * The login form used to say "The security check expired" for every missing token —
+   * which is wrong when the challenge never loaded at all (blocked script, offline,
+   * strict CSP). On a phone that message sends people looking for a widget they cannot
+   * see, when the real problem is that nothing was ever rendered.
+   *
+   * Returns '' when a token exists (nothing to report).
+   */
+  get unavailableReason(): string {
+    if (!this.enabled) return '';
+    if (this.error) return this.error;
+    if (this.hasEverHadToken) return 'The security check expired. Please try again.';
+    return 'The security check could not load. Check your connection (or an ad-blocker) and reload the page.';
+  }
+
   reset(): void {
     try {
       const w: any = window as any;
@@ -154,6 +176,7 @@ export class CaptchaComponent implements AfterViewInit, OnDestroy {
         theme: 'auto',
         callback: (token: string) => {
           this.error = '';
+          this.hasEverHadToken = true;
           this.tokenChange.emit(token);
         },
         'expired-callback': () => this.tokenChange.emit(''),
