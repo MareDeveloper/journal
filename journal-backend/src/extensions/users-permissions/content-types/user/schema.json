@@ -198,7 +198,7 @@
     },
     "engine_logs": {
       "type": "json",
-      "private": false
+      "private": true
     },
     "tracked_positions": {
       "type": "json",

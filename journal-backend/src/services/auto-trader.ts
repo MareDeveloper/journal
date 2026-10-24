@@ -26,6 +26,7 @@ import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } fr
 import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 import { executeTrade as executeTradeOnCapital } from '../api/ai-trader/services/ai-trader';
+import { recordEngineLog, recordReasoning } from './engine-log-store';
 
 // ================================================
 // INTERFEJSI
@@ -390,6 +391,34 @@ export class AutoTrader {
     }
 
     this.strapi.log.info(`[AutoTrader] ✅ Refreshed: ${this.configs.size} active auto-trade configs`);
+
+    // Make the refresh VISIBLE in the live engine log. An environment switch used to
+    // stop the engine silently; now the user sees that configs were reloaded and on
+    // which account the engine will trade next.
+    try {
+      const envs = Array.from(new Set(Array.from(this.configs.values()).map(c => c.environment)));
+      const userIds = Array.from(new Set(Array.from(this.configs.values()).map(c => c.userId)));
+      for (const userId of userIds) {
+        const mine = this.getActiveConfigs().filter(c => c.userId === userId);
+        if (mine.length === 0) continue;
+        const pairs = mine.map(c => `${c.pair}@${c.environment}`).join(', ');
+        this.emitSocketEvent('price-engine:log', {
+          userId,
+          phase: 'health',
+          status: 'configs_reloaded',
+          message:
+            `🔄 Auto-Trader configs reloaded: ${mine.length} strategy pair(s) — ${pairs}. ` +
+            `Trading account: ${Array.from(new Set(mine.map(c => c.environment))).join(' + ')}, ` +
+            `daily limit ${mine[0].maxDailyTrades === Infinity ? 'unlimited' : mine[0].maxDailyTrades}.`,
+          timestamp: Date.now(),
+        });
+      }
+      if (envs.length > 0) {
+        this.strapi.log.info(`[AutoTrader] 🌍 Trading environment(s) after refresh: ${envs.join(', ')}`);
+      }
+    } catch {
+      // never let logging break a refresh
+    }
   }
 
   getActiveConfigs(): AutoTradeConfig[] {
@@ -3219,15 +3248,14 @@ ${checklistStr}
     try {
       // Persist server-side FIRST (best-effort) so the log history survives even
       // when nobody is connected to receive the socket event.
-      try {
-        const { recordEngineLog, recordReasoning } = require('./engine-log-store');
-        if (eventName === 'price-engine:ai-reasoning') {
-          recordReasoning(data?.userId, data);
-        } else if (eventName === 'price-engine:log') {
-          recordEngineLog(data?.userId, data);
-        }
-      } catch {
-        // store not available — never block emitting
+      // Uses the top-level import — `require()` here ran on EVERY emit (this method is
+      // called from ~38 sites per tick), adding avoidable work to the hot path.
+      if (eventName === 'price-engine:ai-reasoning') {
+        recordReasoning(data?.userId, data);
+      } else if (eventName === 'price-engine:log') {
+        // Heartbeats reach live viewers but are never persisted: at one per cooldown
+        // per instrument they would flush every decision out of the bounded history.
+        recordEngineLog(data?.userId, data, data?.phase !== 'heartbeat');
       }
 
       const io = (this.strapi as any).io;

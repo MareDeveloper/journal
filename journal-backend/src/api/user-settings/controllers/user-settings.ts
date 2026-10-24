@@ -394,22 +394,76 @@ export default {
       // Switching the trading environment (demo ⇄ real) must move the realtime feed:
       // Capital.com only allows one session per API key, so we re-point the single
       // websocket at the account the user now trades on.
+      //
+      // INCIDENT: this used to re-point the feed and stop there. Two engines kept
+      // stale state and went silent:
+      //   • Auto-Trader cached `config.environment` in loadConfigs(), so it kept
+      //     trading against the OLD account — and, because the rebuilt stream dropped
+      //     its tick listeners, it received no ticks at all (no logs, no heartbeat).
+      //   • Price Engine zones are built per environment, so the old account's zones
+      //     kept being evaluated.
+      // Both are refreshed below, and the stream now re-attaches its listeners.
       if (ai_trader_environment !== undefined) {
         try {
-          const { reconfigureCapitalStream } = require('../../../services/capital-stream');
+          const { reconfigureCapitalStream, getPersistentTickListenerCount } = require('../../../services/capital-stream');
           await reconfigureCapitalStream(strapi);
           strapi.log.info(
-            `[UserSettings] Trading environment switched to ${ai_trader_environment} — realtime feed re-pointed.`
+            `[UserSettings] Trading environment switched to ${ai_trader_environment} — ` +
+            `realtime feed re-pointed (${getPersistentTickListenerCount()} persistent tick listener(s)).`
           );
         } catch (e: any) {
           strapi.log.warn(`[UserSettings] Could not re-point Capital stream: ${e.message}`);
         }
+
+        // Auto-Trader: reload configs (environment + every other setting read in
+        // loadConfigs) and re-subscribe EPICs on the NEW stream.
+        try {
+          const { getAutoTrader } = require('../../../services/auto-trader');
+          const autoTrader = getAutoTrader();
+          if (autoTrader && typeof autoTrader.refresh === 'function') {
+            await autoTrader.refresh();
+            strapi.log.info(
+              `[UserSettings] Auto-Trader refreshed for user ${numericId} after environment switch ` +
+              `to ${ai_trader_environment} — configs and EPIC subscriptions now follow the new account.`
+            );
+          }
+        } catch (e: any) {
+          strapi.log.warn(`[UserSettings] Could not refresh Auto-Trader after environment switch: ${e.message}`);
+        }
+
+        // Price Engine: zones carry the environment, so they must be rebuilt too.
+        try {
+          const priceEngine = (strapi as any).priceEngine;
+          if (priceEngine && typeof priceEngine.refreshUserZones === 'function') {
+            await priceEngine.refreshUserZones(strapi, numericId);
+            strapi.log.info(
+              `[UserSettings] Price Engine zones refreshed for user ${numericId} after environment switch ` +
+              `to ${ai_trader_environment}.`
+            );
+          }
+        } catch (e: any) {
+          strapi.log.warn(`[UserSettings] Could not refresh Price Engine zones after environment switch: ${e.message}`);
+        }
       }
 
-      // Ako je auto_trade_runs_logged_out ili ai_trader_risk_percent promenjen, osveži
-      // auto-trader konfiguracije — config.riskPercent se čita u loadConfigs(), pa bi bez
-      // ovoga novi risk % važio tek posle restarta ili save-a plana.
-      if (auto_trade_runs_logged_out !== undefined || ai_trader_risk_percent !== undefined) {
+      // Refresh the Auto-Trader configs when ANY setting that `loadConfigs()` reads
+      // changes. Previously only `auto_trade_runs_logged_out` and
+      // `ai_trader_risk_percent` were listed, so changing e.g. the daily trade limit
+      // left `config.maxDailyTrades` stale until a restart — the engine kept using the
+      // OLD limit (and, because nothing re-subscribed, could stay without ticks).
+      //
+      // `ai_trader_environment` is refreshed separately above (it also rebuilds the feed).
+      const autoTraderRefreshFields: Array<[string, unknown]> = [
+        ['auto_trade_runs_logged_out', auto_trade_runs_logged_out],
+        ['ai_trader_risk_percent', ai_trader_risk_percent],
+        ['ai_trader_max_daily_trades', ai_trader_max_daily_trades],
+        ['ai_trader_small_account_sl', ai_trader_small_account_sl],
+      ];
+      const changedAutoTraderFields = autoTraderRefreshFields
+        .filter(([, value]) => value !== undefined)
+        .map(([name]) => name);
+
+      if (changedAutoTraderFields.length > 0) {
         try {
           const { getAutoTrader } = require('../../../services/auto-trader');
           const autoTrader = getAutoTrader();
@@ -417,7 +471,7 @@ export default {
             await autoTrader.refresh();
             strapi.log.info(
               `[UserSettings] Refreshed Auto-Trader configs for user ${numericId} after ` +
-              `${auto_trade_runs_logged_out !== undefined ? '"run while logged out" toggle' : 'risk % change'}`
+              `${changedAutoTraderFields.join(', ')} change`
             );
           }
         } catch (e: any) {
