@@ -624,6 +624,24 @@ export class CapitalStream {
     // WARN when subscribed but silent for 30s+ (rate-limited).
     if (this.subscribedEpics.size === 0) return;
     if (since < 30000) return; // ticks are flowing
+
+    // MARKET-CLOSED GUARD.
+    // Over the weekend (and outside a session) the broker legitimately sends NO ticks
+    // for whole days. Warning about a "dead feed" then is noise, and — worse — the
+    // Auto-Trader watchdog treats it as a fault and restarts the stream every 3 min,
+    // burning Capital.com sessions. Only warn when at least one subscribed instrument
+    // is actually open for trading.
+    if (!this.hasOpenMarketSubscription()) {
+      if (Date.now() - this.lastNoTickWarnAt < 30 * 60 * 1000) return;
+      this.lastNoTickWarnAt = Date.now();
+      this.log('info',
+        `💤 ${this.config.environment.toUpperCase()} feed idle for ${sinceText} — all ` +
+        `${this.subscribedEpics.size} subscribed market(s) are CLOSED (weekend/holiday). ` +
+        `No ticks expected; this is not a fault.`
+      );
+      return;
+    }
+
     if (Date.now() - this.lastNoTickWarnAt < 30000) return;
 
     this.lastNoTickWarnAt = Date.now();
@@ -635,6 +653,33 @@ export class CapitalStream {
       `on ${this.config.environment.toUpperCase()} — subscribed=${JSON.stringify(Array.from(this.subscribedEpics))}, ` +
       `unhandled frames=${unknown}, wsOpen=${this.ws.readyState === WebSocket.OPEN}`
     );
+  }
+
+  /**
+   * True when at least one subscribed EPIC's market is currently open.
+   *
+   * Maps EPIC → instrument name via the shared market-hours helper when possible; an
+   * unknown EPIC is treated as OPEN (fail-safe: we would rather warn than stay silent
+   * about a genuinely dead feed). Never throws — a resolver failure means "open".
+   */
+  hasOpenMarketSubscription(): boolean {
+    if (this.subscribedEpics.size === 0) return false;
+    let getMarketStatus: ((name?: string) => { open: boolean }) | null = null;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      ({ getMarketStatus } = require('../api/agent/services/market-hours'));
+    } catch {
+      return true; // helper unavailable → assume open, keep the existing behaviour
+    }
+    for (const epic of this.subscribedEpics) {
+      try {
+        const status = getMarketStatus?.(epic);
+        if (!status || status.open) return true;
+      } catch {
+        return true; // unknown instrument → assume open
+      }
+    }
+    return false;
   }
 
   private sendHeartbeat(): void {

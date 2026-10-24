@@ -6,7 +6,7 @@ import { AuthService } from '../../core/services/auth.service';
 import { CommonModule } from '@angular/common';
 import { CaptchaComponent } from '../shared/captcha/captcha.component';
 import { environment } from '../../../environments/environment';
-import { syncFormFromDom, type DomFieldBinding } from '../../core/utils/autofill-sync';
+import { syncFormFromDom, sanitizeAuthValue, type DomFieldBinding } from '../../core/utils/autofill-sync';
 
 /** Inputs that autofill can fill without Angular noticing (see autofill-sync.ts). */
 const LOGIN_FIELDS: DomFieldBinding[] = [
@@ -88,6 +88,20 @@ export class LoginComponent implements OnInit {
     // rejected as empty (see syncFromDom).
     this.syncFromDom();
 
+    // MOBILE 401 GUARD: also sanitize the values Angular already holds. On a phone
+    // autofill can write into the input AND leave a stale-but-truthy value in the
+    // control, or the user pastes a credential with a trailing newline — either way
+    // the payload carried invisible characters and Strapi answered 401 for correct
+    // credentials. `syncFromDom` handles the DOM side; this covers the control side.
+    const identifier = sanitizeAuthValue(this.loginForm.get('identifier')?.value).toLowerCase();
+    const password = sanitizeAuthValue(this.loginForm.get('password')?.value);
+    if (identifier !== this.loginForm.get('identifier')?.value) {
+      this.loginForm.get('identifier')?.setValue(identifier);
+    }
+    if (password !== this.loginForm.get('password')?.value) {
+      this.loginForm.get('password')?.setValue(password);
+    }
+
     if (this.isSubmitting) return;
 
     if (this.loginForm.invalid) {
@@ -142,10 +156,20 @@ export class LoginComponent implements OnInit {
     if (/confirmed/i.test(msg)) {
       return 'Your email address is not confirmed yet. Check your inbox for the confirmation link.';
     }
-    if (err?.status === 400) {
-      return msg || 'Invalid email or password.';
+    // A 401 from Strapi's local provider means the identifier/password pair was
+    // rejected. Say that plainly — and hint at the mobile-specific cause, because a
+    // hidden character from autofill is the usual reason the SAME credentials work
+    // on desktop. (Previously any 400/401 with an empty body also produced the
+    // generic "Invalid email or password", hiding CAPTCHA and rate-limit failures.)
+    if (err?.status === 401) {
+      return msg || 'Invalid email or password. If these credentials work on desktop, retype the password — autofill can add invisible characters on mobile.';
     }
-    return msg || 'Login failed. Please try again.';
+    if (err?.status === 400) {
+      return msg || 'The sign-in request was rejected. Please retry.';
+    }
+    // A non-JSON body (proxy/Cloudflare HTML page) leaves `msg` empty — never let that
+    // look like a credential problem.
+    return msg || `Login failed (${err?.status ?? 'no response'}). Please try again.`;
   }
 }
 

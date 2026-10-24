@@ -313,6 +313,24 @@ export class AutoTrader {
     this.watchdogTimer = setInterval(() => {
       const elapsed = Date.now() - this.lastTickTimestamp;
       if (elapsed > this.WATCHDOG_TIMEOUT_MS) {
+        // MARKET-CLOSED GUARD: over the weekend the broker sends no ticks for days.
+        // Restarting the stream then is pointless and burn a Capital.com session each
+        // time (the log showed a restart every 3 minutes all weekend). Only recover
+        // when a subscribed market is actually open.
+        if (!this.hasAnyOpenMarketSubscription()) {
+          // Keep the clock fresh so we do not "catch up" with a burst on Monday.
+          this.lastTickTimestamp = Date.now();
+          const lastIdleLog = this.lastBrokenLogged.get('wd:market_closed') || 0;
+          if (Date.now() - lastIdleLog >= 30 * 60 * 1000) {
+            this.lastBrokenLogged.set('wd:market_closed', Date.now());
+            this.strapi.log.info(
+              `[AutoTrader] 💤 Watchdog idle: no ticks for ${Math.round(elapsed / 1000)}s but ` +
+              `every subscribed market is CLOSED (weekend/holiday) — no restart needed.`
+            );
+          }
+          return;
+        }
+
         this.strapi.log.warn(
           `[AutoTrader] ⚠️ Watchdog: no ticks for ${Math.round(elapsed / 1000)}s. Restarting stream subscription...`
         );
@@ -323,6 +341,25 @@ export class AutoTrader {
       }
     }, this.WATCHDOG_INTERVAL_MS);
     if (this.watchdogTimer) this.watchdogTimer.unref();
+  }
+
+  /**
+   * True when at least one configured pair's market is open right now.
+   * Used by the watchdog so a weekend is not mistaken for a dead feed.
+   * Unknown/missing info counts as OPEN (better to attempt recovery than to stay silent).
+   */
+  private hasAnyOpenMarketSubscription(): boolean {
+    if (this.configs.size === 0) return false;
+    try {
+      const { getMarketStatus } = require('../api/agent/services/market-hours');
+      for (const config of this.configs.values()) {
+        const status = getMarketStatus(config.pair);
+        if (!status || status.open) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
   }
 
   async stop(): Promise<void> {

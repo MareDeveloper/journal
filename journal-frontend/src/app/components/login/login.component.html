@@ -7,8 +7,17 @@
     <form [formGroup]="loginForm" (ngSubmit)="onSubmit()">
       <div class="form-group">
         <label for="identifier">Email</label>
+        <!--
+          MOBILE: `type="email"` + autofill is where the 401 came from. iOS/Android
+          autofill can write the value without an `input` event and can add invisible
+          characters (NBSP / zero-width) or autocapitalize it. These attributes stop the
+          keyboard from "helping", and syncFromDom/sanitizeAuthValue clean whatever the
+          password manager still injects.
+        -->
         <input type="email" id="identifier" name="identifier" formControlName="identifier"
-               autocomplete="email" required (blur)="syncFromDomFromTemplate()">
+               autocomplete="username" autocapitalize="none" autocorrect="off"
+               spellcheck="false" inputmode="email" enterkeyhint="next"
+               required (blur)="syncFromDomFromTemplate()">
         <small class="field-error" *ngIf="loginForm.get('identifier')?.touched && loginForm.get('identifier')?.invalid">
           Enter a valid email address.
         </small>
@@ -18,7 +27,9 @@
         <label for="password">Password</label>
         <div class="input-with-toggle">
           <input [type]="showPassword ? 'text' : 'password'" id="password" name="password"
-                 formControlName="password" autocomplete="current-password" required
+                 formControlName="password" autocomplete="current-password"
+                 autocapitalize="none" autocorrect="off" spellcheck="false"
+                 enterkeyhint="go" required
                  (blur)="syncFromDomFromTemplate()">
           <button type="button" class="toggle-btn" (click)="showPassword = !showPassword"
                   [attr.aria-label]="showPassword ? 'Hide password' : 'Show password'"
