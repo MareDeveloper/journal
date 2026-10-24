@@ -2252,6 +2252,61 @@ ${checklistStr}
     }
 
     // ================================================
+    // SL WIDTH POLICY — balans/rizik/dealing rules PRE izračuna stopa
+    // ================================================
+    // A small account (< $1000) needs a stop WIDER than 1.5×ATR, otherwise ordinary
+    // noise stops it out (incident: crude oil $50–60, entry 100.693 / SL 100.5 → 0.19,
+    // narrower than a single 15m candle's range). The floor depends on balance, risk %
+    // and the broker's minDealSize, so ALL THREE must be resolved BEFORE the stop.
+    //
+    // Risk % — resolved LIVE from Trading Settings, not from the value baked into
+    // `config` by loadConfigs(). Configs are only rebuilt on start()/refresh() (plan
+    // save, "run while logged out" toggle), so a user who changed the risk % kept
+    // being traded at the OLD (usually higher) percentage until a restart.
+    // See services/risk-settings.ts.
+    const configRiskPercent = normalizeRiskPercent(config.riskPercent) ?? DEFAULT_RISK_PERCENT;
+    const riskPercent = await resolveUserRiskPercent(this.strapi, config.userId, configRiskPercent);
+    if (riskPercent !== configRiskPercent) {
+      this.strapi.log.info(
+        `[AutoTrader] ⚖️ Risk % refreshed from Trading Settings: using ${riskPercent}% ` +
+        `instead of ${configRiskPercent}% cached in config for ${config.pair} (strategy "${config.strategyName}")`
+      );
+    }
+
+    // Account balance already resolved above (with its transient/depleted guards),
+    // BEFORE the SL calculation — the SL width policy needs it.
+    const riskAmount = accountBalance * (riskPercent / 100);
+
+    // Dealing rules (minDealSize / increment / minStopDistance) — used by the SL width
+    // policy's feasibility guard AND by the sizing below, so fetch once here.
+    let preDealingRules: { minDealSize: number; increment: number; minStopDistance: number } | null = null;
+    let preEpic = config.epic;
+    try {
+      const { getDealingRules } = await import('../api/ai-trader/services/ai-trader.js');
+      const { resolveEpic: resolveEpicForRules } = await import('../api/agent/services/market-data.js');
+      if (!preEpic) {
+        preEpic = await resolveEpicForRules(this.strapi, config.userId, config.pair);
+      }
+      if (preEpic) {
+        const rules = await getDealingRules(this.strapi, config.userId, config.environment, preEpic);
+        preDealingRules = {
+          minDealSize: rules?.minDealSize || 0,
+          increment: rules?.increment || 0,
+          minStopDistance: rules?.minStopDistance || 0,
+        };
+      }
+    } catch (err: any) {
+      this.strapi.log.warn(
+        `[AutoTrader] Could not read dealing rules for ${config.pair}: ${err?.message} ` +
+        `— SL width policy runs without the minDealSize guard; sizing validates later.`
+      );
+    }
+
+    // Per-user opt-out from the small-account stop widening.
+    const { resolveUserSmallAccountSl } = await import('./risk-settings.js');
+    const smallAccountSl = await resolveUserSmallAccountSl(this.strapi, config.userId, true);
+
+    // ================================================
     // Odredi RR (ista logika kao PriceEngine.determineRiskRewardRatio):
     //   1. MANUAL: config.riskRewardRatio (iz strategije)
     //   2. AI_DYNAMIC: confidence + wick + ATR (calculateDynamicRR)
@@ -2297,6 +2352,19 @@ ${checklistStr}
       riskRewardRatio: rrMultiplier,
       tradingStyle: config.style, // Stil iz strategije — upravlja SL cap (× ATR)
       instrumentName: config.pair, // Crypto-aware cap (kripto ima veći ATR)
+      // SL WIDTH POLICY: mali nalozi (< $1000) dobijaju širi stop skaliran po
+      // balansu, uz feasibility guard da pozicija ne padne ispod brokerovog
+      // minimuma. Bez ovoga je stop ostajao na 1.5× ATR (= 0.19 na crude oilu)
+      // i normalan retracement je izbacivao trejd.
+      ...(accountBalance > 0
+        ? {
+            accountBalance,
+            riskAmount,
+            minDealSize: preDealingRules?.minDealSize,
+            minStopDistance: preDealingRules?.minStopDistance,
+            smallAccountSl,
+          }
+        : {}),
     });
 
     // 🔴 REJECT Ako je SL/TP "rastegnut" (ne pristaje timeframu/stilu) —
@@ -2388,20 +2456,56 @@ ${checklistStr}
       `Risk: ${priceRiskEffective.toFixed(5)}${priceRiskEffective !== priceRisk ? ` (widened from ${priceRisk.toFixed(5)})` : ''}`
     );
 
-    // Risk % — resolved LIVE from Trading Settings, not from the value baked into
-    // `config` by loadConfigs(). Configs are only rebuilt on start()/refresh() (plan
-    // save, "run while logged out" toggle), so a user who changed the risk % kept
-    // being traded at the OLD (usually higher) percentage until a restart.
-    // See services/risk-settings.ts.
-    const configRiskPercent = normalizeRiskPercent(config.riskPercent) ?? DEFAULT_RISK_PERCENT;
-    const riskPercent = await resolveUserRiskPercent(this.strapi, config.userId, configRiskPercent);
-    if (riskPercent !== configRiskPercent) {
-      this.strapi.log.info(
-        `[AutoTrader] ⚖️ Risk % refreshed from Trading Settings: using ${riskPercent}% ` +
-        `instead of ${configRiskPercent}% cached in config for ${config.pair} (strategy "${config.strategyName}")`
-      );
+    // ---- USER-FACING LOG: SL width decision (small accounts) ------------------
+    // The user explicitly asked to see WHAT happened to the stop and WHY, so the
+    // widening (or the fact that the account cannot afford a wider stop) is shown
+    // in the live engine log, not only in the server log.
+    {
+      const pol = sltpResult.slWidthPolicy;
+      if (pol && pol.smallAccount) {
+        const midPrice = entryPrice;
+        const maxSLFromDeal =
+          preDealingRules && preDealingRules.minDealSize > 0 && riskAmount > 0
+            ? riskAmount / preDealingRules.minDealSize
+            : 0;
+        // Would the widened stop drop size below the broker minimum?
+        const sizeAtWidenedStop = priceRiskEffective > 0 ? riskAmount / priceRiskEffective : 0;
+        const belowMin =
+          !!preDealingRules && preDealingRules.minDealSize > 0 &&
+          sizeAtWidenedStop < preDealingRules.minDealSize;
+
+        let note =
+          `🛡️ Small account $${accountBalance.toFixed(2)} (< $1000): stop widened to ` +
+          `${pol.effectiveAtrMultiplier.toFixed(2)}× ATR so normal noise cannot stop it out` +
+          ` (SL distance ${priceRiskEffective.toFixed(5)}` +
+          `${sltpResult.slFloorApplied ? `, floor: ${sltpResult.slFloorApplied}` : ''})`;
+        if (pol.limitedByDealSize) {
+          note +=
+            ` — ⚠️ limited to ${pol.maxFeasibleSL.toFixed(5)} because a wider stop would ` +
+            `size the position below the broker minimum (${preDealingRules?.minDealSize})`;
+        }
+        if (belowMin && maxSLFromDeal > 0) {
+          note +=
+            ` — ⚠️ at ${riskPercent}% risk this account can carry at most ` +
+            `${maxSLFromDeal.toFixed(5)} of stop distance on ${config.pair}`;
+        }
+        this.strapi.log.info(`[AutoTrader] ${note} (mid ${midPrice.toFixed(5)})`);
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase4',
+          status: 'sl_sizing',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          direction: llmResult.direction,
+          confidence: llmResult.confidence,
+          strategyName: config.strategyName,
+          message: `[Auto] ${note}`,
+          timestamp: Date.now(),
+        });
+      }
     }
-    const riskAmount = accountBalance * (riskPercent / 100);
+
+    // Risk % / riskAmount resolved above (before the SL, for the width policy).
     // ================================================
     // Izračunaj tačan lot size koristeći pip value sa Capital.com
     // ================================================
@@ -2417,10 +2521,14 @@ ${checklistStr}
     try {
       const { resolveEpic } = await import('../api/agent/services/market-data.js');
       const epic = config.epic || await resolveEpic(this.strapi, config.userId, config.pair);
-      
-      // Dohvati dealing rules i pip value sa Capital.com API
+
+      // Dealing rules već dohvaćene IZNAD (pre sizinga), jer ih SL width policy
+      // koristi za feasibility guard. Fallback na svež poziv ako je prethodni pao.
       const { getDealingRules } = await import('../api/ai-trader/services/ai-trader.js');
-      const rules = await getDealingRules(this.strapi, config.userId, config.environment, epic);
+      const rules = preDealingRules && preDealingRules.minDealSize > 0
+        ? preDealingRules
+        : await getDealingRules(this.strapi, config.userId, config.environment, epic);
+      const pipValueForLog = typeof (rules as any).pipValue === 'number' ? (rules as any).pipValue : 0;
       
       // ⚠️ NAPOMENA (fix): Lot size se računa DIREKTNO iz priceRisk u dolarima,
       // identično price-engine.ts — a NE preko pip konverzije.
@@ -2465,13 +2573,19 @@ ${checklistStr}
         const riskAtMin = rules.minDealSize * priceRiskEffective;
         const pctAtMin = accountBalance > 0 ? (riskAtMin / accountBalance) * 100 : 0;
         const neededBalance = riskPercent > 0 ? (riskAtMin / riskPercent) * 100 : 0;
+        // How much stop distance this account can AFFORD at its risk % — without it
+        // "would exceed risk" tells the user nothing actionable.
+        const maxAffordableSL = riskAmount > 0 && rules.minDealSize > 0
+          ? riskAmount / rules.minDealSize
+          : 0;
 
         this.strapi.log.warn(
           `[AutoTrader] 🔴 Skipping ${config.pair}: risk-based size ${calculatedSize.toFixed(4)} ` +
           `is below minDealSize ${rules.minDealSize} (risk=${riskPercent}%). ` +
           `The broker minimum at this SL (${priceRiskEffective.toFixed(5)}) would risk $${riskAtMin.toFixed(2)} ` +
           `= ${pctAtMin.toFixed(2)}% of balance — above your ${riskPercent}%. ` +
-          `Needs balance ≥ $${neededBalance.toFixed(0)} at this SL distance.`
+          `Needs balance ≥ $${neededBalance.toFixed(0)} at this SL distance` +
+          `${maxAffordableSL > 0 ? `, or a tighter stop (this account can carry at most ${maxAffordableSL.toFixed(5)})` : ''}.`
         );
         this.emitSocketEvent('price-engine:log', {
           userId: config.userId,
@@ -2484,7 +2598,8 @@ ${checklistStr}
           message:
             `🔴 Auto-Trader skipped ${config.pair}: broker minimum ${rules.minDealSize} would risk ` +
             `${pctAtMin.toFixed(2)}% of your balance (your limit ${riskPercent}%). ` +
-            `Needs balance ≥ $${neededBalance.toFixed(0)} at this stop distance.`,
+            `Needs balance ≥ $${neededBalance.toFixed(0)} at this stop distance` +
+            `${maxAffordableSL > 0 ? `, or a tighter stop — this account can carry at most ${maxAffordableSL.toFixed(5)} of stop distance` : ''}.`,
           timestamp: Date.now(),
         });
         return;
@@ -2507,7 +2622,7 @@ ${checklistStr}
         `risk=${riskPercent}% ($${riskAmount.toFixed(2)}), ` +
         `SL=$${priceRiskEffective.toFixed(5)} (direct risk/priceRisk), ` +
         `dealSize=${calculatedSize.toFixed(4)} → size=${finalSize.toFixed(4)} lots ` +
-        `(min=${rules.minDealSize}, inc=${rules.increment}, pipValue=$${rules.pipValue.toFixed(2)})`
+        `(min=${rules.minDealSize}, inc=${rules.increment}, pipValue=$${pipValueForLog.toFixed(2)})`
       );
     } catch (err: any) {
       // Fallback ako ne možemo dohvatiti dealing rules
