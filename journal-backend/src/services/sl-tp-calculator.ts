@@ -20,6 +20,7 @@
 
 import { isCryptoPair } from '../api/agent/services/market-hours';
 import { getStyleProfile, STYLE_PROFILES, TradingStyle } from './style-profile';
+import { resolveSlFloor, type SlWidthResult } from './sl-width-policy';
 
 
 // ================================================
@@ -75,6 +76,22 @@ export interface SLTPInput {
    * kao "previše rastegnute" za dati stil.
    */
   instrumentName?: string;
+  /**
+   * Balans naloga i rizik za ovaj trejd. Kada su prosleđeni, `calculateSLTP`
+   * primenjuje SL WIDTH POLICY (services/sl-width-policy.ts): minimalna SL
+   * distanca se skalira po veličini naloga, pa mali nalozi (< $1000) dobijaju
+   * širi stop da ih tržišni šum ne bi izbacio. Bez ovih polja ponašanje ostaje
+   * identično starom (samo ATR/spread floor).
+   */
+  accountBalance?: number;
+  /** Rizik u account valuti (`balance × riskPercent / 100`). */
+  riskAmount?: number;
+  /** Brokerov minimum deal size — koristi se za feasibility guard. */
+  minDealSize?: number;
+  /** Brokerov minimalni stop distance — floor nikad ispod ovoga. */
+  minStopDistance?: number;
+  /** Per-user opt-out iz small-account proširenja (default: uključeno). */
+  smallAccountSl?: boolean;
 }
 
 export interface SLTPResult {
@@ -84,8 +101,13 @@ export interface SLTPResult {
   slDistance: number;             // Apsolutna distance od entry do SL
   slMethod: 'structural' | 'atr_structural' | 'atr_minimum' | 'aggressive' | 'rejected';
   tpMethod: 'risk_reward' | 'resistance_level';
-  /** SL je proširen jer je bio bliži od `minSlSpreadMult × spread` (vidi STYLE_PROFILES). */
-  slFloorApplied?: 'spread';
+  /**
+   * SL je proširen jer je bio bliži od minimalno dozvoljene distance:
+   *   - 'spread'        → `minSlSpreadMult × spread` (STYLE_PROFILES)
+   *   - 'small_account' → SL WIDTH POLICY za male naloge (< $1000)
+   *   - 'broker_min'    → brokerov `minStopDistance` (+ margin)
+   */
+  slFloorApplied?: 'spread' | 'small_account' | 'broker_min';
   /** Detalj proširenja (za log/dijagnostiku). */
   slFloorDetail?: string;
   /**
@@ -96,6 +118,12 @@ export interface SLTPResult {
   rejected?: boolean;
   /** Razlog odbijanja (za log/UI). Popunjeno kada je `rejected: true`. */
   rejectReason?: string;
+  /**
+   * Rezultat SL WIDTH POLICY (primenjen samo kada je pozivalac prosledio
+   * `accountBalance` + `riskAmount`). Sadrži razlog proširenja i feasibility
+   * informaciju (`maxFeasibleSL`) za log/UI.
+   */
+  slWidthPolicy?: SlWidthResult;
 }
 
 // ================================================
@@ -233,7 +261,7 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   let structuralSL: number | null = null;
   let slMethod: SLTPResult['slMethod'] = 'atr_minimum';
   /** Zašto je SL proširen (spread floor) — za log/dijagnostiku. */
-  let slFloorApplied: 'spread' | null = null;
+  let slFloorApplied: 'spread' | 'small_account' | 'broker_min' | null = null;
   let slFloorDetail: string | null = null;
 
   // Strukturalni SL sme da postoji SAMO unutar stil-okvira (maxSlDistance).
@@ -348,6 +376,60 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
         stopLoss = direction === 'BUY' ? entryPrice - spreadFloor : entryPrice + spreadFloor;
         slFloorApplied = 'spread';
         slFloorDetail = `${profile.minSlSpreadMult}× spread (${spreadFloor.toFixed(6)}) vs ${dist.toFixed(6)}`;
+      }
+    }
+  }
+
+  // ================================================
+  // 2a-bis. SL WIDTH POLICY — mali nalozi dobijaju širi stop
+  // ================================================
+  // Incident: crude oil na $50–60 nalogu, entry 100.693 / SL 100.5 (0.19) — uže od
+  // range-a jedne 15m sveće, pa je normalan retracement izbacio trejd. Ništa iznad
+  // nije sprečavalo tako uzak stop: 1.5×ATR je istovremeno bio PREPORUKA i CAP.
+  //
+  // Ovaj blok podiže stop na `slFloor` koji se skalira po BALANSU naloga
+  // (services/sl-width-policy.ts): $50 → ~4.4×ATR, $999 → ~2.25×ATR, ≥$2000 → 1.5×ATR.
+  // Rizik se NE povećava — sizing i dalje drži `size × slDistance ≤ riskAmount`;
+  // širi stop samo smanjuje veličinu pozicije.
+  //
+  // Feasibility guard: floor nikad ne prelazi `riskAmount / minDealSize`, jer bi
+  // širi stop spustio poziciju ispod brokerovog minimuma i trejd bi bio nemoguć.
+  let slWidthPolicy: SlWidthResult | undefined;
+  if (input.accountBalance && input.accountBalance > 0) {
+    const profile = getStyleProfile(styleKey);
+    const spread = Number((input as any).spread);
+    slWidthPolicy = resolveSlFloor({
+      atr,
+      accountBalance: input.accountBalance,
+      riskAmount: input.riskAmount ?? 0,
+      minDealSize: input.minDealSize,
+      minStopDistance: input.minStopDistance,
+      spread: Number.isFinite(spread) && spread > 0 ? spread : undefined,
+      minSlSpreadMult: profile.minSlSpreadMult,
+      smallAccountBoost: input.smallAccountSl !== false,
+    });
+
+    if (slWidthPolicy.slFloor > 0) {
+      const dist = Math.abs(entryPrice - stopLoss);
+      if (dist > 0 && dist < slWidthPolicy.slFloor) {
+        stopLoss = direction === 'BUY'
+          ? entryPrice - slWidthPolicy.slFloor
+          : entryPrice + slWidthPolicy.slFloor;
+        // Spread floor ima prioritet u labeli kada je on bio razlog.
+        slFloorApplied = slWidthPolicy.floorSource === 'spread'
+          ? 'spread'
+          : slWidthPolicy.floorSource === 'broker_min'
+            ? 'broker_min'
+            : 'small_account';
+        slFloorDetail =
+          `SL ${dist.toFixed(6)} → ${slWidthPolicy.slFloor.toFixed(6)} by SL width policy ` +
+          `(${slWidthPolicy.smallAccount ? `small account $${input.accountBalance.toFixed(2)}, ` : ''}` +
+          `${slWidthPolicy.effectiveAtrMultiplier.toFixed(2)}× ATR)`;
+        if (slWidthPolicy.limitedByDealSize) {
+          slFloorDetail +=
+            ` [limited by minDealSize ${input.minDealSize}: max feasible stop ` +
+            `${slWidthPolicy.maxFeasibleSL.toFixed(6)}]`;
+        }
       }
     }
   }
@@ -483,6 +565,7 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
     slMethod,
     tpMethod,
     ...(slFloorApplied ? { slFloorApplied, slFloorDetail: slFloorDetail || undefined } : {}),
+    ...(slWidthPolicy ? { slWidthPolicy } : {}),
   };
 }
 

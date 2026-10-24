@@ -33,7 +33,7 @@ import { styleCooldownMs, isWithinStyleSessions, timeframeMs, getStyleProfile, n
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { nodeDecisionFunnel } from './node-decision';
 import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
-import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
+import { resolveUserRiskPercent, resolveUserSmallAccountSl, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 
@@ -3474,37 +3474,22 @@ requirements that are literally listed in the strategy description or the checkl
       `(source: ${llmResult.atr && llmResult.atr > 0 ? 'node market-context ATR(14)' : 'simple 0.1% fallback'})`
     );
 
-    // Izračunaj Stop Loss — strukturalni (iza candle) ili ATR-based
-    const stopLoss = this.calculateStopLoss(direction, entryPrice, atr, candleEvent, zone.style, llmResult.marketCtx, zone.pair);
-
-    // Odredi Risk:Reward ratio — dinamički, na osnovu prioriteta:
-    //   1. zone.riskRewardRatio (manual, user-set)
-    //   2. llmResult.suggestedRR (LLM suggested)
-    //   3. calculateDynamicRR() (PE calculated from confidence + wick + ATR)
-    //   4. Fallback 1:2
-    const { ratio: engineRr, source: rrSource } = this.determineRiskRewardRatio(
-      zone, llmResult, candleEvent, atr, entryPrice
-    );
-    // Per-strategy opt-in: force the EXECUTED RR to meet the strategy's minimum.
-    // The node evaluates RR at `targetRR`, but the engine can pick a LOWER RR
-    // (LLM/dynamic); this guarantees the executed trade respects the minimum.
-    const rrMultiplier = zone.enforceTargetRR
-      ? Math.max(engineRr, zone.riskRewardRatio || 2.0)
-      : engineRr;
-    if (zone.enforceTargetRR && rrMultiplier > engineRr) {
+    // ============================================
+    // 1a. SL WIDTH POLICY — balans/rizik PRE izračuna stopa
+    // ============================================
+    // Why here: a small account (< $1000) needs a stop WIDER than 1.5×ATR, otherwise
+    // ordinary 15m noise stops it out (incident: crude oil $50–60, entry 100.693,
+    // SL 100.5 → 0.19). The floor depends on balance + risk %, so both must be known
+    // BEFORE the stop is computed. This also replaces the old silent
+    // `calculateSLTP → rejected → atr × 1.5` fallback, which hid the reason.
+    const zoneRiskPercent = normalizeRiskPercent(zone.riskPercent) ?? DEFAULT_RISK_PERCENT;
+    const riskPercent = await resolveUserRiskPercent(this.strapi, zone.userId, zoneRiskPercent);
+    if (riskPercent !== zoneRiskPercent) {
       this.strapi.log.info(
-        `[PriceEngine] 📐 RR floored to strategy minimum 1:${rrMultiplier.toFixed(2)} (enforce-target-RR ON; engine computed 1:${engineRr.toFixed(2)}).`
+        `[PriceEngine] ⚖️ Risk % refreshed from Trading Settings: using ${riskPercent}% ` +
+        `instead of ${zoneRiskPercent}% cached in zone for ${zone.pair} (strategy "${zone.strategyName}")`
       );
     }
-
-    // Izračunaj Take Profit sa dinamičkim RR umesto fiksnog 1:2
-    const takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss, rrMultiplier);
-    const priceRisk = Math.abs(entryPrice - stopLoss);
-
-    this.strapi.log.info(
-      `[PriceEngine] 📐 RR decision: 1:${rrMultiplier} (source: ${rrSource}) | ` +
-      `Entry: ${entryPrice} SL: ${stopLoss} TP: ${takeProfit} | Risk: ${priceRisk.toFixed(5)} pips`
-    );
 
     // Dobavi stvarni account balance sa Capital.com API-ja
     let accountBalance: number;
@@ -3556,19 +3541,107 @@ requirements that are literally listed in the strategy description or the checkl
       return; // Prekini izvršenje — ne trejdaj bez balansa
     }
 
-    // Risk % — resolved LIVE from Trading Settings, not from the value baked into the
-    // zone. Zones cache `riskPercent` at parse time and are only rebuilt on boot / plan
-    // save / autoExecute toggle, so a user who changed the risk % kept trading the OLD
-    // (usually higher) percentage until a restart. See services/risk-settings.ts.
-    const zoneRiskPercent = normalizeRiskPercent(zone.riskPercent) ?? DEFAULT_RISK_PERCENT;
-    const riskPercent = await resolveUserRiskPercent(this.strapi, zone.userId, zoneRiskPercent);
-    if (riskPercent !== zoneRiskPercent) {
+    // Odredi Risk:Reward ratio — dinamički, na osnovu prioriteta:
+    //   1. zone.riskRewardRatio (manual, user-set)
+    //   2. llmResult.suggestedRR (LLM suggested)
+    //   3. calculateDynamicRR() (PE calculated from confidence + wick + ATR)
+    //   4. Fallback 1:2
+    const { ratio: engineRr, source: rrSource } = this.determineRiskRewardRatio(
+      zone, llmResult, candleEvent, atr, entryPrice
+    );
+    // Per-strategy opt-in: force the EXECUTED RR to meet the strategy's minimum.
+    // The node evaluates RR at `targetRR`, but the engine can pick a LOWER RR
+    // (LLM/dynamic); this guarantees the executed trade respects the minimum.
+    const rrMultiplier = zone.enforceTargetRR
+      ? Math.max(engineRr, zone.riskRewardRatio || 2.0)
+      : engineRr;
+    if (zone.enforceTargetRR && rrMultiplier > engineRr) {
       this.strapi.log.info(
-        `[PriceEngine] ⚖️ Risk % refreshed from Trading Settings: using ${riskPercent}% ` +
-        `instead of ${zoneRiskPercent}% cached in zone for ${zone.pair} (strategy "${zone.strategyName}")`
+        `[PriceEngine] 📐 RR floored to strategy minimum 1:${rrMultiplier.toFixed(2)} (enforce-target-RR ON; engine computed 1:${engineRr.toFixed(2)}).`
       );
     }
+
+    // Account balance / riskAmount were resolved ABOVE (before the SL) because the
+    // SL width policy needs them. No second balance read here.
+
+    // ============================================
+    // 1b. STOP LOSS — sa SL WIDTH POLICY (mali nalozi dobijaju širi stop)
+    // ============================================
     const riskAmount = accountBalance * (riskPercent / 100);
+    // Dealing rules (minDealSize / minStopDistance) are needed by the policy's
+    // feasibility guard. Failure is non-fatal — the policy then runs without the
+    // guard and `executeTrade` still validates the size against the broker.
+    let peDealSize = 0;
+    let peMinStop = 0;
+    try {
+      const { getDealingRules } = await import('../api/ai-trader/services/ai-trader.js');
+      const rules = await getDealingRules(this.strapi, zone.userId, zone.environment, zone.epic);
+      peDealSize = rules?.minDealSize || 0;
+      peMinStop = rules?.minStopDistance || 0;
+    } catch (err: any) {
+      this.strapi.log.warn(
+        `[PriceEngine] SL width policy: could not read dealing rules for ${zone.pair} ` +
+        `(${err?.message}) — sizing will be validated by the executor instead.`
+      );
+    }
+
+    // Per-user opt-out from the small-account stop widening.
+    const peSmallAccountSl = await resolveUserSmallAccountSl(this.strapi, zone.userId, true);
+
+    let stopLoss: number;
+    try {
+      stopLoss = this.calculateStopLoss(
+        direction,
+        entryPrice,
+        atr,
+        candleEvent,
+        zone.style,
+        llmResult.marketCtx,
+        zone.pair,
+        {
+          accountBalance,
+          riskAmount,
+          minDealSize: peDealSize,
+          minStopDistance: peMinStop,
+          smallAccountSl: peSmallAccountSl,
+        }
+      );
+    } catch (slErr: any) {
+      // Stop nije bilo moguće postaviti (npr. spread floor preko stil-cap-a).
+      // Ranije se ovo TIHO pretvaralo u `atr × 1.5` stop — trejd je ulazio sa
+      // nasumičnim stopom, a korisnik nije imao pojma zašto. Sada je to skip sa
+      // eksplicitnim razlogom u logu i u UI-ju.
+      this.strapi.log.warn(
+        `[PriceEngine] 🔴 No valid stop for ${zone.pair} ${direction} — trade skipped: ${slErr.message}`
+      );
+      this.emitSocketEvent('price-engine:log', {
+        userId: zone.userId,
+        phase: 'phase4',
+        status: 'llm_rejected',
+        pair: zone.pair,
+        timeframe: zone.timeframe,
+        direction,
+        strategyName: zone.strategyName,
+        message:
+          `🔴 ${zone.pair} skipped: stop could not be placed — ${slErr.message}`,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    // ============================================
+    // 1c. TAKE PROFIT — izveden iz (sada finalnog) stopa
+    // ============================================
+    // TP se računa POSLE stopa, jer SL WIDTH POLICY može proširiti SL — TP mora
+    // da prati stvarnu distancu stopa da bi R:R ostao onakav kakav je planiran.
+    const takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss, rrMultiplier);
+    const priceRisk = Math.abs(entryPrice - stopLoss);
+
+    this.strapi.log.info(
+      `[PriceEngine] 📐 RR decision: 1:${rrMultiplier} (source: ${rrSource}) | ` +
+      `Entry: ${entryPrice} SL: ${stopLoss} TP: ${takeProfit} | Risk: ${priceRisk.toFixed(5)} pips`
+    );
+
     // Floor (NEVER round up) so the risk-based size can never exceed the
     // configured risk. The broker-side increment floor only reduces it further.
     // (Previously Math.round() could round UP, e.g. 0.045 → 0.05 = +11% risk.)
@@ -3595,6 +3668,46 @@ requirements that are literally listed in the strategy description or the checkl
       );
     }
     const actualRiskAmount = finalSize * priceRisk;
+
+    // ============================================
+    // USER-FACING LOG: SL width / risk decision
+    // ============================================
+    // The user explicitly asked to see WHAT happened to the stop and WHY, so both
+    // the small-account widening and the "account cannot carry a wider stop" limit
+    // are surfaced in the live log (not only in the server log).
+    {
+      const cappedByDealSize =
+        peDealSize > 0 && riskAmount > 0 && priceRisk > riskAmount / peDealSize * 1.0001;
+      const parts = [
+        `${zone.pair} ${direction} @ ${entryPrice}`,
+        `SL ${stopLoss.toFixed(5)} (${priceRisk.toFixed(5)} from entry)`,
+        `size ${finalSize}`,
+        `risk $${actualRiskAmount.toFixed(2)} (${riskPercent}%)`,
+      ];
+      let note = '';
+      if (accountBalance < 1000) {
+        note =
+          ` — small account $${accountBalance.toFixed(2)}: stop widened to survive ` +
+          `market noise (standard stop would be ${(atr * 1.5).toFixed(5)}).`;
+      }
+      if (cappedByDealSize) {
+        note +=
+          ` ⚠️ A wider stop would drop size below the broker minimum ` +
+          `(${peDealSize}) at ${riskPercent}% risk — this account cannot give the ` +
+          `setup more room without exceeding risk.`;
+      }
+      this.emitSocketEvent('price-engine:log', {
+        userId: zone.userId,
+        phase: 'phase4',
+        status: 'sl_sizing',
+        pair: zone.pair,
+        timeframe: zone.timeframe,
+        direction,
+        strategyName: zone.strategyName,
+        message: `📐 ${parts.join(' | ')}${note}`,
+        timestamp: Date.now(),
+      });
+    }
 
     // ---- Context captured for the post-trade AI review -------------------------
     // Price decimals for this instrument (so stored candles read cleanly).
@@ -4029,7 +4142,15 @@ requirements that are literally listed in the strategy description or the checkl
     candle?: CandleCloseEvent,
     tradingStyle?: string,
     structuralCtx?: any,
-    instrumentName?: string
+    instrumentName?: string,
+    /** Context for the SL WIDTH POLICY (small-account stop widening). */
+    widthCtx?: {
+      accountBalance?: number;
+      riskAmount?: number;
+      minDealSize?: number;
+      minStopDistance?: number;
+      smallAccountSl?: boolean;
+    }
   ): number {
     // Prefer the FULL live market context (candles + support/resistance + S/D
     // zones) so the SL is placed BEYOND real structure. Fall back to the single
@@ -4050,14 +4171,43 @@ requirements that are literally listed in the strategy description or the checkl
       marketCtx: marketCtxForSL,
       tradingStyle, // Stil iz zone/strategije — upravlja SL cap (× ATR)
       instrumentName, // Crypto-aware cap (kripto ima veći ATR)
+      ...(widthCtx?.accountBalance && widthCtx.accountBalance > 0
+        ? {
+            accountBalance: widthCtx.accountBalance,
+            riskAmount: widthCtx.riskAmount,
+            minDealSize: widthCtx.minDealSize,
+            minStopDistance: widthCtx.minStopDistance,
+            smallAccountSl: widthCtx.smallAccountSl,
+          }
+        : {}),
     });
 
-    // PE koristi uski kontekst (poslednja sveća), pa reject ovde praktično nikad
-    // ne nastupi. Ipak, iz tip-sigurnosti: ako SL/TP nisu definisani, padnemo
-    // na ATR-based SL (1.5× ATR) — isto što i "nema strukture" grana.
+    // Diagnostika: SL WIDTH POLICY se loguje UVEK kada je primenjena, da korisnik
+    // vidi zašto je stop pomeren (i da li ga je nalog ograničio).
+    const policy = result.slWidthPolicy;
+    if (policy && policy.slFloor > 0) {
+      if (policy.smallAccount) {
+        this.strapi.log.info(
+          `[PriceEngine] 🛡️ SL width policy for ${instrumentName}: ${policy.detail}`
+        );
+      }
+      if (policy.limitedByDealSize) {
+        this.strapi.log.warn(
+          `[PriceEngine] ⚠️ ${instrumentName}: the wider stop for this small account was ` +
+          `limited to ${policy.maxFeasibleSL.toFixed(6)} — a wider stop would size the ` +
+          `position below the broker minimum (${widthCtx?.minDealSize}).`
+        );
+      }
+    }
+
+    // SL/TP nisu definisani (odbijen setup — npr. spread floor preko stil-cap-a).
+    // NOTE: ranije se ovde TIHO vraćao `atr × 1.5`, što je skrivalo pravi razlog i
+    // moglo da vrati trejd sa mišićavim stopom. Pozivalac sada dobija jasnu grešku.
     if (result.rejected || !result.stopLoss) {
-      const fallback = atr * 1.5;
-      return direction === 'BUY' ? entryPrice - fallback : entryPrice + fallback;
+      throw new Error(
+        `SL/TP could not be placed for ${instrumentName}: ` +
+        (result.rejectReason || 'no valid stop level')
+      );
     }
     return result.stopLoss;
   }

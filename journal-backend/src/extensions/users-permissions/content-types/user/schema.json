@@ -124,6 +124,10 @@
       "min": 0.1,
       "max": 5.0
     },
+    "ai_trader_small_account_sl": {
+      "type": "boolean",
+      "default": true
+    },
     "ai_trader_max_daily_trades": {
       "type": "integer",
       "default": 3,

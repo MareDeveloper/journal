@@ -73,3 +73,36 @@ export async function resolveUserRiskPercent(
 
   return safeFallback;
 }
+
+/**
+ * Read the user's small-account SL widening preference (`ai_trader_small_account_sl`).
+ *
+ * When ON (default), accounts below `SMALL_ACCOUNT_THRESHOLD` get a wider stop that
+ * scales with the balance — see services/sl-width-policy.ts. When OFF, the engines
+ * keep the old ATR-only behaviour.
+ *
+ * Read LIVE at execution time for the same reason as `resolveUserRiskPercent`:
+ * a value baked into `ActiveZone` / `config` goes stale after a settings change.
+ *
+ * Defaults to TRUE on any read failure — widening the stop can only ever REDUCE
+ * position size, never increase risk, so failing "safe" here means failing "on".
+ */
+export async function resolveUserSmallAccountSl(
+  strapi: any,
+  userId: number,
+  fallback: boolean = true
+): Promise<boolean> {
+  try {
+    const user = await strapi.db.query('plugin::users-permissions.user').findOne({
+      where: { id: userId },
+    });
+    const live = user?.ai_trader_small_account_sl;
+    if (typeof live === 'boolean') return live;
+  } catch (err: any) {
+    strapi?.log?.warn(
+      `[RiskSettings] Could not read ai_trader_small_account_sl for user ${userId}: ${err.message} — using ${fallback}`
+    );
+  }
+
+  return fallback;
+}

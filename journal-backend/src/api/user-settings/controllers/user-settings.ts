@@ -251,7 +251,7 @@ export default {
       return ctx.unauthorized('You must be logged in');
     }
 
-    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_max_daily_trades, ai_trader_environment, ai_monitor_auto_execute, auto_trade_runs_logged_out, partial_tp_default, news_guard_enabled, news_guard_events, validated_entry_mode, timezone } = ctx.request.body;
+    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_small_account_sl, ai_trader_max_daily_trades, ai_trader_environment, ai_monitor_auto_execute, auto_trade_runs_logged_out, partial_tp_default, news_guard_enabled, news_guard_events, validated_entry_mode, timezone } = ctx.request.body;
 
     // Only allow updating specific fields
     const updateData: any = {};
@@ -274,6 +274,12 @@ export default {
         );
       }
       updateData.ai_trader_risk_percent = risk;
+    }
+    // Small-account SL widening (services/sl-width-policy.ts). When ON, accounts
+    // below $1000 get a stop that scales with the balance so ordinary market noise
+    // cannot stop them out. Only ever REDUCES position size — never increases risk.
+    if (ai_trader_small_account_sl !== undefined) {
+      updateData.ai_trader_small_account_sl = !!ai_trader_small_account_sl;
     }
     if (ai_trader_max_daily_trades !== undefined) updateData.ai_trader_max_daily_trades = ai_trader_max_daily_trades;
     if (ai_trader_environment !== undefined) updateData.ai_trader_environment = ai_trader_environment;
