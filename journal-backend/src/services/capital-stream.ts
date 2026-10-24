@@ -39,6 +39,34 @@ export interface CapitalStreamConfig {
 }
 
 // ================================================
+// PERSISTENTNI TICK LISTENERI
+// ================================================
+
+/**
+ * Module-level registry of EXTRA tick listeners (Auto-Trader, Trade Manager).
+ *
+ * WHY THIS EXISTS — incident: switching demo ⇄ real silently killed both engines.
+ *
+ * `reconfigureCapitalStream()` → `initializeCapitalStream()` disconnects the old
+ * stream and constructs a NEW `CapitalStream` instance. Extra tick listeners used to
+ * live on the INSTANCE (`extraTickListeners`), so they died with the old object while
+ * `removeTickListeners` in the engines kept pointing at cleanup functions bound to a
+ * dead stream. No tick ever reached `processTick()`, so there was no price check, no
+ * heartbeat and NO LOGS — the engines looked dead until the Auto-Trader watchdog
+ * re-subscribed ~3 minutes later (or until any settings change triggered `refresh()`).
+ *
+ * Listeners now live here, OUTSIDE any stream instance, and every newly constructed
+ * stream re-attaches them. `addOnTickListener()` registers in both places; its
+ * returned cleanup removes from both.
+ */
+const persistentTickListeners = new Set<(tick: PriceTick) => Promise<void>>();
+
+/** How many extra listeners are registered (diagnostics / engine health). */
+export function getPersistentTickListenerCount(): number {
+  return persistentTickListeners.size;
+}
+
+// ================================================
 // CAPITAL STREAM KLASA
 // ================================================
 
@@ -269,17 +297,44 @@ export class CapitalStream {
    * Vraća funkciju za uklanjanje listener-a (cleanup).
    */
   addOnTickListener(listener: (tick: PriceTick) => Promise<void>): () => void {
-    this.extraTickListeners.push(listener);
-    this.log('info', `Extra tick listener added (total: ${this.extraTickListeners.length})`);
+    if (!this.extraTickListeners.includes(listener)) {
+      this.extraTickListeners.push(listener);
+    }
+    // Persist OUTSIDE the instance so a rebuilt stream (env switch) re-attaches it.
+    persistentTickListeners.add(listener);
+    this.log(
+      'info',
+      `Extra tick listener added (instance: ${this.extraTickListeners.length}, ` +
+      `persistent: ${persistentTickListeners.size})`
+    );
 
     // Vrati funkciju za uklanjanje
     return () => {
       const index = this.extraTickListeners.indexOf(listener);
       if (index !== -1) {
         this.extraTickListeners.splice(index, 1);
-        this.log('info', `Extra tick listener removed (total: ${this.extraTickListeners.length})`);
       }
+      persistentTickListeners.delete(listener);
+      this.log(
+        'info',
+        `Extra tick listener removed (instance: ${this.extraTickListeners.length}, ` +
+        `persistent: ${persistentTickListeners.size})`
+      );
     };
+  }
+
+  /**
+   * Re-attach every persisting listener to THIS instance. Called on construction so a
+   * stream rebuilt by an environment switch still feeds the Auto-Trader / Trade
+   * Manager (see the `persistentTickListeners` note above).
+   */
+  attachPersistentListeners(): number {
+    for (const listener of persistentTickListeners) {
+      if (!this.extraTickListeners.includes(listener)) {
+        this.extraTickListeners.push(listener);
+      }
+    }
+    return this.extraTickListeners.length;
   }
 
   // ================================================
@@ -1010,10 +1065,17 @@ export async function initializeCapitalStream(
           strapi, userId: (ownerUser as any)?.id,
           onTick: effectiveOnTick, onLog,
         });
+        // Re-attach Auto-Trader / Trade Manager listeners. Without this a rebuilt
+        // stream (demo ⇄ real switch) delivered ticks ONLY to the Price Engine and
+        // both engines silently stopped: no price checks, no heartbeat, no logs.
+        const attached = stream.attachPersistentListeners();
         await stream.connect();
         streamInstances.set(activeEnv, stream);
         first = stream;
-        strapi.log.info(`[CapitalStream] ✅ ${activeEnv.toUpperCase()} websocket ready.`);
+        strapi.log.info(
+          `[CapitalStream] ✅ ${activeEnv.toUpperCase()} websocket ready ` +
+          `(${attached} extra tick listener${attached === 1 ? '' : 's'} re-attached).`
+        );
       } catch (envErr: any) {
         strapi.log.warn(`[CapitalStream] Could not start ${activeEnv} stream: ${envErr.message}`);
       }

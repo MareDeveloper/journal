@@ -36,6 +36,7 @@ import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStr
 import { resolveUserRiskPercent, resolveUserSmallAccountSl, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
+import { recordEngineLog, recordReasoning } from './engine-log-store';
 
 /**
  * Normalize a Capital.com epic for lookup. Zones are stored under a short/resolved
@@ -255,6 +256,29 @@ export class PriceEngine {
   /** Svi WebSocket stream-ovi (po jedan za demo i real env). */
   private wsStreams: any[] = [];
 
+  /**
+   * Detect-only feed watchdog.
+   *
+   * INCIDENT: switching demo ⇄ real silently stopped BOTH engines — no ticks, no
+   * price checks, no heartbeat, no logs — and nothing anywhere said so. The user had
+   * to guess (they "fixed" it by changing an unrelated setting, which happened to
+   * trigger a refresh). Auto-Trader already had a watchdog; Price Engine had none.
+   *
+   * This watchdog DETECTS and REPORTS only — it deliberately does NOT restart the
+   * feed. Two independent recovery loops (Auto-Trader's watchdog + this one) would
+   * fight each other, each rebuilding the stream the other just fixed. Recovery stays
+   * in exactly one place: the Auto-Trader watchdog (`subscribeToStreams()`), which
+   * re-attaches listeners and re-subscribes EPICs.
+   */
+  private healthTimer: NodeJS.Timeout | null = null;
+  /** Last time ANY price arrived (tick or REST poll) — 0 until the first one. */
+  private lastPriceAt: number = 0;
+  private readonly HEALTH_INTERVAL_MS = 60 * 1000;
+  /** Same threshold the Auto-Trader watchdog uses to call the feed dead. */
+  private readonly FEED_STALE_MS = 3 * 60 * 1000;
+  /** Only report a given stale episode once (avoid spamming every minute). */
+  private feedStaleReportedAt: number = 0;
+
   /** Statistika */
   private stats = {
     totalTicks: 0,
@@ -378,6 +402,10 @@ export class PriceEngine {
         this.strapi.log.warn(`[PriceEngine] ⚠️ WebSocket init failed (${err.message}) — falling back to REST polling`);
         this.startPolling();
       }
+
+      // Detect-only feed watchdog — reports a silent feed stall in the live engine log
+      // (no ticks AND no REST polls for 3 min). It never restarts the feed itself.
+      this.startHealthTimer();
 
       // ============================================
       // PERIODIČNA FAZA 0 VALIDACIJA ZONA (auto-update)
@@ -552,6 +580,68 @@ export class PriceEngine {
   }
 
   /**
+   * Start the DETECT-ONLY feed watchdog (see the `healthTimer` note above).
+   * Reported in the live engine log so the user can SEE a stalled feed instead of
+   * guessing why nothing happens.
+   */
+  private startHealthTimer(): void {
+    this.lastPriceAt = Date.now();
+    if (this.healthTimer) clearInterval(this.healthTimer);
+    this.healthTimer = setInterval(() => {
+      try {
+        const age = Date.now() - this.lastPriceAt;
+        if (age <= this.FEED_STALE_MS) {
+          // Feed is fine — clear the "already reported" latch for the next episode.
+          this.feedStaleReportedAt = 0;
+          return;
+        }
+
+        // Report at most once per stale episode.
+        if (this.feedStaleReportedAt) return;
+        this.feedStaleReportedAt = Date.now();
+
+        let listenerCount = 0;
+        try {
+          const { getPersistentTickListenerCount } = require('./capital-stream');
+          listenerCount = getPersistentTickListenerCount();
+        } catch { /* stream module not loaded */ }
+
+        const seconds = Math.round(age / 1000);
+        const detail =
+          `no price for ${seconds}s — websocket streams: ${this.wsStreams.length}, ` +
+          `persistent tick listeners: ${listenerCount}`;
+
+        this.strapi.log.warn(
+          `[PriceEngine] ⚠️ FEED STALE: ${detail}. Recovery is handled by the ` +
+          `Auto-Trader watchdog (up to ~3 min); if this persists, check the Capital.com ` +
+          `session (one session per API key).`
+        );
+
+        this.emitSocketEvent('price-engine:log', {
+          userId: 0, // global — every engine viewer should see this
+          phase: 'health',
+          status: 'feed_stale',
+          message:
+            `⚠️ Engine feed stalled: ${detail}. Trades and logs will stay silent until ` +
+            `ticks resume — recovery should follow within ~3 min.`,
+          timestamp: Date.now(),
+        });
+      } catch {
+        // never let a watchdog throw
+      }
+    }, this.HEALTH_INTERVAL_MS);
+    if (this.healthTimer) this.healthTimer.unref();
+  }
+
+  /** Stop the DETECT-ONLY feed watchdog. */
+  private stopHealthTimer(): void {
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+  }
+
+  /**
    * Zaustavi engine.
    */
   stop(): void {
@@ -563,6 +653,7 @@ export class PriceEngine {
       clearInterval(this.zoneValidationTimer);
       this.zoneValidationTimer = null;
     }
+    this.stopHealthTimer();
     this.isActive = false;
     this.strapi.log.info('[PriceEngine] 🛑 Stopped');
   }
@@ -1169,6 +1260,9 @@ export class PriceEngine {
    */
   private async processTick(tick: PriceTick): Promise<void> {
     this.stats.totalTicks++;
+    // Feed health: ANY tick (websocket or REST poll fallback) proves the feed is alive.
+    // The detect-only watchdog compares against this to report a silent stall.
+    this.lastPriceAt = Date.now();
 
     // ============================================
     // SPREAD CIRCUIT BREAKER — druga linija odbrane
@@ -4481,15 +4575,13 @@ requirements that are literally listed in the strategy description or the checkl
     try {
       // Persist server-side FIRST (best-effort) so the log history survives even
       // when nobody is connected to receive the socket event.
-      try {
-        const { recordEngineLog, recordReasoning } = require('./engine-log-store');
-        if (eventName === 'price-engine:ai-reasoning') {
-          recordReasoning(data?.userId, data);
-        } else if (eventName === 'price-engine:log') {
-          recordEngineLog(data?.userId, data);
-        }
-      } catch {
-        // store not available — never block emitting
+      // Uses the top-level import — `require()` here ran on EVERY emit (this method is
+      // called from ~39 sites), adding avoidable work to the hot path.
+      if (eventName === 'price-engine:ai-reasoning') {
+        recordReasoning(data?.userId, data);
+      } else if (eventName === 'price-engine:log') {
+        // Heartbeats reach live viewers but are never persisted (see engine-log-store).
+        recordEngineLog(data?.userId, data, data?.phase !== 'heartbeat');
       }
 
       const io = (this.strapi as any).io;
