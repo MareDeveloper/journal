@@ -22,6 +22,12 @@ import { nodeDecisionFunnel } from './node-decision';
 import type { TrendMode } from './node-decision';
 import { resolveSessionGateContext, normalizeInactiveSessions, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
+import {
+  assessSizeFeasibility,
+  affordableStopDistance,
+  scaleTakeProfitForStopChange,
+} from './sizing-gate';
+import { SMALL_ACCOUNT_THRESHOLD } from './sl-width-policy';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
@@ -111,6 +117,16 @@ interface AutoTradeState {
   lastAnalyzedCandleKey: string | null; // Ključ poslednje analizirane sveće (sprečava duple LLM pozive za isti candle)
   /** Runtime tracking retesta zona — ključ: `${pair}:${zoneMin}-${zoneMax}`, vrednost: broj retesta i vreme */
   zoneRetestTracker: Map<string, ZoneRetestInfo>;
+  /**
+   * Rate-limit za sizing-skip logove — ključ: `${pair}:${direction}:${reason}`,
+   * vrednost: timestamp poslednjeg emitovanog događaja.
+   *
+   * Zašto: gate odbija trejd na SVAKOM zatvorenom candle-u (svakih 15m), pa je
+   * korisnik dobijao identičnu poruku "broker minimum … would risk …%" posle
+   * svakog node odobrenja. Jedan događaj po uzroku unutar cooldown-a je dovoljan
+   * da korisnik vidi problem, a da log ne bude zatrpan.
+   */
+  sizingSkipLogAt: Map<string, number>;
 }
 
 // ================================================
@@ -123,6 +139,16 @@ interface AutoTradeState {
 // RAZDVOJENO: STYLE_ZONE_LOOKBACK (S/D zone + support/resistance) i
 // STYLE_LLM_CANDLE_COUNT (LLM kontekst). Zone koriste kraći (svež) prozor,
 // a LLM duži kontekst.
+
+/**
+ * Koliko dugo se isti sizing-skip uzrok NE ponavlja u korisničkom logu.
+ *
+ * Gate se proverava na svakom zatvorenom candle-u (5m/15m/1H), pa bi bez ovoga
+ * korisnik dobijao identičnu poruku "broker minimum … would risk …%" posle
+ * svakog node odobrenja. 15 min = jedna 15m sveća: dovoljno da poruka ostane
+ * vidljiva, a da log ne bude zatrpan. Server log beleži svaki pokušaj.
+ */
+const SIZING_SKIP_LOG_COOLDOWN_MS = 15 * 60 * 1000;
 
 // ================================================
 // AUTO TRADER KLASA
@@ -1553,7 +1579,7 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
     }
 
     // Izvrši trade
-    await this.executeTrade(config, llmResult, matchedZone, marketCtx);
+    await this.executeTrade(config, llmResult, matchedZone, marketCtx, liveSpread);
     state.lastTradeAt = Date.now();
     state.todayTradeCount++;
     // Invalidiramo dnevni brojač keša odmah da sledeći tick (bilo koji par)
@@ -2109,7 +2135,13 @@ ${checklistStr}
     config: AutoTradeConfig,
     llmResult: any,
     zone: { min: number; max: number; direction: string },
-    marketCtx?: MarketContext | null
+    marketCtx?: MarketContext | null,
+    /**
+     * Live spread (ask − bid) iz tick-a koji je pokrenuo setup. Prosleđuje se
+     * SL width policy-ju kao spread floor (`minSlSpreadMult × spread`) — stop
+     * bliži od spread-a bi bio pojeo računicu na prvom tick-u.
+     */
+    liveSpread?: number
   ): Promise<void> {
     // ================================================
     // HARD LIMIT: Ponovo proveri otvorene pozicije pre egzekucije
@@ -2410,6 +2442,13 @@ ${checklistStr}
       }
     }
 
+    // SL WIDTH POLICY: live spread iz tick-a je spread floor (`minSlSpreadMult ×
+    // spread`) — bez njega bi policy mogla da postavi stop BLIŽE od spread-a.
+    const slPolicySpread =
+      Number.isFinite(Number(liveSpread)) && Number(liveSpread) > 0
+        ? Number(liveSpread)
+        : undefined;
+
     const sltpResult = calculateSLTP({
       direction: llmResult.direction,
       entryPrice,
@@ -2418,6 +2457,7 @@ ${checklistStr}
       riskRewardRatio: rrMultiplier,
       tradingStyle: config.style, // Stil iz strategije — upravlja SL cap (× ATR)
       instrumentName: config.pair, // Crypto-aware cap (kripto ima veći ATR)
+      spread: slPolicySpread,
       // SL WIDTH POLICY: mali nalozi (< $1000) dobijaju širi stop skaliran po
       // balansu, uz feasibility guard da pozicija ne padne ispod brokerovog
       // minimuma. Bez ovoga je stop ostajao na 1.5× ATR (= 0.19 na crude oilu)
@@ -2515,6 +2555,79 @@ ${checklistStr}
       );
     }
 
+    // ================================================
+    // SIZING GATE — može li ovaj trejd da stane u risk %?
+    // ================================================
+    // Do sada je ovaj korak postojao SAMO kao tvrd `belowMinimum` skip POSLE
+    // sizinga, sa porukom koja je savetovala "a tighter stop" — iako je broker taj
+    // isti stop već proširio na `minStopDistance`. Zato je svaki node-odobren
+    // trejd padao na istoj poruci, na svakom paru sa velikim `minDealSize`.
+    //
+    // Sada: JEDNA deterministična korekcija (bez loop-a), pre sizinga:
+    //   1. stop se već uklapa → ništa se ne menja,
+    //   2. stop je preširok, ali se sužavanjem (uz brokerov floor) uklapa →
+    //      sužavamo SL na `maxAffordableSl`, a TP skaliramo ISTIM R:R-om
+    //      (`scaleTakeProfitForStopChange`) — 1:2, 1:3 ili dinamički RR ostaje isti,
+    //   3. ni najuži dozvoljeni stop ne staje → `physicallyImpossible`, skip sa
+    //      tačnim razlogom (vidi sizing-gate.ts).
+    //
+    // Invarijanta ostaje: `size × priceRiskEffective ≤ riskAmount`. Korekcija samo
+    // sužava stop; rizik nikad ne raste.
+    const sizingGateInput = {
+      riskAmount,
+      priceRisk: priceRiskEffective,
+      minDealSize: preDealingRules?.minDealSize || 0,
+      minStopDistance: preDealingRules?.minStopDistance || 0,
+      accountBalance,
+    };
+    const preliminaryGate = assessSizeFeasibility(sizingGateInput);
+    const affordableRisk = preliminaryGate.feasible
+      ? null
+      : affordableStopDistance(sizingGateInput);
+
+    if (affordableRisk !== null) {
+      const oldStopLoss = stopLoss;
+      const oldTakeProfit = takeProfit;
+      const trimmedStop =
+        llmResult.direction === 'BUY' ? entryPrice - affordableRisk : entryPrice + affordableRisk;
+      const stopTrimmed = scaleTakeProfitForStopChange({
+        direction: llmResult.direction as 'BUY' | 'SELL',
+        entryPrice,
+        oldStopLoss,
+        newStopLoss: trimmedStop,
+        oldTakeProfit,
+        rrMultiplier,
+      });
+      stopLoss = trimmedStop;
+      takeProfit = stopTrimmed.takeProfit;
+      priceRiskEffective = affordableRisk;
+
+      const trimMsg =
+        `🛡️ ${config.pair} ${llmResult.direction}: stop trimmed ` +
+        `${Math.abs(entryPrice - oldStopLoss).toFixed(5)}→${affordableRisk.toFixed(5)} so the ` +
+        `broker minimum (${preDealingRules?.minDealSize}) fits your ${riskPercent}% risk — never ` +
+        `tighter than the broker requires (${preliminaryGate.minAllowedSl.toFixed(5)}); same ` +
+        `R:R 1:${rrMultiplier.toFixed(2)} kept (TP ${oldTakeProfit.toFixed(5)}→${takeProfit.toFixed(5)})`;
+      this.strapi.log.info(`[AutoTrader] ${trimMsg}`);
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase4',
+        status: 'sl_sizing',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        direction: llmResult.direction,
+        confidence: llmResult.confidence,
+        strategyName: config.strategyName,
+        message: `[Auto] ${trimMsg}`,
+        timestamp: Date.now(),
+      });
+    } else if (!preliminaryGate.feasible) {
+      // Nema rešenja sužavanjem — ovo je jedini slučaj u kome trejd zaista ne
+      // može da postoji. Poruka se emituje kasnije (sa punim kontekstom i
+      // rate-limitom), ovde je samo server log.
+      this.strapi.log.warn(`[AutoTrader] 🔴 ${config.pair}: ${preliminaryGate.detail}`);
+    }
+
     this.strapi.log.info(
       `[AutoTrader] 📐 SL/TP: ${llmResult.direction} ${config.pair} | ` +
       `Entry: ${entryPrice.toFixed(5)} SL: ${stopLoss.toFixed(5)} TP: ${takeProfit.toFixed(5)} | ` +
@@ -2529,33 +2642,26 @@ ${checklistStr}
     {
       const pol = sltpResult.slWidthPolicy;
       if (pol && pol.smallAccount) {
-        const midPrice = entryPrice;
-        const maxSLFromDeal =
-          preDealingRules && preDealingRules.minDealSize > 0 && riskAmount > 0
-            ? riskAmount / preDealingRules.minDealSize
-            : 0;
-        // Would the widened stop drop size below the broker minimum?
-        const sizeAtWidenedStop = priceRiskEffective > 0 ? riskAmount / priceRiskEffective : 0;
-        const belowMin =
-          !!preDealingRules && preDealingRules.minDealSize > 0 &&
-          sizeAtWidenedStop < preDealingRules.minDealSize;
+        // Naslov mora da odražava STVARNI razlog proširenja. Ranije je uvek pisalo
+        // "stop widened … so noise cannot stop it out", čak i kada je floor došao
+        // od brokerovog `minStopDistance` (tada širina nije bila odluka o šumu).
+        const floorReason =
+          pol.floorSource === 'broker_min'
+            ? `because the broker requires a minimum stop distance`
+            : pol.floorSource === 'spread'
+              ? `because a tighter stop would be inside the spread`
+              : `so normal noise cannot stop it out`;
 
         let note =
-          `🛡️ Small account $${accountBalance.toFixed(2)} (< $1000): stop widened to ` +
-          `${pol.effectiveAtrMultiplier.toFixed(2)}× ATR so normal noise cannot stop it out` +
-          ` (SL distance ${priceRiskEffective.toFixed(5)}` +
-          `${sltpResult.slFloorApplied ? `, floor: ${sltpResult.slFloorApplied}` : ''})`;
+          `🛡️ Small account $${accountBalance.toFixed(2)} (< $${SMALL_ACCOUNT_THRESHOLD}): ` +
+          `stop ${pol.effectiveAtrMultiplier.toFixed(2)}× ATR (SL distance ${priceRiskEffective.toFixed(5)}` +
+          `${sltpResult.slFloorApplied ? `, floor: ${sltpResult.slFloorApplied}` : ''}) — ${floorReason}`;
         if (pol.limitedByDealSize) {
           note +=
             ` — ⚠️ limited to ${pol.maxFeasibleSL.toFixed(5)} because a wider stop would ` +
             `size the position below the broker minimum (${preDealingRules?.minDealSize})`;
         }
-        if (belowMin && maxSLFromDeal > 0) {
-          note +=
-            ` — ⚠️ at ${riskPercent}% risk this account can carry at most ` +
-            `${maxSLFromDeal.toFixed(5)} of stop distance on ${config.pair}`;
-        }
-        this.strapi.log.info(`[AutoTrader] ${note} (mid ${midPrice.toFixed(5)})`);
+        this.strapi.log.info(`[AutoTrader] ${note} (mid ${entryPrice.toFixed(5)})`);
         this.emitSocketEvent('price-engine:log', {
           userId: config.userId,
           phase: 'phase4',
@@ -2633,40 +2739,51 @@ ${checklistStr}
 
       // 🔴 Ako je rizikom-definisana veličina ispod minimuma brokera, PRESKOČI trejd.
       // Upsizing na minDealSize bi riskirao VIŠE od korisnikovog risk %.
+      //
+      // Do ovde bi trebalo da stigne samo `physicallyImpossible` slučaj (najuži
+      // brokerov-legalan stop ne staje u risk %) — sve ostalo je rešeno
+      // determinističnim sužavanjem stopa iznad, pre sizinga. Ako ipak stigne
+      // ovde (npr. `capSizeByNotional` je dodatno smanjio size), poruka mora da
+      // kaže ISTINU: koji je uzrok i šta zaista pomera stvar.
       if (belowMinimum) {
-        // Reci KOLIKO fali. Bez toga poruka "would exceed risk" ne kaže korisniku šta
-        // da promeni, pa izgleda kao da engine samo odbija bez razloga.
+        const gate = assessSizeFeasibility({
+          riskAmount,
+          priceRisk: priceRiskEffective,
+          minDealSize: rules.minDealSize,
+          minStopDistance: rules.minStopDistance,
+          accountBalance,
+        });
         const riskAtMin = rules.minDealSize * priceRiskEffective;
         const pctAtMin = accountBalance > 0 ? (riskAtMin / accountBalance) * 100 : 0;
-        const neededBalance = riskPercent > 0 ? (riskAtMin / riskPercent) * 100 : 0;
-        // How much stop distance this account can AFFORD at its risk % — without it
-        // "would exceed risk" tells the user nothing actionable.
-        const maxAffordableSL = riskAmount > 0 && rules.minDealSize > 0
-          ? riskAmount / rules.minDealSize
-          : 0;
+        // Rizik % koji bi trebao da broker minimum stane u budžet (rešivo bez
+        // novog balansa) — ili "manji instrument" kada je stop već na flooru.
+        const neededRiskPct =
+          accountBalance > 0 ? (riskAtMin / accountBalance) * 100 : 0;
 
         this.strapi.log.warn(
           `[AutoTrader] 🔴 Skipping ${config.pair}: risk-based size ${calculatedSize.toFixed(4)} ` +
-          `is below minDealSize ${rules.minDealSize} (risk=${riskPercent}%). ` +
-          `The broker minimum at this SL (${priceRiskEffective.toFixed(5)}) would risk $${riskAtMin.toFixed(2)} ` +
-          `= ${pctAtMin.toFixed(2)}% of balance — above your ${riskPercent}%. ` +
-          `Needs balance ≥ $${neededBalance.toFixed(0)} at this SL distance` +
-          `${maxAffordableSL > 0 ? `, or a tighter stop (this account can carry at most ${maxAffordableSL.toFixed(5)})` : ''}.`
+          `is below minDealSize ${rules.minDealSize} (risk=${riskPercent}%). ${gate.detail}`
         );
-        this.emitSocketEvent('price-engine:log', {
+
+        this.emitSizingSkipOnce({
           userId: config.userId,
-          phase: 'phase4',
-          status: 'llm_rejected',
-          pair: config.pair,
           timeframe: config.timeframe,
           direction: llmResult.direction,
           confidence: llmResult.confidence,
-          message:
-            `🔴 Auto-Trader skipped ${config.pair}: broker minimum ${rules.minDealSize} would risk ` +
-            `${pctAtMin.toFixed(2)}% of your balance (your limit ${riskPercent}%). ` +
-            `Needs balance ≥ $${neededBalance.toFixed(0)} at this stop distance` +
-            `${maxAffordableSL > 0 ? `, or a tighter stop — this account can carry at most ${maxAffordableSL.toFixed(5)} of stop distance` : ''}.`,
-          timestamp: Date.now(),
+          pair: config.pair,
+          gate,
+          payload: {
+            message: this.buildSizingSkipMessage({
+              pair: config.pair,
+              gate,
+              minDealSize: rules.minDealSize,
+              riskPercent,
+              accountBalance,
+              riskAtMin,
+              pctAtMin,
+              neededRiskPct,
+            }),
+          },
         });
         return;
       }
@@ -3157,6 +3274,7 @@ ${checklistStr}
               lastInZone: false,
               lastAnalyzedCandleKey: null,
               zoneRetestTracker: new Map(),
+              sizingSkipLogAt: new Map(),
             });
           }
         }
@@ -3309,6 +3427,111 @@ ${checklistStr}
     } catch {
       // Socket.io nije dostupan
     }
+  }
+
+  /**
+   * Sastavi korisničku poruku za sizing skip.
+   *
+   * WHY: gate odbija trejd na SVAKOM zatvorenom candle-u, pa je korisnik dobijao
+   * identično "broker minimum … would risk …%" posle svakog node odobrenja.
+   * Rate-limit se primenjuje u pozivaocu (`emitSizingSkipOnce`) — ovde je samo
+   * tekst, pa je funkcija proverljiva testovima.
+   *
+   * Poruka NIKAD ne predlaže "tighter stop": kada broker ima `minStopDistance`,
+   * stop je već na flooru i uži stop broker odbija.
+   */
+  private buildSizingSkipMessage(params: {
+    pair: string;
+    gate: ReturnType<typeof assessSizeFeasibility>;
+    minDealSize: number;
+    riskPercent: number;
+    accountBalance: number;
+    riskAtMin: number;
+    pctAtMin: number;
+    neededRiskPct: number;
+  }): string {
+    const { pair, gate, minDealSize, riskPercent, accountBalance, pctAtMin, neededRiskPct } = params;
+    const pctAtMinStr = pctAtMin.toFixed(2);
+    const balanceStr = `$${accountBalance.toFixed(2)}`;
+
+    let message: string;
+    if (gate.physicallyImpossible) {
+      // Najuži brokerov-legalan stop ne staje u risk %. Sužavanje je nemoguće.
+      message =
+        `🔴 Auto-Trader skipped ${pair}: on ${balanceStr} at ${riskPercent}% risk the widest ` +
+        `stop you can carry is ${gate.maxAffordableSl.toFixed(5)}, but the broker requires at least ` +
+        `${gate.minAllowedSl.toFixed(5)} (minDealSize ${minDealSize}). No legal stop fits — the ` +
+        `smallest position (${minDealSize}) on that stop risks ${pctAtMinStr}% ($${params.riskAtMin.toFixed(2)}). ` +
+        `Raise the risk % to ≥ ${neededRiskPct.toFixed(2)}%, grow the balance, or trade an ` +
+        `instrument with a smaller minimum size.`;
+    } else {
+      // Stop je legalan, ali broker minimum na njemu rizikuje više od limita.
+      message =
+        `🔴 Auto-Trader skipped ${pair}: the broker minimum (${minDealSize}) at this stop would risk ` +
+        `${pctAtMinStr}% of ${balanceStr} (your limit ${riskPercent}%; stop can carry at most ` +
+        `${gate.maxAffordableSl.toFixed(5)}). ` +
+        (gate.minAllowedSl > 0
+          ? `The broker already enforces a ${gate.minAllowedSl.toFixed(5)} minimum stop, so the stop ` +
+            `cannot be tightened further.`
+          : `Needs a stop ≤ ${gate.maxAffordableSl.toFixed(5)} or a higher risk %.`);
+    }
+
+    return message;
+  }
+
+  /**
+   * Emituj sizing-skip događaj najviše JEDNOM u `SIZING_SKIP_LOG_COOLDOWN_MS`
+   * po uzroku (pair + reason). Server log beleži svaki pokušaj.
+   */
+  private emitSizingSkipOnce(params: {
+    userId: number;
+    timeframe: string;
+    direction: string;
+    confidence?: number;
+    pair: string;
+    gate: ReturnType<typeof assessSizeFeasibility>;
+    payload: { message: string };
+  }): void {
+    const stateKey = this.findStateKeyForUserPair(params.pair);
+    const reasonKey = `${params.pair}:${params.gate.reason}`;
+    const now = Date.now();
+
+    if (stateKey) {
+      const state = this.states.get(stateKey);
+      if (state?.sizingSkipLogAt) {
+        const last = state.sizingSkipLogAt.get(reasonKey) || 0;
+        if (last > 0 && now - last < SIZING_SKIP_LOG_COOLDOWN_MS) {
+          return; // isti uzrok je već prijavljen — ne spamuj log
+        }
+        state.sizingSkipLogAt.set(reasonKey, now);
+      }
+    }
+
+    this.emitSocketEvent('price-engine:log', {
+      userId: params.userId,
+      phase: 'phase4',
+      status: 'llm_rejected',
+      pair: params.pair,
+      timeframe: params.timeframe,
+      direction: params.direction,
+      confidence: params.confidence,
+      message: params.payload.message,
+      timestamp: now,
+    });
+  }
+
+  /**
+   * Nađi state ključ (`${userId}:${strategyId}`) za dati par.
+   *
+   * `buildSizingSkipMessage` ne dobija config, pa ključ tražimo preko para; ako
+   * ga nema (npr. state je u međuvremenu obrisan) rate-limit se preskače — bolje
+   * prikazati poruku nego je izgubiti.
+   */
+  private findStateKeyForUserPair(pair: string): string | null {
+    for (const [key, cfg] of this.configs.entries()) {
+      if (cfg.pair === pair) return key;
+    }
+    return null;
   }
 
   /**

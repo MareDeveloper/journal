@@ -397,7 +397,10 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   let slWidthPolicy: SlWidthResult | undefined;
   if (input.accountBalance && input.accountBalance > 0) {
     const profile = getStyleProfile(styleKey);
-    const spread = Number((input as any).spread);
+    // `spread` je opciono polje ulaza (`SLTPInput.spread`, live ask − bid). Ranije
+    // se čitalo kroz `(input as any)`, a nijedan pozivalac ga nije prosleđivao —
+    // pa je `minSlSpreadMult` floor (STYLE_PROFILES) bio praktično mrtav.
+    const spread = Number(input.spread);
     slWidthPolicy = resolveSlFloor({
       atr,
       accountBalance: input.accountBalance,
@@ -415,15 +418,18 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
         stopLoss = direction === 'BUY'
           ? entryPrice - slWidthPolicy.slFloor
           : entryPrice + slWidthPolicy.slFloor;
-        // Spread floor ima prioritet u labeli kada je on bio razlog.
-        slFloorApplied = slWidthPolicy.floorSource === 'spread'
-          ? 'spread'
-          : slWidthPolicy.floorSource === 'broker_min'
-            ? 'broker_min'
+        // Prioritet labele: brokerov minimum > spread > small account.
+        // `broker_min` je restrikcija (stop ISPOD njega broker odbija), pa je
+        // važniji od „mali nalog" objašnjenja — ranije je `spread` pobedjivao
+        // i kada je stvarni razlog bio brokerov minimum.
+        slFloorApplied = slWidthPolicy.floorSource === 'broker_min'
+          ? 'broker_min'
+          : slWidthPolicy.floorSource === 'spread'
+            ? 'spread'
             : 'small_account';
         slFloorDetail =
           `SL ${dist.toFixed(6)} → ${slWidthPolicy.slFloor.toFixed(6)} by SL width policy ` +
-          `(${slWidthPolicy.smallAccount ? `small account $${input.accountBalance.toFixed(2)}, ` : ''}` +
+          `(${slWidthPolicy.floorSource}${slWidthPolicy.smallAccount ? `, small account $${input.accountBalance.toFixed(2)}` : ''}, ` +
           `${slWidthPolicy.effectiveAtrMultiplier.toFixed(2)}× ATR)`;
         if (slWidthPolicy.limitedByDealSize) {
           slFloorDetail +=
