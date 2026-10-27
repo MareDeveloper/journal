@@ -1327,6 +1327,8 @@ export interface PluginUsersPermissionsUser
         number
       > &
       Schema.Attribute.DefaultTo<1>;
+    ai_trader_small_account_sl: Schema.Attribute.Boolean &
+      Schema.Attribute.DefaultTo<true>;
     api_identifier: Schema.Attribute.String & Schema.Attribute.Private;
     api_key: Schema.Attribute.String & Schema.Attribute.Private;
     api_password: Schema.Attribute.String & Schema.Attribute.Private;
@@ -1343,7 +1345,7 @@ export interface PluginUsersPermissionsUser
       Schema.Attribute.SetMinMaxLength<{
         minLength: 6;
       }>;
-    engine_logs: Schema.Attribute.JSON;
+    engine_logs: Schema.Attribute.JSON & Schema.Attribute.Private;
     last_backtest_result: Schema.Attribute.JSON &
       Schema.Attribute.DefaultTo<{}>;
     learning_profile: Schema.Attribute.JSON & Schema.Attribute.DefaultTo<{}>;

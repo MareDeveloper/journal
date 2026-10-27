@@ -31,6 +31,7 @@ import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-c
 import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK, STYLE_LLM_CANDLE_COUNT, DEFAULT_LLM_CANDLE_COUNT } from './sl-tp-calculator';
 import { styleCooldownMs, isWithinStyleSessions, timeframeMs, getStyleProfile, normalizeStyle } from './style-profile';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
+import { assessSizeFeasibility, affordableStopDistance, scaleTakeProfitForStopChange } from './sizing-gate';
 import { nodeDecisionFunnel } from './node-decision';
 import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
 import { resolveUserRiskPercent, resolveUserSmallAccountSl, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
@@ -3554,6 +3555,10 @@ requirements that are literally listed in the strategy description or the checkl
     // ============================================
     const entryPrice = direction === 'BUY' ? tick.ask : tick.bid;
 
+    // Live spread (ask − bid) iz TICK-a — prosleđuje se SL width policy-ju kao
+    // spread floor (`minSlSpreadMult × spread`). Bez toga je taj floor bio mrtav.
+    const peLiveSpread = Math.abs(Number(tick?.ask) - Number(tick?.bid));
+
     // Real ATR(14): prefer the ATR the node computed from the live market-context
     // candle window (the SAME context the decision was based on). The old
     // calculateSimpleATR() returned a FLAT 0.1% of price regardless of
@@ -3698,6 +3703,7 @@ requirements that are literally listed in the strategy description or the checkl
           minDealSize: peDealSize,
           minStopDistance: peMinStop,
           smallAccountSl: peSmallAccountSl,
+          spread: Number.isFinite(peLiveSpread) && peLiveSpread > 0 ? peLiveSpread : undefined,
         }
       );
     } catch (slErr: any) {
@@ -3728,13 +3734,87 @@ requirements that are literally listed in the strategy description or the checkl
     // ============================================
     // TP se računa POSLE stopa, jer SL WIDTH POLICY može proširiti SL — TP mora
     // da prati stvarnu distancu stopa da bi R:R ostao onakav kakav je planiran.
-    const takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss, rrMultiplier);
-    const priceRisk = Math.abs(entryPrice - stopLoss);
+    // `let`: sizing gate (1d) može suziti stop da broker minimum stane u risk %;
+    // u tom slučaju TP se skalira ISTIM R:R-om (nikad hardkodovan).
+    let takeProfit = this.calculateTakeProfit(direction, entryPrice, stopLoss, rrMultiplier);
+    let priceRisk = Math.abs(entryPrice - stopLoss);
 
     this.strapi.log.info(
       `[PriceEngine] 📐 RR decision: 1:${rrMultiplier} (source: ${rrSource}) | ` +
       `Entry: ${entryPrice} SL: ${stopLoss} TP: ${takeProfit} | Risk: ${priceRisk.toFixed(5)} pips`
     );
+
+    // ============================================
+    // 1d. SIZING GATE — isti gate kao u Auto-Traderu
+    // ============================================
+    // Parity sa auto-trader.ts: `size = riskAmount / priceRisk` mora ostati iznad
+    // brokerovog `minDealSize`, a stop ne sme pasti ispod `minStopDistance`.
+    // Kada se oba ne mogu ispuniti istovremeno, jedino rešenje je suziti stop na
+    // `maxAffordableSl` — uz TP skaliran ISTIM R:R-om (`rrMultiplier` dolazi iz
+    // strategije: 1:2, 1:3 ili dinamički; ništa se ne hardkoduje).
+    //
+    // Pre ovoga je PE samo LAKŠE prošao isti problem (sizing warning + broker
+    // rejection na kraju), dok je AT tvrdo odbijao — dve različite istine za isto
+    // tržište. Sada oba engine-a donose istu odluku.
+    const peGateInput = {
+      riskAmount,
+      priceRisk,
+      minDealSize: peDealSize,
+      minStopDistance: peMinStop,
+      accountBalance,
+    };
+    const peGate = assessSizeFeasibility(peGateInput);
+    const peAffordableStop = peGate.feasible ? null : affordableStopDistance(peGateInput);
+    let peTrimmedStop: { from: number; to: number; tpFrom: number; tpTo: number } | null = null;
+
+    if (peAffordableStop !== null) {
+      const stopAfter = direction === 'BUY' ? entryPrice - peAffordableStop : entryPrice + peAffordableStop;
+      const trimmed = scaleTakeProfitForStopChange({
+        direction,
+        entryPrice,
+        oldStopLoss: stopLoss,
+        newStopLoss: stopAfter,
+        oldTakeProfit: takeProfit,
+        rrMultiplier,
+      });
+      peTrimmedStop = { from: priceRisk, to: peAffordableStop, tpFrom: takeProfit, tpTo: trimmed.takeProfit };
+      stopLoss = stopAfter;
+      takeProfit = trimmed.takeProfit;
+      priceRisk = peAffordableStop;
+      this.strapi.log.info(
+        `[PriceEngine] 🛡️ Stop trimmed ${peTrimmedStop.from.toFixed(5)}→${peAffordableStop.toFixed(5)} ` +
+        `so the broker minimum (${peDealSize}) fits ${riskPercent}% risk on $${accountBalance.toFixed(2)} ` +
+        `— broker floor is ${peGate.minAllowedSl.toFixed(5)}, R:R 1:${rrMultiplier.toFixed(2)} kept ` +
+        `(TP ${peTrimmedStop.tpFrom.toFixed(5)}→${takeProfit.toFixed(5)})`
+      );
+    } else if (!peGate.feasible) {
+      // Nema rešenja sužavanjem: najuži brokerov-legalan stop ne staje u risk %.
+      // Setap se preskače PRE kreiranja alerta — isti tekst kao u Auto-Traderu.
+      const riskAtMin = peDealSize * priceRisk;
+      const message =
+        peGate.physicallyImpossible
+          ? `🔴 ${zone.pair} skipped: on $${accountBalance.toFixed(2)} at ${riskPercent}% risk the widest ` +
+            `stop you can carry is ${peGate.maxAffordableSl.toFixed(5)}, but the broker requires at least ` +
+            `${peGate.minAllowedSl.toFixed(5)} (minDealSize ${peDealSize}). No legal stop fits — the smallest ` +
+            `position (${peDealSize}) on that stop risks ${((riskAtMin / accountBalance) * 100).toFixed(2)}%. ` +
+            `Raise the risk %, grow the balance, or trade an instrument with a smaller minimum size.`
+          : `🔴 ${zone.pair} skipped: the broker minimum (${peDealSize}) at this stop would risk ` +
+            `$${riskAtMin.toFixed(2)} (limit $${riskAmount.toFixed(2)} at ${riskPercent}%).`;
+      this.strapi.log.warn(`[PriceEngine] ${message} ${peGate.detail}`);
+      this.emitSocketEvent('price-engine:log', {
+        userId: zone.userId,
+        phase: 'phase4',
+        status: 'llm_rejected',
+        pair: zone.pair,
+        timeframe: zone.timeframe,
+        direction,
+        confidence: llmResult.confidence,
+        strategyName: zone.strategyName,
+        message,
+        timestamp: Date.now(),
+      });
+      return;
+    }
 
     // Floor (NEVER round up) so the risk-based size can never exceed the
     // configured risk. The broker-side increment floor only reduces it further.
@@ -3770,8 +3850,9 @@ requirements that are literally listed in the strategy description or the checkl
     // the small-account widening and the "account cannot carry a wider stop" limit
     // are surfaced in the live log (not only in the server log).
     {
-      const cappedByDealSize =
-        peDealSize > 0 && riskAmount > 0 && priceRisk > riskAmount / peDealSize * 1.0001;
+      // Isti gate kao iznad — koristi se samo za tačan opis onoga što se dogodilo
+      // (pre je `cappedByDealSize` imao treću, nezavisnu kopiju iste formule).
+      const cappedByDealSize = !peGate.feasible;
       const parts = [
         `${zone.pair} ${direction} @ ${entryPrice}`,
         `SL ${stopLoss.toFixed(5)} (${priceRisk.toFixed(5)} from entry)`,
@@ -3779,12 +3860,18 @@ requirements that are literally listed in the strategy description or the checkl
         `risk $${actualRiskAmount.toFixed(2)} (${riskPercent}%)`,
       ];
       let note = '';
-      if (accountBalance < 1000) {
+      if (peTrimmedStop) {
+        // Stop je sužen da broker minimum stane u risk % — reci TO, a ne
+        // "small account" (proširenje stopa nije bilo razlog).
+        note =
+          ` — stop trimmed ${peTrimmedStop.from.toFixed(5)}→${peTrimmedStop.to.toFixed(5)} so the ` +
+          `broker minimum (${peDealSize}) fits ${riskPercent}% risk; R:R 1:${rrMultiplier.toFixed(2)} kept.`;
+      } else if (accountBalance < 1000) {
         note =
           ` — small account $${accountBalance.toFixed(2)}: stop widened to survive ` +
           `market noise (standard stop would be ${(atr * 1.5).toFixed(5)}).`;
       }
-      if (cappedByDealSize) {
+      if (cappedByDealSize && !peTrimmedStop) {
         note +=
           ` ⚠️ A wider stop would drop size below the broker minimum ` +
           `(${peDealSize}) at ${riskPercent}% risk — this account cannot give the ` +
@@ -4244,6 +4331,8 @@ requirements that are literally listed in the strategy description or the checkl
       minDealSize?: number;
       minStopDistance?: number;
       smallAccountSl?: boolean;
+      /** Live spread (ask − bid) za spread floor iz STYLE_PROFILES. */
+      spread?: number;
     }
   ): number {
     // Prefer the FULL live market context (candles + support/resistance + S/D
@@ -4272,6 +4361,7 @@ requirements that are literally listed in the strategy description or the checkl
             minDealSize: widthCtx.minDealSize,
             minStopDistance: widthCtx.minStopDistance,
             smallAccountSl: widthCtx.smallAccountSl,
+            spread: widthCtx.spread,
           }
         : {}),
     });
