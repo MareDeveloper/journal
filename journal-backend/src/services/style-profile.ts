@@ -96,6 +96,17 @@ export interface StyleProfile {
   flatEmaSepPct: number;
   /** Whipsaw (udeo promena smera) iznad kog je tržište choppy. */
   chopRatio: number;
+  /**
+   * ATR-efficiency prag: `ATR(14) / prosečan range sveće`. Vrednost ~1 znači da
+   * se svaka sveća kreće punim ATR-om u ISTOM smeru (trend). Niska vrednost
+   * (< 0.55) znači da se pokret vraća — chop.
+   *
+   * Zašto OVO pored `chopRatio`: flip-ratio gleda samo `close` i lako ga prevari
+   * serija malih sveća u jednom smeru, a promaši range sa velikim wick-ovima.
+   * ATR-efficiency je otporna na to i NE zavisi od EMA separacije, pa chop može
+   * da odbije i kada EMA izgledaju blago razdvojeno.
+   */
+  chopAtrEfficiency: number;
 }
 
 
@@ -126,9 +137,11 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 0.5,
     timeStopCandles: 3,          // 3 sveće bez profita → izlaz
     sessions: ['london', 'newyork'],
-    trendingEmaSepPct: 0.10,     // 5m EMA su prirodno blizu
-    flatEmaSepPct: 0.06,
+    trendingEmaSepPct: 0.22,     // 5m EMA su prirodno blizu, ali 0.10% je bilo
+                                 // ispod svakog realnog šuma — praktično 'uvek trending'
+    flatEmaSepPct: 0.15,
     chopRatio: 0.55,
+    chopAtrEfficiency: 0.55,
   },
   /**
    * DAY TRADING — intraday, ali sa pravim pokretom. Traži potvrdu sveće i trend,
@@ -151,9 +164,10 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 1.0,
     timeStopCandles: 0,
     sessions: [],
-    trendingEmaSepPct: 0.12,
-    flatEmaSepPct: 0.08,
+    trendingEmaSepPct: 0.30,
+    flatEmaSepPct: 0.20,
     chopRatio: 0.55,
+    chopAtrEfficiency: 0.55,
   },
   /**
    * SUPPORT & RESISTANCE — mean-reversion sa nivoa. Trend filter je ovde aktivno
@@ -178,9 +192,10 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 1.0,
     timeStopCandles: 0,
     sessions: [],
-    trendingEmaSepPct: 0.15,
-    flatEmaSepPct: 0.07,
+    trendingEmaSepPct: 0.35,
+    flatEmaSepPct: 0.20,
     chopRatio: 0.65,             // stroži: haotičan whipsaw odbija
+    chopAtrEfficiency: 0.60,
   },
   /**
    * SUPPLY & DEMAND — kao S/R, ali nivo mora biti potvrđen volumenom. Zato je
@@ -204,9 +219,10 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 1.0,
     timeStopCandles: 0,
     sessions: [],
-    trendingEmaSepPct: 0.15,
-    flatEmaSepPct: 0.07,
+    trendingEmaSepPct: 0.35,
+    flatEmaSepPct: 0.20,
     chopRatio: 0.65,
+    chopAtrEfficiency: 0.60,
   },
   /**
    * COMBINED — svi nivoi su ravnopravni (EMA, S/R, S/D, VWAP). Ne sme biti ni
@@ -230,9 +246,10 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 1.0,
     timeStopCandles: 0,
     sessions: [],
-    trendingEmaSepPct: 0.12,
-    flatEmaSepPct: 0.08,
+    trendingEmaSepPct: 0.30,
+    flatEmaSepPct: 0.20,
     chopRatio: 0.55,
+    chopAtrEfficiency: 0.55,
   },
   /**
    * SWING — najduži horizont. Pozicija se drži danima, pa je stop najširi mogući koji
@@ -260,6 +277,7 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trendingEmaSepPct: 0.20,     // na 4H/1D tražimo jasno razdvojene EMA
     flatEmaSepPct: 0.10,
     chopRatio: 0.50,
+    chopAtrEfficiency: 0.50,     // swing trpi malo više šuma od intraday stilova
   },
 };
 

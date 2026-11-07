@@ -128,6 +128,12 @@
       "type": "boolean",
       "default": true
     },
+    "ai_trader_min_confidence": {
+      "type": "integer",
+      "min": 0,
+      "max": 100,
+      "default": 75
+    },
     "ai_trader_max_daily_trades": {
       "type": "integer",
       "default": 3,

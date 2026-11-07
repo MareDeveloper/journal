@@ -153,6 +153,15 @@ export interface NodeFunnelInput {
    * (nedostatak EMA/candle konteksta ili neubedljiva separacija) se odbijaju.
    */
   avoidRangingMarket?: boolean;
+  /**
+   * Korisnikov prag pouzdanosti (services/confidence-gate.ts).
+   *
+   * Node ga koristi da ACCEPT ne bi tvrdio "čist slučaj" za setup čija izmerena
+   * `confidence` ne dostiže prag — takav setup tada ide u `gray_zone` (LLM kao
+   * filter) umesto da bude prihvaćen pa odbijen u gate-u. `undefined` ili 0 =
+   * node ne postavlja uslov (pozivalac tada sam primenjuje gate).
+   */
+  minConfidence?: number;
 }
 
 /** Rezultat node funnel klasifikacije. */
@@ -178,6 +187,12 @@ export interface NodeFunnelResult {
   actualRR: number;
   /** Izračunati SL/TP (node ih uvek bira — LLM ih NIKADA ne vraća). */
   sltp: SLTPResult;
+  /**
+   * Sirovi signali režima tržišta (EMA separacija, chop ratio, ATR efficiency).
+   * Popunjeno kada je `avoidRangingMarket` uključen — da log/UI kaže TAČNO koji
+   * uslov je pao, umesto generičkog "ranging".
+   */
+  marketSignals?: MarketSignals;
 }
 
 /**
@@ -310,20 +325,30 @@ function assessClosePosition(
 /**
  * Deterministička procena režima tržišta iz dostupnih indikatora (bez LLM-a).
  *
- * 'ranging' = EMA20 i EMA50 su blizu (flat, nema trenda) ILI dolazi do čestih
- * promena smera (choppy/whipsaw) uz slabu separaciju EMA. 'trending' = EMA jasno
- * razdvojene i bez whipsaw-a. 'unknown' = nedovoljno podataka (ne blokira).
+ * 'ranging' = tržište se vraća (chop) ili su EMA zalepljene. 'trending' = EMA
+ * jasno razdvojene I pokret ima sledljivost (ATR-efficiency visok) I nema
+ * whipsaw-a. 'unknown' = nedovoljno podataka / neubedljivo.
  *
- * PRAGOVI SU PO STILU: isti EMA20/50 rastojanje je za 4H swing signal trenda, a za 5m
- * scalping može biti šum. Zato pragovi dolaze iz STYLE_PROFILES
- * (trendingEmaSepPct / flatEmaSepPct / chopRatio), a ne iz hardkodovanih konstanti.
- * Bez stila koriste se konzervativne (day_trading) vrednosti.
+ * PRAGOVI SU PO STILU: isto EMA20/50 rastojanje je za 4H swing signal trenda, a za
+ * 5m scalping može biti šum. Zato pragovi dolaze iz STYLE_PROFILES
+ * (trendingEmaSepPct / flatEmaSepPct / chopRatio / chopAtrEfficiency).
+ *
+ * DVA NEZAVISNA CHOP SIGNALA
+ * --------------------------
+ *   1. `chopRatio` — udeo promena smera uzastopnih zatvaranja (whipsaw).
+ *   2. `atrEfficiency` — neto pokret / ukupan pređeni put. Blizu 1 = pravi trend,
+ *      blizu 0 = stalno vraćanje. Ne zavisi samo od `close`, pa hvata range sa
+ *      velikim wick-ovima koji flip-ratio promaši.
+ *
+ * Ranije je chop uslov bio vezan za `emaSepPct < TRENDING_EMA_SEP_PCT * 1.8`, pa
+ * se choppiness IGNORISAO kad god je trend izgledao blago izražen. Sada chop
+ * odbija samostalno — to je bio glavni razlog ulaska u range.
  */
 function assessMarketRegime(
   ctx: NodeFunnelInput['marketCtx'] | undefined,
   price: number,
   style?: string | null
-): { regime: 'trending' | 'ranging' | 'unknown'; reason: string } {
+): { regime: 'trending' | 'ranging' | 'unknown'; reason: string; signals: MarketSignals } {
   const profile = getStyleProfile(style);
   const ema20 = ctx?.ema20;
   const ema50 = ctx?.ema50;
@@ -346,36 +371,126 @@ function assessMarketRegime(
     chopRatio = flips / (win.length - 2);
   }
 
+  // ATR-efficiency: neto pokret / ukupan pređeni put (0 = čist chop, 1 = čist trend).
+  const atrEfficiency = computeAtrEfficiency(ctx?.candles, 15);
+
   const trend = (ctx?.trend || '').toLowerCase();
 
-  // Pragovi EMA separacije (u % cene) — po stilu.
   const TRENDING_EMA_SEP_PCT = profile.trendingEmaSepPct;
   const FLAT_EMA_SEP_PCT = profile.flatEmaSepPct;
+  const CHOP_RATIO = profile.chopRatio;
+  const CHOP_EFFICIENCY = profile.chopAtrEfficiency;
 
-  // Jasno trending: EMA dovoljno razdvojene i bez izraženog whipsaw-a.
-  if (emaSepPct !== null && emaSepPct >= TRENDING_EMA_SEP_PCT && (chopRatio === null || chopRatio < profile.chopRatio)) {
-    return {
-      regime: 'trending',
-      reason: `EMA20/50 separated ${emaSepPct.toFixed(3)}% of price (≥${TRENDING_EMA_SEP_PCT}% for this style), no whipsaw`,
-    };
-  }
+  const signals: MarketSignals = {
+    emaSepPct,
+    chopRatio,
+    atrEfficiency,
+    trend: trend || null,
+    thresholds: {
+      trendingEmaSepPct: TRENDING_EMA_SEP_PCT,
+      flatEmaSepPct: FLAT_EMA_SEP_PCT,
+      chopRatio: CHOP_RATIO,
+      chopAtrEfficiency: CHOP_EFFICIENCY,
+    },
+  };
 
-  const flatEma = emaSepPct !== null && emaSepPct < FLAT_EMA_SEP_PCT;
-  const choppy =
-    chopRatio !== null && chopRatio >= profile.chopRatio && (emaSepPct === null || emaSepPct < TRENDING_EMA_SEP_PCT * 1.8);
-  const neutralFlat = trend === 'neutral' && (emaSepPct === null || emaSepPct < FLAT_EMA_SEP_PCT * 1.9);
-
-  if (flatEma || choppy || neutralFlat) {
+  // 1. Chop ima PRIORITET i NE zavisi od EMA: haotično tržište nije trend bez
+  //    obzira koliko EMA izgledaju razdvojeno. Ovo je bila rupa zbog koje se
+  //    ulazilo u choppy market i kad je `avoidRangingMarket` uključen.
+  const choppyByFlips = chopRatio !== null && chopRatio >= CHOP_RATIO;
+  const choppyByEfficiency = atrEfficiency !== null && atrEfficiency < CHOP_EFFICIENCY;
+  if (choppyByFlips || choppyByEfficiency) {
     const bits: string[] = [];
+    if (chopRatio !== null) {
+      bits.push(
+        `direction-flip ratio ${chopRatio.toFixed(2)}` +
+          (choppyByFlips ? ` ≥ ${CHOP_RATIO} (choppy)` : '')
+      );
+    }
+    if (atrEfficiency !== null) {
+      bits.push(
+        `ATR efficiency ${atrEfficiency.toFixed(2)}` +
+          (choppyByEfficiency ? ` < ${CHOP_EFFICIENCY} (no follow-through)` : '')
+      );
+    }
     if (emaSepPct !== null) bits.push(`EMA20/50 separation ${emaSepPct.toFixed(3)}%`);
-    if (chopRatio !== null) bits.push(`direction-flip ratio ${chopRatio.toFixed(2)}`);
     if (trend) bits.push(`trend ${trend}`);
-    return { regime: 'ranging', reason: bits.join(', ') || 'flat/choppy context' };
+    return { regime: 'ranging', reason: bits.join(', '), signals };
   }
 
-  // Nije potvrđeno ni trending ni ranging (EMA separacija između pragova, bez
-  // whipsaw-a) — tretira se kao 'unknown', što gate NE odbija (vidi ispod).
-  return { regime: 'unknown', reason: `inconclusive EMA separation ${emaSepPct === null ? 'n/a' : emaSepPct.toFixed(3) + '%'}` };
+  // 2. Zalepljene EMA (flat) = range bez pravca.
+  const flatEma = emaSepPct !== null && emaSepPct < FLAT_EMA_SEP_PCT;
+  const neutralFlat = trend === 'neutral' && (emaSepPct === null || emaSepPct < FLAT_EMA_SEP_PCT * 1.9);
+  if (flatEma || neutralFlat) {
+    const bits: string[] = [];
+    if (emaSepPct !== null) {
+      bits.push(`EMA20/50 separation ${emaSepPct.toFixed(3)}% < ${FLAT_EMA_SEP_PCT}% (flat)`);
+    }
+    if (chopRatio !== null) bits.push(`direction-flip ratio ${chopRatio.toFixed(2)}`);
+    if (atrEfficiency !== null) bits.push(`ATR efficiency ${atrEfficiency.toFixed(2)}`);
+    if (trend) bits.push(`trend ${trend}`);
+    return { regime: 'ranging', reason: bits.join(', ') || 'flat EMA', signals };
+  }
+
+  // 3. Jasno trending: EMA razdvojene, bez chop signala.
+  if (emaSepPct !== null && emaSepPct >= TRENDING_EMA_SEP_PCT) {
+    const bits = [
+      `EMA20/50 separated ${emaSepPct.toFixed(3)}% of price (≥${TRENDING_EMA_SEP_PCT}% for this style)`,
+    ];
+    if (atrEfficiency !== null) bits.push(`ATR efficiency ${atrEfficiency.toFixed(2)} (follow-through)`);
+    if (chopRatio !== null) bits.push(`direction-flip ratio ${chopRatio.toFixed(2)}`);
+    bits.push('no whipsaw');
+    return { regime: 'trending', reason: bits.join(', '), signals };
+  }
+
+  // Nije potvrđeno ni trending ni ranging (EMA separacija između pragova).
+  return {
+    regime: 'unknown',
+    reason:
+      `inconclusive EMA separation ${emaSepPct === null ? 'n/a' : emaSepPct.toFixed(3) + '%'} ` +
+      `(needs ≥${TRENDING_EMA_SEP_PCT}% to confirm a trend)` +
+      (atrEfficiency !== null ? `, ATR efficiency ${atrEfficiency.toFixed(2)}` : '') +
+      (chopRatio !== null ? `, direction-flip ratio ${chopRatio.toFixed(2)}` : ''),
+    signals,
+  };
+}
+
+/** Sirovi signali režima — izlažu se u rezultatu da log kaže TAČNO šta je palo. */
+export interface MarketSignals {
+  emaSepPct: number | null;
+  chopRatio: number | null;
+  atrEfficiency: number | null;
+  trend: string | null;
+  thresholds: {
+    trendingEmaSepPct: number;
+    flatEmaSepPct: number;
+    chopRatio: number;
+    chopAtrEfficiency: number;
+  };
+}
+
+/**
+ * ATR-efficiency = neto pokret / ukupan pređeni put. 0 = čist chop, 1 = čist trend.
+ *
+ * Meri se OD close-a do close-a (high/low bi naduvali put u svakoj sveći i učinili
+ * range nevidljivim). Vraća `null` kada nema dovoljno sveća — ne izmišljamo broj.
+ */
+export function computeAtrEfficiency(
+  candles: { high: number; low: number; close: number }[] | undefined,
+  windowSize = 15
+): number | null {
+  const cs = (candles || []).filter(
+    (c) => Number.isFinite(c?.close) && Number.isFinite(c?.high) && Number.isFinite(c?.low)
+  );
+  if (cs.length < 6) return null;
+  const win = cs.slice(-windowSize);
+  const net = Math.abs(win[win.length - 1].close - win[0].close);
+  let path = 0;
+  for (let i = 1; i < win.length; i++) {
+    path += Math.abs(win[i].close - win[i - 1].close);
+  }
+  if (path <= 0) return null;
+  return net / path;
 }
 
 // ================================================
@@ -582,22 +697,30 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   // ================================================
   // GATE: avoidRangingMarket (per-strategy opt-in)
   // ================================================
-  //    REJECT only a CONFIRMED ranging/choppy regime. An 'unknown' regime
-  //    (inconclusive EMA separation, no whipsaw) is NOT ranging — it is simply
-  //    unproven either way. Reading 'unknown' as ranging made this gate reject
-  //    almost every entry (esp. on 5m and for crypto, where EMA20/50 separation
-  //    is naturally small), so a range-averse strategy effectively never traded.
-  //    We now fail-OPEN on 'unknown': only actual flat/choppy structure blocks.
+  //    FAIL-CLOSED (promenjeno): strategija koja je eksplicitno tražila "ne ulazi
+  //    u range/choppy" prolazi SAMO sa potvrđenim 'trending' režimom. Ranije je
+  //    'unknown' (neubedljiva EMA separacija) propuštan, pa je korisnik sa
+  //    čekiranim "avoid ranging" i dalje ulazio u range — gate je bio praktično
+  //    isključen čim detekcija nije bila 100% sigurna.
+  //
+  //    Ko hoće da trguje i u neubedljivom tržištu, isključuje `avoidRangingMarket`
+  //    (scalping/S&R/S&D stilovi to i rade po defaultu).
   if (input.avoidRangingMarket) {
     const regime = assessMarketRegime(input.marketCtx, entryPrice, input.tradingStyle);
-    if (regime.regime === 'ranging') {
+    if (regime.regime !== 'trending') {
+      // NE trejd u range-u, chop-u, ni u neubedljivom tržištu.
+      const why =
+        regime.regime === 'ranging'
+          ? `market is ranging/choppy (${regime.reason})`
+          : `market regime is unconfirmed — need a confirmed trend (${regime.reason})`;
       return {
         classification: 'reject',
-        reason: `Avoid-ranging ON: market regime is ranging/choppy (${regime.reason}). Waiting for a trending market.`,
+        reason: `Avoid-ranging ON: ${why}. Waiting for a confirmed trending market.`,
         rejectCategory: 'ranging_market',
         confidence: 0,
         actualRR,
         sltp,
+        marketSignals: regime.signals,
       };
     }
   }
@@ -617,14 +740,47 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   const strength = input.zoneStrength || 'moderate';
   const wick = assessWick(input.lastCandle, direction);
 
-  // Node procenjena confidence (bez LLM-a)
-  let confidence = 55; // base
-  if (fullyAligned) confidence += 10;
+  // ================================================
+  // KORAK C: Node confidence (bez LLM-a) — skala 0-95
+  // ================================================
+  // REDIZAJNIRANO zbog `minConfidence` gate-a (default 75). Stara skala je bila
+  // base 55 + max 10 (trend) + 15 (jaka zona) + wick, clamp [20, 95] — pa je
+  // DOBAR setup realno dosezao samo ~80, a tipičan "moderate zone + aligned
+  // trend" ostajao na 65-70. Uz prag 75 to bi značilo da node-accept skoro nikad
+  // ne prolazi, a da se pri tom ne zna da li je setup loš ili skala preuska.
+  //
+  // Nova skala razdvaja "prosečno" od "dobro":
+  //   base 45                     (slab, ništa ne potvrđeno)
+  //   + 8  wick ≥ 65 / + 14 wick ≥ 75     (price-action reakcija)
+  //   + 20 jaka zona / + 10 srednja / 0 slaba
+  //   + 12 oba TF usklađena / + 6 samo primarni
+  //   - 10 viši TF eksplicitno protiv
+  //   - 12 chop detektovan (chopRatio/ATR-efficiency preko praga)
+  //   - 8  SL/TP nije mogao biti postavljen (sltp.rejected)
+  //
+  // Rezultat: trend + jaka zona + dobra sveća → 91-95; prosečno → 55-70;
+  // chop/loše → ≤ 50. Prag 75 tada zaista znači "iznad proseka".
+  const regime = assessMarketRegime(input.marketCtx, entryPrice, input.tradingStyle);
+  const isChoppy = regime.regime === 'ranging';
+
+  let confidence = 45; // base — bez ijedne potvrde
+  // Price-action (wick reakcija na ivici zone)
+  if (wick >= 75) confidence += 14;
+  else if (wick >= 65) confidence += 8;
+  else if (wick < 35) confidence -= 6;
+  // Jačina zone
+  if (strength === 'strong') confidence += 20;
+  else if (strength === 'moderate') confidence += 10;
+  // Trend alignment — primarni je bitniji od višeg TF-a
+  if (fullyAligned) confidence += 12;
+  else if (primaryAligned) confidence += 6;
   if (higherAgainst) confidence -= HIGHER_TREND_AGAINST_CONFIDENCE_PENALTY;
-  if (strength === 'strong') confidence += 15;
-  else if (strength === 'weak') confidence -= 10;
-  confidence += Math.round((wick - 50) / 5); // wick doprinos
-  confidence = Math.min(95, Math.max(20, confidence));
+  // Choppy tržište objektivno smanjuje šansu da se TP dosegne
+  if (isChoppy) confidence -= 12;
+  // Bez validnog SL/TP nema pouzdane ocene setup-a
+  if (sltp.rejected || !sltp.stopLoss || !sltp.takeProfit) confidence -= 8;
+
+  confidence = Math.min(95, Math.max(20, Math.round(confidence)));
 
   // ================================================
   // KORAK D: KLASIFIKACIJA
@@ -659,11 +815,22 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   // Sa `trendMode: 'off'` trend ne sme da utiče NI na ACCEPT odluku (samo na confidence),
   // pa se tada zahteva samo da trend nije protiv.
   const primaryOkForAccept = trendMode === 'off' ? !primaryAgainstForAccept : primaryAligned;
+
+  // ACCEPT mora sam da nosi prag pouzdanosti (CONFIDENCE GATE).
+  //
+  // Bez ovoga je node mogao klasifikovati setup kao 'accept' sa izmerenim
+  // confidence-om 51-67, a `confidence-gate` ga je odmah posle odbijao — dakle
+  // node je tvrdio "čist slučaj" za setup koji sistem ne bi pustio. ACCEPT treba
+  // da znači "ovaj setup bi prošao i bez LLM-a", pa ocena koja ne dostiže
+  // korisnikov prag NIJE čist slučaj: ide u gray_zone (LLM kao filter) ili se
+  // odbija kasnije u gate-u ako ni LLM ne podigne pouzdanost.
+  const acceptClearsConfidenceGate = confidence >= (input.minConfidence ?? 0);
   const clearAccept =
     actualRR >= targetRR &&
     primaryOkForAccept &&
     strongZoneOrWick &&
-    !hasPendingChecklist;
+    !hasPendingChecklist &&
+    acceptClearsConfidenceGate;
 
   if (hasPendingChecklist) {
     // Prisilno GRAY ZONE zbog pending checkliste — LLM će proveriti
