@@ -28,6 +28,7 @@ import {
   scaleTakeProfitForStopChange,
 } from './sizing-gate';
 import { SMALL_ACCOUNT_THRESHOLD } from './sl-width-policy';
+import { evaluateConfidence, resolveUserMinConfidence, describeRrEconomics } from './confidence-gate';
 import { resolveUserRiskPercent, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
@@ -1167,6 +1168,11 @@ export class AutoTrader {
       ? ctxCandles[ctxCandles.length - 2]
       : lastCtx;
 
+    // Korisnikov prag pouzdanosti — node ga koristi da ACCEPT ne tvrdi "čist
+    // slučaj" za setup koji gate odbija. Čita se PRE funnel-a (a koristi se i
+    // kasnije u confidence gate-u, pa se ne čita dvaput).
+    const minConfidence = await resolveUserMinConfidence(this.strapi, config.userId);
+
     const nodeFunnel = nodeDecisionFunnel({
       direction: matchedZone.direction as 'BUY' | 'SELL',
       entryPrice: nodeEntryPrice,
@@ -1185,6 +1191,7 @@ export class AutoTrader {
       trendFollowingOnly: config.trendFollowingOnly === true,
       requireConfirmationCandle: config.requireConfirmationCandle === true,
       avoidRangingMarket: config.avoidRangingMarket === true,
+      minConfidence,
       prevCandle,
       // Scalping filteri: stop bar min×spread, trošak (spread/R) ispod maxCostR.
       spread: Number.isFinite(Number(liveSpread)) && Number(liveSpread) > 0 ? Number(liveSpread) : undefined,
@@ -1339,8 +1346,59 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
     }
 
     // ================================================
-    // NEWS GUARD — pre izvršenja trejda
+    // CONFIDENCE GATE — nijedan trejd ispod korisnikovog praga
     // ================================================
+    // Do sada `confidence` NIJE nigde blokirao ulaz: `setupValid` je bio jedini
+    // uslov, pa je LLM mogao reći "valid" sa confidence 12 i trejd je išao na
+    // broker. Prag je per-user (`ai_trader_min_confidence`, default 75) i čita se
+    // LIVE — vrednost u `config`-u bi bila zastarela posle promene u podešavanjima.
+    //
+    // Primenjuje se na OBA puta: LLM approve i node-accept bez LLM-a. Node-accept
+    // koji ne dosegne prag se PRESKAČE (ne degradira u LLM poziv): node je već
+    // izmerio pouzdanost, a ponovni LLM poziv bi samo trošio tokene na setup koji
+    // je deterministički ocenjen kao nedovoljan.
+    // Prag je već pročitan IZNAD (pre node funnel-a) da bi ACCEPT mogao da ga
+    // poštuje — ne čitamo ga ponovo.
+    const confidenceVerdict = evaluateConfidence({
+      confidence: llmResult.confidence,
+      minConfidence,
+      source: llmCalled ? 'llm' : 'node',
+    });
+    if (!confidenceVerdict.pass) {
+      this.strapi.log.info(
+        `[AutoTrader] 🔒 Confidence gate SKIP ${config.pair} ${matchedZone.direction}: ` +
+        `${confidenceVerdict.reason}`
+      );
+      this.emitSocketEvent('price-engine:log', {
+        userId: config.userId,
+        phase: 'phase3',
+        status: 'confidence_below_min',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        direction: matchedZone.direction,
+        confidence: confidenceVerdict.confidence ?? undefined,
+        strategyName: config.strategyName,
+        message:
+          `[Auto] 🔒 Skipped ${config.pair}: ${confidenceVerdict.reason}`,
+        timestamp: Date.now(),
+      });
+      this.emitSocketEvent('price-engine:ai-reasoning', {
+        userId: config.userId,
+        phase: 'phase3',
+        type: 'llm_rejected',
+        pair: config.pair,
+        timeframe: config.timeframe,
+        strategyName: config.strategyName,
+        direction: matchedZone.direction,
+        confidence: confidenceVerdict.confidence ?? undefined,
+        reasoning: confidenceVerdict.reason,
+        rejectSource: 'confidence',
+        rejectCategory: 'confidence_below_min',
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
     // Node je (i LLM u sivoj zoni) već prihvatio setup. Ako je visoko-imaktan
     // ekonomski događaj blizu ulaza, ne ulazimo u trejd.
     let newsBlocked = false;
@@ -2431,15 +2489,24 @@ ${checklistStr}
       this.strapi.log.info(`[AutoTrader] 📐 Using AI-dynamic RR: 1:${rrMultiplier} (confidence: ${llmResult.confidence}%)`);
     }
 
-    // Per-strategy opt-in: force the executed RR to meet the strategy's minimum.
-    if (config.enforceTargetRR) {
+    // Per-strategy target as a HARD FLOOR on the executed RR (not just opt-in).
+    //
+    // WIN-RATE MATEMATIKA: RR 1:2 → break-even 33.3%; RR 1:1.5 → 40%. Dinamički RR
+    // je ranije mogao tiho pasti ispod strategijinog cilja (confidence < 50 je
+    // oduzimao 0.5), pa je trejd tražio VIŠI win rate od planiranog — tačno ono
+    // što daje "1 od 3 pozitivnih = nula". Sada cilj važi bez obzira na opt-in.
+    {
       const minRR = config.riskRewardRatio && config.riskRewardRatio > 0 ? config.riskRewardRatio : 2.0;
       if (rrMultiplier < minRR) {
         this.strapi.log.info(
-          `[AutoTrader] 📐 RR floored to strategy minimum 1:${minRR.toFixed(2)} (enforce-target-RR ON; computed 1:${rrMultiplier.toFixed(2)}).`
+          `[AutoTrader] 📐 RR raised to strategy target 1:${minRR.toFixed(2)} ` +
+          `(computed 1:${rrMultiplier.toFixed(2)}${config.enforceTargetRR ? '; enforce-target-RR ON' : '; hard floor'})`
         );
         rrMultiplier = minRR;
       }
+      this.strapi.log.info(
+        `[AutoTrader] 📊 Trade economics: ${describeRrEconomics(rrMultiplier)}`
+      );
     }
 
     // SL WIDTH POLICY: live spread iz tick-a je spread floor (`minSlSpreadMult ×

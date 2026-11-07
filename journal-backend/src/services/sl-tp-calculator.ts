@@ -856,10 +856,16 @@ export function calculateDynamicRR(
   let rr = tradingStyle ? getStyleProfile(tradingStyle).baseRR : 2.0;
 
   // Faktor 1: Confidence (0-100)
+  //
+  // NE SPUŠTA RR ISPOD baseRR. Ranije je `confidence < 50` oduzimao 0.5 od RR-a,
+  // pa je baseRR 2.0 postajao 1:1.5 — uz win rate ispod 40% to je matematički
+  // gubitak (break-even za 1:1.5 je 40%). Confidence sada ima svoj gate
+  // (`minConfidence`), pa nema potrebe da isti signal još jednom kazni trejd
+  // kroz lošiji RR: nizak confidence = NE ULAZI, visok = bolji RR.
   if (confidence >= 85) rr += 0.8;
-  else if (confidence >= 70) rr += 0.5;
+  else if (confidence >= 75) rr += 0.5;
   else if (confidence >= 60) rr += 0.2;
-  else if (confidence < 50) rr -= 0.5;
+  // confidence < 60 → baseRR ostaje netaknut (nikad ispod strategijinog cilja)
 
   // Faktor 2: Wick rejection strength
   if (lastCandle && direction) {

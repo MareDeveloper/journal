@@ -35,6 +35,7 @@ import { assessSizeFeasibility, affordableStopDistance, scaleTakeProfitForStopCh
 import { nodeDecisionFunnel } from './node-decision';
 import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
 import { resolveUserRiskPercent, resolveUserSmallAccountSl, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
+import { evaluateConfidence, resolveUserMinConfidence, describeRrEconomics } from './confidence-gate';
 import { resolveTradingEnvironment } from './trading-environment';
 import { buildSetupSnapshot, buildEntryCandles } from './setup-snapshot';
 import { recordEngineLog, recordReasoning } from './engine-log-store';
@@ -1743,6 +1744,57 @@ export class PriceEngine {
       this.stats.phase3Passed++;
 
       // ============================================
+      // CONFIDENCE GATE — nijedan trejd ispod korisnikovog praga
+      // ============================================
+      // Parity sa auto-trader.ts. Do sada `confidence` u PE-u nije blokirao
+      // ulaz (koristio se samo za izbor RR-a pri `>= 60`), pa je setup sa
+      // `setupValid: true` i confidence 20 išao na broker. Prag je per-user
+      // (`ai_trader_min_confidence`, default 75) i čita se LIVE.
+      // Prag je pročitan u funnel-u (`callLLMForConfirmation`), ali to je drugi
+      // scope — gate ga mora pročitati sam. Jedan PK lookup po trejdu je jeftin,
+      // a pogrešan redosled (gate pre funnel-a) bi ga učinio mrtvim kodom.
+      const peMinConfidence = await resolveUserMinConfidence(this.strapi, zone.userId);
+      const peConfidenceVerdict = evaluateConfidence({
+        confidence: llmResult.confidence,
+        minConfidence: peMinConfidence,
+        source: 'llm',
+      });
+      if (!peConfidenceVerdict.pass) {
+        this.strapi.log.info(
+          `[PriceEngine] 🔒 Confidence gate SKIP ${zone.pair} ${zone.zoneDirection}: ${peConfidenceVerdict.reason}`
+        );
+        if (zone.userId) {
+          this.emitSocketEvent('price-engine:log', {
+            userId: zone.userId,
+            phase: 'phase3',
+            status: 'confidence_below_min',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            direction: zone.zoneDirection,
+            confidence: peConfidenceVerdict.confidence ?? undefined,
+            strategyName: zone.strategyName,
+            message: `🔒 Skipped ${zone.pair}: ${peConfidenceVerdict.reason}`,
+            timestamp: Date.now(),
+          });
+          this.emitSocketEvent('price-engine:ai-reasoning', {
+            userId: zone.userId,
+            phase: 'phase3',
+            type: 'llm_rejected',
+            pair: zone.pair,
+            timeframe: zone.timeframe,
+            strategyName: zone.strategyName,
+            direction: zone.zoneDirection,
+            confidence: peConfidenceVerdict.confidence ?? undefined,
+            reasoning: peConfidenceVerdict.reason,
+            rejectSource: 'confidence',
+            rejectCategory: 'confidence_below_min',
+            timestamp: Date.now(),
+          });
+        }
+        continue;
+      }
+
+      // ============================================
       // NEWS GUARD — pre izvršenja trejda
       // ============================================
       // Node + LLM su prihvatili setup. Ako je visoko-imaktan ekonomski događaj
@@ -3048,13 +3100,22 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
       // i TEKST stavki (checklistStr) da ga prosledimo LLM-u u promptu.
       const { pendingCount: pendingChecklist, checklistStr } = await this.getChecklistData(zone.userId);
 
+      // Korisnikov prag pouzdanosti — prosleđuje se funnel-u (ACCEPT ga mora
+      // poštovati) i koristi se u confidence gate-u ispod.
+      const peMinConfidence = await resolveUserMinConfidence(this.strapi, zone.userId);
+
       const nodeFunnel = nodeDecisionFunnel({
         direction: zone.zoneDirection,
         entryPrice: nodeEntryPrice,
         atr: nodeAtr,
-        // Jačina zone — procenjujemo iz Zone-context-a; bez konkretne metrike
-        // koristimo 'moderate' (node ne poznaje strength ovde, LLM ne bira).
-        zoneStrength: 'moderate',
+        // Jačina zone — procenjujemo iz STVARNE širine zone u ATR-u, ne hardkodujemo.
+        //
+        // Ranije je ovde stajalo `'moderate'`, pa PE nikad nije dobijao +20 za jaku
+        // zonu i node confidence je praktično bio zakucan ispod praga 75. `ActiveZone`
+        // je korisnički definisan POJAS cena (nema svojstvo `strength`), pa je jedina
+        // deterministička mera jačine — koliko je taj pojas uzak u odnosu na ATR:
+        // uska zona = precizan nivo = jaka; široka = mutan nivo = slaba.
+        zoneStrength: this.assessZoneStrength(zone, nodeAtr),
         primaryTrend: nodeCtx?.trend,
         higherTrend: nodeCtx?.higherTimeframeTrend?.trend,
         targetRR: zone.riskRewardRatio || 2.0,
@@ -3068,6 +3129,7 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         trendFollowingOnly: zone.trendFollowingOnly === true,
         requireConfirmationCandle: zone.requireConfirmationCandle === true,
         avoidRangingMarket: zone.avoidRangingMarket === true,
+        minConfidence: peMinConfidence,
         prevCandle: prevCandleForGate,
         // Scalping filteri: stop mora biti bar min×spread, a trosak (spread/R) ispod maxCostR.
         spread,
@@ -3651,12 +3713,19 @@ requirements that are literally listed in the strategy description or the checkl
     // Per-strategy opt-in: force the EXECUTED RR to meet the strategy's minimum.
     // The node evaluates RR at `targetRR`, but the engine can pick a LOWER RR
     // (LLM/dynamic); this guarantees the executed trade respects the minimum.
-    const rrMultiplier = zone.enforceTargetRR
-      ? Math.max(engineRr, zone.riskRewardRatio || 2.0)
-      : engineRr;
-    if (zone.enforceTargetRR && rrMultiplier > engineRr) {
+    //
+    // HARD FLOOR (promenjeno): bez obzira na `enforceTargetRR`, izvršeni RR nikad
+    // ne sme pasti ispod strategijinog cilja. WIN-RATE MATEMATIKA: baseRR 2.0 ima
+    // break-even na 33.3%, a 1:1.5 na 40%. Dopuštati dinamičkom RR-u da tiho
+    // spusti cilj znači tražiti viši win rate nego što strategija predviđa —
+    // tačno ono što pravi "1 od 3 pozitivnih = nula" rezultat.
+    const strategyTargetRR = zone.riskRewardRatio && zone.riskRewardRatio > 0 ? zone.riskRewardRatio : 2.0;
+    const rrMultiplier = Math.max(engineRr, strategyTargetRR);
+    if (rrMultiplier > engineRr) {
       this.strapi.log.info(
-        `[PriceEngine] 📐 RR floored to strategy minimum 1:${rrMultiplier.toFixed(2)} (enforce-target-RR ON; engine computed 1:${engineRr.toFixed(2)}).`
+        `[PriceEngine] 📐 RR raised to strategy target 1:${rrMultiplier.toFixed(2)} ` +
+        `(engine computed 1:${engineRr.toFixed(2)}${zone.enforceTargetRR ? '; enforce-target-RR ON' : '; hard floor — never below the strategy target'}). ` +
+        describeRrEconomics(rrMultiplier)
       );
     }
 
@@ -4316,6 +4385,28 @@ requirements that are literally listed in the strategy description or the checkl
    *   2. ATR-based — 1.5× ATR distance (minimum 1× ATR)
    *   3. Minimum distance — nikad manje od 1× ATR
    */
+  /**
+   * Proceni jačinu korisnički definisane zone iz njene širine u ATR-u.
+   *
+   * `ActiveZone` je POJAS cena (`entryZoneMin..entryZoneMax`), bez svojstva
+   * `strength`. Jedina deterministička mera jačine je koliko je taj pojas uzak u
+   * odnosu na ATR timeframe-a:
+   *
+   *   width ≤ 0.25×ATR  → 'strong'   (precizan nivo, ulaz se ne rasipa)
+   *   width ≤ 1.00×ATR  → 'moderate'
+   *   width  > 1.00×ATR → 'weak'     (širok pojas = mutan nivo)
+   *
+   * Bez ATR-a (0) ne izmišljamo ocenu — vraćamo 'moderate'.
+   */
+  private assessZoneStrength(zone: ActiveZone, atr: number): 'strong' | 'moderate' | 'weak' {
+    const width = Math.abs(zone.entryZoneMax - zone.entryZoneMin);
+    if (!(width > 0) || !(atr > 0)) return 'moderate';
+    const widthInAtr = width / atr;
+    if (widthInAtr <= 0.25) return 'strong';
+    if (widthInAtr <= 1.0) return 'moderate';
+    return 'weak';
+  }
+
   private calculateStopLoss(
     direction: 'BUY' | 'SELL',
     entryPrice: number,

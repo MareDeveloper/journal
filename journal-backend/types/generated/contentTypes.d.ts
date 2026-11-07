@@ -1318,6 +1318,15 @@ export interface PluginUsersPermissionsUser
         number
       > &
       Schema.Attribute.DefaultTo<3>;
+    ai_trader_min_confidence: Schema.Attribute.Integer &
+      Schema.Attribute.SetMinMax<
+        {
+          max: 100;
+          min: 0;
+        },
+        number
+      > &
+      Schema.Attribute.DefaultTo<75>;
     ai_trader_risk_percent: Schema.Attribute.Float &
       Schema.Attribute.SetMinMax<
         {

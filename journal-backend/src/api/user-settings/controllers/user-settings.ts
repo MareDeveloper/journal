@@ -2,6 +2,7 @@ import { encrypt } from '../../../utils/encryption';
 import { isNewsProviderConfigured } from '../../../services/news-filter';
 import { isUserInAccessList, normalizeIdList } from '../../../services/access-list';
 import { MAX_RISK_PERCENT, MIN_RISK_PERCENT } from '../../../services/risk-settings';
+import { MAX_MIN_CONFIDENCE, MIN_MIN_CONFIDENCE } from '../../../services/confidence-gate';
 import { TRADING_SESSIONS, sessionLocalWindow, isInAnyInactiveSession, getTradingSession, sessionsBlockedByStyle, sessionsActiveNow } from '../../../services/trading-sessions';
 import { getStyleProfile, isWithinStyleSessions } from '../../../services/style-profile';
 
@@ -251,7 +252,7 @@ export default {
       return ctx.unauthorized('You must be logged in');
     }
 
-    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_small_account_sl, ai_trader_max_daily_trades, ai_trader_environment, ai_monitor_auto_execute, auto_trade_runs_logged_out, partial_tp_default, news_guard_enabled, news_guard_events, validated_entry_mode, timezone } = ctx.request.body;
+    const { trading_provider, api_key, api_identifier, api_password, account_type, ai_provider, ai_api_key, ai_trader_risk_percent, ai_trader_small_account_sl, ai_trader_min_confidence, ai_trader_max_daily_trades, ai_trader_environment, ai_monitor_auto_execute, auto_trade_runs_logged_out, partial_tp_default, news_guard_enabled, news_guard_events, validated_entry_mode, timezone } = ctx.request.body;
 
     // Only allow updating specific fields
     const updateData: any = {};
@@ -280,6 +281,20 @@ export default {
     // cannot stop them out. Only ever REDUCES position size — never increases risk.
     if (ai_trader_small_account_sl !== undefined) {
       updateData.ai_trader_small_account_sl = !!ai_trader_small_account_sl;
+    }
+    // Minimum confidence for ANY entry (services/confidence-gate.ts). Validated
+    // here for the same reason as the risk %: `strapi.db.query().update()`
+    // bypasses schema min/max, and a bogus value would either block every trade
+    // (NaN) or silently disable the gate (negative).
+    if (ai_trader_min_confidence !== undefined) {
+      const minConf = Number(ai_trader_min_confidence);
+      if (!Number.isFinite(minConf) || minConf < MIN_MIN_CONFIDENCE || minConf > MAX_MIN_CONFIDENCE) {
+        return ctx.badRequest(
+          `Minimum confidence must be between ${MIN_MIN_CONFIDENCE} and ${MAX_MIN_CONFIDENCE} ` +
+            `(received ${JSON.stringify(ai_trader_min_confidence)}).`,
+        );
+      }
+      updateData.ai_trader_min_confidence = Math.round(minConf);
     }
     if (ai_trader_max_daily_trades !== undefined) updateData.ai_trader_max_daily_trades = ai_trader_max_daily_trades;
     if (ai_trader_environment !== undefined) updateData.ai_trader_environment = ai_trader_environment;
