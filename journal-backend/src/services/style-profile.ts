@@ -87,13 +87,32 @@ export interface StyleProfile {
   /**
    * Donji prag EMA20/50 separacije (%) iznad kog je tržište potvrđeno TRENDING.
    * Swing traži širu separaciju (veći pokret), scalping manju (5m EMA su blizu).
+   *
+   * VAŽNO (instrument-agnostičnost): % cene NIJE uporediv između instrumenata jer
+   * EMA20/50 rastojanje skalira sa ATR-om, a ne sa cenom. Zato je ovo samo FALLBACK;
+   * primarni kriterijum je `trendingEmaSepAtr` (u × ATR), vidi
+   * `node-decision.assessMarketRegime`.
    */
   trendingEmaSepPct: number;
   /**
-   * Gornji prag EMA separacije (%) ispod kog je tržište potvrđeno RANGING.
-   * Iznad njega a ispod trending praga je 'unknown' (ne blokira).
+   * Gornji prag EMA separacije (%) ispod kog je tržište potvrđeno RANGING (zalepljene
+   * EMA). Iznad njega a ispod trending praga je 'unknown' — NE blokira (fail-open).
    */
   flatEmaSepPct: number;
+  /**
+   * EMA20/50 separacija izražena u × ATR(14) iznad koje je tržište TRENDING.
+   *
+   * OVO je primarni, instrument-agnostički kriterijum: rastojanje dve EMA je
+   * apsolutni pokret, pa se prirodno meri u ATR-ovima. Ranije se koristio samo %
+   * cene, pa je prag 0.30% na 5m EURUSD tražio 32 pips razmaka (normalna trend
+   * sesija: 2-6 pips) i na zlatu $7.95 — gate je bio praktično neprobojan.
+   */
+  trendingEmaSepAtr: number;
+  /**
+   * EMA20/50 separacija u × ATR ispod koje su EMA zalepljene → RANGING (flat).
+   * Iznad `flatEmaSepAtr` a ispod `trendingEmaSepAtr` = 'unknown' (fail-open).
+   */
+  flatEmaSepAtr: number;
   /** Whipsaw (udeo promena smera) iznad kog je tržište choppy. */
   chopRatio: number;
   /**
@@ -137,11 +156,14 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 0.5,
     timeStopCandles: 3,          // 3 sveće bez profita → izlaz
     sessions: ['london', 'newyork'],
-    trendingEmaSepPct: 0.22,     // 5m EMA su prirodno blizu, ali 0.10% je bilo
-                                 // ispod svakog realnog šuma — praktično 'uvek trending'
-    flatEmaSepPct: 0.15,
+    trendingEmaSepPct: 0.08,     // 5m EMA su prirodno blizu: normalna trend sesija
+                                 // na EURUSD ima 2-6 pips (0.02-0.06%) rascepa, pa
+                                 // je 0.22% tražilo 24 pips = praktično neprobojno.
+    flatEmaSepPct: 0.03,
+    trendingEmaSepAtr: 1.10,     // ~1.1×ATR rascepa = jasno razdvojene EMA
+    flatEmaSepAtr: 0.35,         // <0.35×ATR = zalepljene
     chopRatio: 0.55,
-    chopAtrEfficiency: 0.55,
+    chopAtrEfficiency: 0.40,     // 0.55 je odbijalo trendove sa normalnim pullback-om
   },
   /**
    * DAY TRADING — intraday, ali sa pravim pokretom. Traži potvrdu sveće i trend,
@@ -164,10 +186,13 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 1.0,
     timeStopCandles: 0,
     sessions: [],
-    trendingEmaSepPct: 0.30,
-    flatEmaSepPct: 0.20,
+    trendingEmaSepPct: 0.12,     // 15m: normalna trend sesija ima 4-12 pips rascepa;
+                                 // 0.30% je tražilo 32 pips = samo ekstremni pokreti.
+    flatEmaSepPct: 0.05,
+    trendingEmaSepAtr: 1.20,
+    flatEmaSepAtr: 0.40,
     chopRatio: 0.55,
-    chopAtrEfficiency: 0.55,
+    chopAtrEfficiency: 0.40,
   },
   /**
    * SUPPORT & RESISTANCE — mean-reversion sa nivoa. Trend filter je ovde aktivno
@@ -192,10 +217,12 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 1.0,
     timeStopCandles: 0,
     sessions: [],
-    trendingEmaSepPct: 0.35,
-    flatEmaSepPct: 0.20,
+    trendingEmaSepPct: 0.15,
+    flatEmaSepPct: 0.06,
+    trendingEmaSepAtr: 1.30,     // S/R i S/D rade u konsolidaciji — blaži prag
+    flatEmaSepAtr: 0.40,
     chopRatio: 0.65,             // stroži: haotičan whipsaw odbija
-    chopAtrEfficiency: 0.60,
+    chopAtrEfficiency: 0.45,
   },
   /**
    * SUPPLY & DEMAND — kao S/R, ali nivo mora biti potvrđen volumenom. Zato je
@@ -219,10 +246,12 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 1.0,
     timeStopCandles: 0,
     sessions: [],
-    trendingEmaSepPct: 0.35,
-    flatEmaSepPct: 0.20,
+    trendingEmaSepPct: 0.15,
+    flatEmaSepPct: 0.06,
+    trendingEmaSepAtr: 1.30,
+    flatEmaSepAtr: 0.40,
     chopRatio: 0.65,
-    chopAtrEfficiency: 0.60,
+    chopAtrEfficiency: 0.45,
   },
   /**
    * COMBINED — svi nivoi su ravnopravni (EMA, S/R, S/D, VWAP). Ne sme biti ni
@@ -246,10 +275,12 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 1.0,
     timeStopCandles: 0,
     sessions: [],
-    trendingEmaSepPct: 0.30,
-    flatEmaSepPct: 0.20,
+    trendingEmaSepPct: 0.12,
+    flatEmaSepPct: 0.05,
+    trendingEmaSepAtr: 1.20,
+    flatEmaSepAtr: 0.40,
     chopRatio: 0.55,
-    chopAtrEfficiency: 0.55,
+    chopAtrEfficiency: 0.40,
   },
   /**
    * SWING — najduži horizont. Pozicija se drži danima, pa je stop najširi mogući koji
@@ -276,8 +307,10 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     sessions: [],
     trendingEmaSepPct: 0.20,     // na 4H/1D tražimo jasno razdvojene EMA
     flatEmaSepPct: 0.10,
+    trendingEmaSepAtr: 1.50,     // 4H: swing traži veći rascep (u ATR-ovima) od intraday-a
+    flatEmaSepAtr: 0.50,
     chopRatio: 0.50,
-    chopAtrEfficiency: 0.50,     // swing trpi malo više šuma od intraday stilova
+    chopAtrEfficiency: 0.38,     // swing trpi malo više šuma od intraday stilova
   },
 };
 
