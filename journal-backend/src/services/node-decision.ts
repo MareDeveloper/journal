@@ -63,6 +63,17 @@ export const DEFAULT_TREND_MODE: TrendMode = 'soft';
 /** Koliko confidence-a node oduzima kada je VIŠI TF protiv smera (nikad reject). */
 const HIGHER_TREND_AGAINST_CONFIDENCE_PENALTY = 10;
 
+/**
+ * Minimalna pozicija close-a unutar opsega sveće da bi se ona smatrala
+ * "odbijanjem" (rejection candle). 1.0 = close na ivici, 0.5 = sredina opsega.
+ *
+ * 0.40 umesto 0.50: sveća koja očigledno zatvara u smeru trejda, ali ima
+ * normalan wick sa suprotne strane, tipično završi na 42-48% svog opsega. Tražiti
+ * polovinu je značilo odbijati upravo one sveće koje korisnik vidi kao ulaz
+ * ("close is only 42% of the way..." u logu).
+ */
+const CONFIRMATION_CLOSE_POSITION_MIN = 0.4;
+
 /** Podaci koje node već ima na mestu odluke (bez LLM-a). */
 export interface NodeFunnelInput {
   /** Smer koji node bira (iz zone / matchedZone-a). LLM ga ne bira. */
@@ -323,15 +334,96 @@ function assessClosePosition(
 }
 
 /**
+ * Nađi sveću koja PRETHODI `curr` u nizu kontekst-sveća — za confirmation-candle
+ * gate. Nikad ne vraća `curr` samu (to bi učinilo `close > prev.close` nemogućim).
+ *
+ * Strategija:
+ *   1. Ako se `curr` nađe po IDENTITETU/poziciji (isti open/high/low/close i ista
+ *      pozicija od kraja), uzmi sveću pre nje.
+ *   2. Inače (candleEvent nije deo feed-a — npr. intra-candle sintetička sveća ili
+ *      sveža sveća koju feed još nema) uzmi DRUGU od kraja, jer je poslednja u feed-u
+ *      najčešće in-progress sveća koja odgovara `curr`-u.
+ *   3. Ako nema dovoljno sveća, vrati `undefined` — gate tada ne odbija (fail-open).
+ */
+export function findPreviousCandle<
+  T extends { open?: number; high?: number; low?: number; close: number }
+>(candles: T[] | undefined, curr: { open?: number; high?: number; low?: number; close: number } | undefined): T | undefined {
+  const list = candles || [];
+  if (list.length < 2) return undefined;
+  if (!curr) return list[list.length - 2];
+
+  const matches = (c: T): boolean =>
+    c.close === curr.close &&
+    (curr.open === undefined || c.open === curr.open) &&
+    (curr.high === undefined || c.high === curr.high) &&
+    (curr.low === undefined || c.low === curr.low);
+
+  // Traži od kraja ka početku — `curr` je najčešće poslednja ili pretposlednja.
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (matches(list[i])) {
+      // Sveća pre nje postoji → to je pravi `prev`.
+      if (i - 1 >= 0) return list[i - 1];
+      break; // `curr` je prva u feed-u — nema prethodne, padni na fallback.
+    }
+  }
+  // `curr` nije u feed-u: poslednja sveća feed-a je in-progress verzija `curr`-a,
+  // pa je sveća pre nje stvarno prethodna ZATVORENA.
+  const candidate = list[list.length - 2];
+  if (curr && candidate && candidate.close === curr.close
+    && candidate.open === curr.open && candidate.high === curr.high && candidate.low === curr.low) {
+    // Ipak je ista sveća — nema korisnog `prev`-a.
+    return undefined;
+  }
+  return candidate;
+}
+
+/**
+ * Jačina zone iz NJENE ŠIRINE u odnosu na ATR — jedina deterministička mera kad
+ * zona nema eksplicitno `strength` (korisnički definisan pojas cena).
+ *
+ * Deljeno između `price-engine` (assessZoneStrength) i `auto-trader` da bi OBA
+ * engine-a ocenila ISTI setup identično. Ranije je AutoTrader prosleđivao
+ * `(zone as any).strength || 'moderate'`, a njegove zone su 'moderate'/'weak' —
+ * nikad 'strong' — pa je maksimalna node confidence bila 67 i prag 80 nedostižan.
+ */
+export function assessZoneStrengthFromWidth(
+  width: number,
+  atr: number
+): 'strong' | 'moderate' | 'weak' {
+  if (!(width > 0) || !(atr > 0)) return 'moderate';
+  const widthInAtr = width / atr;
+  if (widthInAtr <= 0.25) return 'strong';
+  if (widthInAtr <= 1.0) return 'moderate';
+  return 'weak';
+}
+
+/**
  * Deterministička procena režima tržišta iz dostupnih indikatora (bez LLM-a).
  *
- * 'ranging' = tržište se vraća (chop) ili su EMA zalepljene. 'trending' = EMA
- * jasno razdvojene I pokret ima sledljivost (ATR-efficiency visok) I nema
- * whipsaw-a. 'unknown' = nedovoljno podataka / neubedljivo.
+ * 'ranging' = tržište se VRAĆA (chop) ili su EMA zalepljene. 'trending' = EMA
+ * jasno razdvojene I pokret ima sledljivost (ATR-efficiency) I nema whipsaw-a.
+ * 'unknown' = neubedljivo (između pragova) — FAIL-OPEN, ne blokira ulaz.
  *
- * PRAGOVI SU PO STILU: isto EMA20/50 rastojanje je za 4H swing signal trenda, a za
- * 5m scalping može biti šum. Zato pragovi dolaze iz STYLE_PROFILES
- * (trendingEmaSepPct / flatEmaSepPct / chopRatio / chopAtrEfficiency).
+ * FAIL-OPEN JE NAMERAN
+ * --------------------
+ * Gate odbija SAMO 'ranging'. Sve što nije dokazano haotično prolazi, jer je
+ * cena neulaska u dobar setup veća od cene ulaska u osrednji — korisnik ručno
+ * vidi trend i pita se zašto sistem ne ulazi. Ranija fail-CLOSED verzija
+ * ("prolazi samo 'trending'") je 'unknown' — najčešće stanje — tvrdo blokirala.
+ *
+ * ZAŠTO × ATR, A NE % CENE
+ * ------------------------
+ * Rastojanje EMA20/EMA50 je APSOLUTNI pokret, pa skalira sa ATR-om, ne sa cenom.
+ * Prag u % cene je zato bio instrument-zavisan na pogrešan način:
+ *
+ *     trendingEmaSepPct 0.30%  =>  32 pips na EURUSD @1.08
+ *                                  $7.95 na XAUUSD @2650
+ *                                  $291 na BTCUSD @97000
+ *
+ * Na 5m EURUSD normalna trend sesija ima EMA20/50 rascep 2-6 pips (0.02-0.06%),
+ * a na zlatu $0.20-$0.80 — dakle je prag 0.30% bio nedostižan na svakom
+ * instrumentu osim u ekstremnim pokretima. Sada je primarni kriterijum
+ * `emaSepAtr` (× ATR), a % cene ostaje samo fallback kada ATR nije poznat.
  *
  * DVA NEZAVISNA CHOP SIGNALA
  * --------------------------
@@ -339,21 +431,23 @@ function assessClosePosition(
  *   2. `atrEfficiency` — neto pokret / ukupan pređeni put. Blizu 1 = pravi trend,
  *      blizu 0 = stalno vraćanje. Ne zavisi samo od `close`, pa hvata range sa
  *      velikim wick-ovima koji flip-ratio promaši.
- *
- * Ranije je chop uslov bio vezan za `emaSepPct < TRENDING_EMA_SEP_PCT * 1.8`, pa
- * se choppiness IGNORISAO kad god je trend izgledao blago izražen. Sada chop
- * odbija samostalno — to je bio glavni razlog ulaska u range.
  */
 function assessMarketRegime(
   ctx: NodeFunnelInput['marketCtx'] | undefined,
   price: number,
-  style?: string | null
+  style?: string | null,
+  /** ATR(14) timeframe-a — za instrument-agnostičku EMA separaciju (×ATR). */
+  atr?: number
 ): { regime: 'trending' | 'ranging' | 'unknown'; reason: string; signals: MarketSignals } {
   const profile = getStyleProfile(style);
   const ema20 = ctx?.ema20;
   const ema50 = ctx?.ema50;
-  const emaSepPct =
-    ema20 && ema50 && price > 0 ? (Math.abs(ema20 - ema50) / price) * 100 : null;
+  const emaGap = ema20 && ema50 ? Math.abs(ema20 - ema50) : null;
+  const emaSepPct = emaGap !== null && price > 0 ? (emaGap / price) * 100 : null;
+  // Instrument-agnostička mera: koliko je EMA rascep velik u odnosu na volatilnost.
+  const emaSepAtr = emaGap !== null && Number.isFinite(atr) && (atr as number) > 0
+    ? emaGap / (atr as number)
+    : null;
 
   // Choppiness: udeo promena smera među uzastopnim zatvaranjima.
   const closes = (ctx?.candles || [])
@@ -378,17 +472,22 @@ function assessMarketRegime(
 
   const TRENDING_EMA_SEP_PCT = profile.trendingEmaSepPct;
   const FLAT_EMA_SEP_PCT = profile.flatEmaSepPct;
+  const TRENDING_EMA_SEP_ATR = profile.trendingEmaSepAtr;
+  const FLAT_EMA_SEP_ATR = profile.flatEmaSepAtr;
   const CHOP_RATIO = profile.chopRatio;
   const CHOP_EFFICIENCY = profile.chopAtrEfficiency;
 
   const signals: MarketSignals = {
     emaSepPct,
+    emaSepAtr,
     chopRatio,
     atrEfficiency,
     trend: trend || null,
     thresholds: {
       trendingEmaSepPct: TRENDING_EMA_SEP_PCT,
       flatEmaSepPct: FLAT_EMA_SEP_PCT,
+      trendingEmaSepAtr: TRENDING_EMA_SEP_ATR,
+      flatEmaSepAtr: FLAT_EMA_SEP_ATR,
       chopRatio: CHOP_RATIO,
       chopAtrEfficiency: CHOP_EFFICIENCY,
     },
@@ -413,29 +512,33 @@ function assessMarketRegime(
           (choppyByEfficiency ? ` < ${CHOP_EFFICIENCY} (no follow-through)` : '')
       );
     }
-    if (emaSepPct !== null) bits.push(`EMA20/50 separation ${emaSepPct.toFixed(3)}%`);
+    if (emaSepPct !== null) bits.push(describeEmaSeparation(emaSepAtr, emaSepPct));
     if (trend) bits.push(`trend ${trend}`);
     return { regime: 'ranging', reason: bits.join(', '), signals };
   }
 
-  // 2. Zalepljene EMA (flat) = range bez pravca.
-  const flatEma = emaSepPct !== null && emaSepPct < FLAT_EMA_SEP_PCT;
-  const neutralFlat = trend === 'neutral' && (emaSepPct === null || emaSepPct < FLAT_EMA_SEP_PCT * 1.9);
-  if (flatEma || neutralFlat) {
-    const bits: string[] = [];
-    if (emaSepPct !== null) {
-      bits.push(`EMA20/50 separation ${emaSepPct.toFixed(3)}% < ${FLAT_EMA_SEP_PCT}% (flat)`);
-    }
+  // 2. Zalepljene EMA (flat) = range bez pravca. Ovo je JEDINI "flat" uslov koji
+  //    odbija — opseg flat..trending je sada 'unknown' (prolazi), a ne 'ranging'.
+  const flatByAtr = emaSepAtr !== null && emaSepAtr < FLAT_EMA_SEP_ATR;
+  const flatByPct = emaSepAtr === null && emaSepPct !== null && emaSepPct < FLAT_EMA_SEP_PCT;
+  if (flatByAtr || flatByPct) {
+    const bits: string[] = [
+      `EMA20/50 are glued together — ${describeEmaSeparation(emaSepAtr, emaSepPct)}` +
+        (flatByAtr ? ` < ${FLAT_EMA_SEP_ATR}×ATR (flat)` : ` < ${FLAT_EMA_SEP_PCT}% (flat)`),
+    ];
     if (chopRatio !== null) bits.push(`direction-flip ratio ${chopRatio.toFixed(2)}`);
     if (atrEfficiency !== null) bits.push(`ATR efficiency ${atrEfficiency.toFixed(2)}`);
     if (trend) bits.push(`trend ${trend}`);
-    return { regime: 'ranging', reason: bits.join(', ') || 'flat EMA', signals };
+    return { regime: 'ranging', reason: bits.join(', '), signals };
   }
 
   // 3. Jasno trending: EMA razdvojene, bez chop signala.
-  if (emaSepPct !== null && emaSepPct >= TRENDING_EMA_SEP_PCT) {
+  const trendingByAtr = emaSepAtr !== null && emaSepAtr >= TRENDING_EMA_SEP_ATR;
+  const trendingByPct = emaSepAtr === null && emaSepPct !== null && emaSepPct >= TRENDING_EMA_SEP_PCT;
+  if (trendingByAtr || trendingByPct) {
     const bits = [
-      `EMA20/50 separated ${emaSepPct.toFixed(3)}% of price (≥${TRENDING_EMA_SEP_PCT}% for this style)`,
+      `EMA20/50 separated ${describeEmaSeparation(emaSepAtr, emaSepPct)} ` +
+        `(≥${TRENDING_EMA_SEP_ATR}×ATR for this style)`,
     ];
     if (atrEfficiency !== null) bits.push(`ATR efficiency ${atrEfficiency.toFixed(2)} (follow-through)`);
     if (chopRatio !== null) bits.push(`direction-flip ratio ${chopRatio.toFixed(2)}`);
@@ -443,27 +546,40 @@ function assessMarketRegime(
     return { regime: 'trending', reason: bits.join(', '), signals };
   }
 
-  // Nije potvrđeno ni trending ni ranging (EMA separacija između pragova).
+  // 4. Neubedljivo (između flat i trending pragova) — FAIL-OPEN, ne blokira.
   return {
     regime: 'unknown',
     reason:
-      `inconclusive EMA separation ${emaSepPct === null ? 'n/a' : emaSepPct.toFixed(3) + '%'} ` +
-      `(needs ≥${TRENDING_EMA_SEP_PCT}% to confirm a trend)` +
+      `inconclusive EMA separation ${describeEmaSeparation(emaSepAtr, emaSepPct)} ` +
+      `(needs ≥${TRENDING_EMA_SEP_ATR}×ATR to confirm a trend)` +
       (atrEfficiency !== null ? `, ATR efficiency ${atrEfficiency.toFixed(2)}` : '') +
       (chopRatio !== null ? `, direction-flip ratio ${chopRatio.toFixed(2)}` : ''),
     signals,
   };
 }
 
+/** Ljudski čitljiv prikaz EMA separacije — ×ATR kada je poznat, inače % cene. */
+function describeEmaSeparation(emaSepAtr: number | null, emaSepPct: number | null): string {
+  if (emaSepAtr !== null) {
+    return `${emaSepAtr.toFixed(2)}×ATR` + (emaSepPct !== null ? ` (${emaSepPct.toFixed(3)}% of price)` : '');
+  }
+  return emaSepPct !== null ? `${emaSepPct.toFixed(3)}% of price` : 'n/a';
+}
+
 /** Sirovi signali režima — izlažu se u rezultatu da log kaže TAČNO šta je palo. */
 export interface MarketSignals {
+  /** EMA20/50 separacija u % cene (fallback kriterijum, instrument-zavisan). */
   emaSepPct: number | null;
+  /** Ista separacija izražena u × ATR(14) — primarni, instrument-agnostički kriterijum. */
+  emaSepAtr: number | null;
   chopRatio: number | null;
   atrEfficiency: number | null;
   trend: string | null;
   thresholds: {
     trendingEmaSepPct: number;
     flatEmaSepPct: number;
+    trendingEmaSepAtr: number;
+    flatEmaSepAtr: number;
     chopRatio: number;
     chopAtrEfficiency: number;
   };
@@ -655,64 +771,76 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
 
   // 6. Confirmation candle — per-strategy opt-in. Require the just-closed candle to
   // (a) close in the trade direction AND beyond the previous candle's close, and
-  // (b) close on the rejection side of its own range (near the low for SELL / near
-  //     the high for BUY) — i.e. show an actual rejection, not just a directional
-  //     close. (b) is generic (close position in range), not a hardcoded candle
-  //     pattern, so it stays strategy-agnostic.
+  // (b) close on the rejection side of its own range — i.e. show an actual
+  //     rejection, not just a directional close. (b) is generic (close position in
+  //     range), not a hardcoded candle pattern, so it stays strategy-agnostic.
+  //
+  // NAPOMENA — dve stvari su ranije činile ovaj gate praktično neprobojnim:
+  //
+  //  1. INTRA-CANDLE EVENT. Kada sveća nije zatvorena, `price-engine` šalje
+  //     sintetičku sveću O=H=L=C=midPrice. Za nju je `close > open` FALSE, pa je
+  //     gate uvek odbijao ("did not close in the DIRECTION direction"). Takva
+  //     sveća ne nosi nikakvu price-action informaciju — gate se PRESKAČE.
+  //
+  //  2. POREĐENJE SVEĆE SA SOBOM. Kada `prevCandle` slučajno bude ista sveća kao
+  //     `lastCandle`, `close > prev.close` je nemoguće i gate odbija bez razloga.
+  //     Taj slučaj takođe PRESKAČEMO (nema podataka za potvrdu).
+  //
+  // Prag za "jasno odbijanje" je 0.40 (ne 0.50): realna sveća sa normalnim wick-om
+  // često zatvori na 42-48% svog opsega iako je očigledno bullish/bearish. Traženje
+  // gornje/donje polovine je odbijalo tačno one sveće koje korisnik vidi kao ulaz.
   if (input.requireConfirmationCandle) {
     const curr = input.lastCandle;
     const prev = input.prevCandle;
-    if (!curr || !prev) {
-      return {
-        classification: 'reject',
-        reason: `Confirmation candle required, but prior-candle data is unavailable.`,
-        rejectCategory: 'confirmation_candle',
-        confidence: 0,
-        actualRR,
-        sltp,
-      };
-    }
-    const confirmed =
-      direction === 'BUY'
-        ? curr.close > curr.open && curr.close > prev.close
-        : curr.close < curr.open && curr.close < prev.close;
-    const closePosition = assessClosePosition(curr, direction);
-    if (!confirmed || closePosition < 0.5) {
-      return {
-        classification: 'reject',
-        reason: !confirmed
-          ? `Confirmation candle required: the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation).`
-          : `Confirmation candle required: the last candle closed with direction but did not reject — close is only ${(closePosition * 100).toFixed(0)}% of the way toward ${direction === 'BUY' ? 'the high' : 'the low'} (no clear rejection candle).`,
-        rejectCategory: 'confirmation_candle',
-        confidence: 0,
-        actualRR,
-        sltp,
-      };
+    // Nema price-action podataka → ne odbijaj (fail-open). Sintetička intra-candle
+    // sveća ima high === low; ona ne može da potvrdi NIŠTA.
+    const hasRange = !!curr && Number.isFinite(curr.high) && Number.isFinite(curr.low)
+      && curr.high - curr.low > 0;
+    const sameAsPrev = !!curr && !!prev && curr.open === prev.open && curr.close === prev.close
+      && curr.high === prev.high && curr.low === prev.low;
+    if (curr && prev && hasRange && !sameAsPrev) {
+      const confirmed =
+        direction === 'BUY'
+          ? curr.close > curr.open && curr.close > prev.close
+          : curr.close < curr.open && curr.close < prev.close;
+      const closePosition = assessClosePosition(curr, direction);
+      if (!confirmed || closePosition < CONFIRMATION_CLOSE_POSITION_MIN) {
+        return {
+          classification: 'reject',
+          reason: !confirmed
+            ? `Confirmation candle required: the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation).`
+            : `Confirmation candle required: the last candle closed with direction but did not reject — close is only ${(closePosition * 100).toFixed(0)}% of the way toward ${direction === 'BUY' ? 'the high' : 'the low'} (needs ≥${(CONFIRMATION_CLOSE_POSITION_MIN * 100).toFixed(0)}%).`,
+          rejectCategory: 'confirmation_candle',
+          confidence: 0,
+          actualRR,
+          sltp,
+        };
+      }
     }
   }
 
   // 7. Avoid ranging/choppy market — per-strategy opt-in.
-  //    REJECT only a CONFIRMED ranging/choppy regime; 'unknown' (inconclusive
-  //    EMA separation) passes (fail-open). See the gate block below.
+  //    REJECT only a CONFIRMED ranging/choppy regime (chop or glued EMA); an
+  //    inconclusive 'unknown' regime FAILS OPEN. See the gate block below.
   // ================================================
   // GATE: avoidRangingMarket (per-strategy opt-in)
   // ================================================
-  //    FAIL-CLOSED (promenjeno): strategija koja je eksplicitno tražila "ne ulazi
-  //    u range/choppy" prolazi SAMO sa potvrđenim 'trending' režimom. Ranije je
-  //    'unknown' (neubedljiva EMA separacija) propuštan, pa je korisnik sa
-  //    čekiranim "avoid ranging" i dalje ulazio u range — gate je bio praktično
-  //    isključen čim detekcija nije bila 100% sigurna.
+  //    FAIL-OPEN: odbija SAMO potvrđen range/chop. 'unknown' (neubedljiva EMA
+  //    separacija — između flat i trending praga) PROLAZI, jer je to najčešće
+  //    stanje tržišta i ranija fail-CLOSED verzija je blokirala skoro svaki ulaz.
   //
-  //    Ko hoće da trguje i u neubedljivom tržištu, isključuje `avoidRangingMarket`
-  //    (scalping/S&R/S&D stilovi to i rade po defaultu).
+  //    Istorija ovog gate-a:
+  //      · fail-OPEN na 'unknown' (bea81d8) → korisnik je ulazio u range jer je
+  //        detekcija bila preblaga;
+  //      · fail-CLOSED + pragovi podignuti 3-4× (bff3922) → gate je postao
+  //        NEPROBOJAN (0.30% = 32 pips EMA rascepa na 5m EURUSD, $7.95 na zlatu),
+  //        pa je korisnik imao 1 ulaz u 2 dana iako ručno nalazi setup-e.
+  //    Sada: pragovi su realni i mereni u ×ATR, a 'unknown' prolazi. Chop ostaje
+  //    tvrdo blokiran — to je jedino stanje u kom se setup sistemski ne plaća.
   if (input.avoidRangingMarket) {
-    const regime = assessMarketRegime(input.marketCtx, entryPrice, input.tradingStyle);
-    if (regime.regime !== 'trending') {
-      // NE trejd u range-u, chop-u, ni u neubedljivom tržištu.
-      const why =
-        regime.regime === 'ranging'
-          ? `market is ranging/choppy (${regime.reason})`
-          : `market regime is unconfirmed — need a confirmed trend (${regime.reason})`;
+    const regime = assessMarketRegime(input.marketCtx, entryPrice, input.tradingStyle, atr);
+    if (regime.regime === 'ranging') {
+      const why = `market is ranging/choppy (${regime.reason})`;
       return {
         classification: 'reject',
         reason: `Avoid-ranging ON: ${why}. Waiting for a confirmed trending market.`,
@@ -760,7 +888,7 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   //
   // Rezultat: trend + jaka zona + dobra sveća → 91-95; prosečno → 55-70;
   // chop/loše → ≤ 50. Prag 75 tada zaista znači "iznad proseka".
-  const regime = assessMarketRegime(input.marketCtx, entryPrice, input.tradingStyle);
+  const regime = assessMarketRegime(input.marketCtx, entryPrice, input.tradingStyle, atr);
   const isChoppy = regime.regime === 'ranging';
 
   let confidence = 45; // base — bez ijedne potvrde

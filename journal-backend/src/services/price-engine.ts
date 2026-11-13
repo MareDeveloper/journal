@@ -32,7 +32,7 @@ import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDyna
 import { styleCooldownMs, isWithinStyleSessions, timeframeMs, getStyleProfile, normalizeStyle } from './style-profile';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { assessSizeFeasibility, affordableStopDistance, scaleTakeProfitForStopChange } from './sizing-gate';
-import { nodeDecisionFunnel } from './node-decision';
+import { nodeDecisionFunnel, assessZoneStrengthFromWidth, findPreviousCandle } from './node-decision';
 import { resolveSessionGateContext, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
 import { resolveUserRiskPercent, resolveUserSmallAccountSl, normalizeRiskPercent, DEFAULT_RISK_PERCENT } from './risk-settings';
 import { evaluateConfidence, resolveUserMinConfidence, describeRrEconomics } from './confidence-gate';
@@ -3085,15 +3085,17 @@ High-Volume Candles (institutional candles): ${marketCtx.highVolumeCandles.lengt
         ? calculateATRFromCandles(nodeCtx.candles, 14)
         : (zone.entryZoneMin + zone.entryZoneMax) / 2 * 0.001;
 
-      // Previous CLOSED candle for the confirmation-candle gate. The live market
-      // context normally already contains the just-closed candle (`candleEvent.candle`),
-      // so taking the last context candle would compare a candle with ITSELF and the
-      // gate could never pass. Same rule as auto-trader.
+      // Previous CLOSED candle for the confirmation-candle gate.
+      //
+      // RANIJE: `prevCandle` se birao po ceni (`lastCtx.close === candleEvent.candle.close`).
+      // To je pucalo u DVA smera:
+      //   · u pola slučajeva cene se poklope pa `prev` bude ISTA sveća kao `lastCandle`
+      //     → `close > prev.close` je nemoguće → gate odbija bez razloga;
+      //   · u drugom slučaju `prev` bude pogrešna sveća (jedna preskočena).
+      // Sada: nalazimo POZICIJU `lastCandle`-a u kontekstu i uzimamo sveću PRE nje.
+      // Ako se ta sveća ne nađe (candleEvent nije iz feed-a), koristimo drugu od kraja.
       const nodeCtxCandles = nodeCtx?.candles || [];
-      const lastCtxCandle = nodeCtxCandles[nodeCtxCandles.length - 1];
-      const prevCandleForGate = (lastCtxCandle && candleEvent?.candle && lastCtxCandle.close === candleEvent.candle.close && nodeCtxCandles.length >= 2)
-        ? nodeCtxCandles[nodeCtxCandles.length - 2]
-        : lastCtxCandle;
+      const prevCandleForGate = findPreviousCandle(nodeCtxCandles, candleEvent?.candle);
 
       // Pending checklist stavke prisiljavaju GRAY ZONE da ih LLM proveri —
       // node ih ne ume deterministički oproveriti (semantičke su). Ovde uzimamo
@@ -4399,12 +4401,7 @@ requirements that are literally listed in the strategy description or the checkl
    * Bez ATR-a (0) ne izmišljamo ocenu — vraćamo 'moderate'.
    */
   private assessZoneStrength(zone: ActiveZone, atr: number): 'strong' | 'moderate' | 'weak' {
-    const width = Math.abs(zone.entryZoneMax - zone.entryZoneMin);
-    if (!(width > 0) || !(atr > 0)) return 'moderate';
-    const widthInAtr = width / atr;
-    if (widthInAtr <= 0.25) return 'strong';
-    if (widthInAtr <= 1.0) return 'moderate';
-    return 'weak';
+    return assessZoneStrengthFromWidth(Math.abs(zone.entryZoneMax - zone.entryZoneMin), atr);
   }
 
   private calculateStopLoss(

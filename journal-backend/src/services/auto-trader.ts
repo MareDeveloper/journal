@@ -18,7 +18,7 @@ import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
 import { styleCooldownMs, isWithinStyleSessions, getStyleProfile, normalizeStyle, timeframeMs } from './style-profile';
-import { nodeDecisionFunnel } from './node-decision';
+import { nodeDecisionFunnel, assessZoneStrengthFromWidth, findPreviousCandle } from './node-decision';
 import type { TrendMode } from './node-decision';
 import { resolveSessionGateContext, normalizeInactiveSessions, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
@@ -1160,13 +1160,11 @@ export class AutoTrader {
     // node ih ne ume deterministički oproveriti (semantičke su).
     const pendingChecklist = await this.getPendingChecklistCount(config);
 
-    // Previous closed candle (for the confirmation-candle gate). If the market
-    // context already includes the just-closed candle, take the one before it.
+    // Previous closed candle (for the confirmation-candle gate). Nalazimo sveću
+    // POZICIJSKI (vidi `findPreviousCandle`) — ranija provera po ceni je mogla da
+    // vrati ISTU sveću kao `lastCandle`, pa gate nikad ne bi prošao.
     const ctxCandles = marketCtx?.candles || [];
-    const lastCtx = ctxCandles[ctxCandles.length - 1];
-    const prevCandle = (lastCtx && lastCandle && lastCtx.close === lastCandle.close && ctxCandles.length >= 2)
-      ? ctxCandles[ctxCandles.length - 2]
-      : lastCtx;
+    const prevCandle = findPreviousCandle(ctxCandles, lastCandle);
 
     // Korisnikov prag pouzdanosti — node ga koristi da ACCEPT ne tvrdi "čist
     // slučaj" za setup koji gate odbija. Čita se PRE funnel-a (a koristi se i
@@ -1177,7 +1175,14 @@ export class AutoTrader {
       direction: matchedZone.direction as 'BUY' | 'SELL',
       entryPrice: nodeEntryPrice,
       atr: nodeAtr,
-      zoneStrength: (matchedZone as any).strength || 'moderate',
+      // Jačina zone iz ŠIRINE u ×ATR — isti algoritam kao PriceEngine
+      // (`assessZoneStrength`) da bi oba engine-a ocenila isti setup identično.
+      // AutoTrader zone nose 'moderate'/'weak' (nikad 'strong'), pa je ovde ranije
+      // maksimalna node confidence bila 67 i korisnikov prag od 80 nedostižan.
+      zoneStrength: assessZoneStrengthFromWidth(
+        Math.abs(matchedZone.max - matchedZone.min),
+        nodeAtr
+      ),
       primaryTrend: marketCtx?.trend,
       higherTrend: marketCtx?.higherTimeframeTrend?.trend,
       targetRR: config.riskRewardRatio || 2.0,
