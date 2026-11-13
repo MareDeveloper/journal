@@ -31,8 +31,16 @@
  * prolazi: trejd bez izmerene pouzdanosti nije trejd koji smo odobrili.
  */
 
-/** Default prag pouzdanosti — isti kao user schema default. */
-export const DEFAULT_MIN_CONFIDENCE = 75;
+/**
+ * Default prag pouzdanosti — isti kao user schema default.
+ *
+ * 70, ne 80: node confidence skala (node-decision KORAK C) daje realnom dobrom
+ * setup-u 75-91, a "moderate zona + oba TF usklađena + prosečan wick" tačno 67.
+ * Prag 80 je zato zahtevao ILI jaku zonu ILI savršen wick da bi bilo šta prošlo,
+ * a AutoTrader zone nikad nisu 'strong' — pa je 80% bilo praktično neprobojno.
+ * 70 propušta kvalitetan setup, a i dalje odbija slab (50-65).
+ */
+export const DEFAULT_MIN_CONFIDENCE = 70;
 /** Donja granica koju prihvatamo iz UI-ja (ispod ovoga gate gubi smisao). */
 export const MIN_MIN_CONFIDENCE = 0;
 /** Gornja granica — 100 bi značilo "nikad ne uđi". */
