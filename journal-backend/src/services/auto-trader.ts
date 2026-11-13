@@ -602,14 +602,16 @@ export class AutoTrader {
       // PER-STRATEGY + TIMEZONE: gated on `config.strategyId`'s own list, evaluated in
       // the user's local timezone when set — so pausing Asia on one strategy never
       // silences another, and the window matches the user's wall clock.
-      // Style-level session window (STYLE_PROFILES.sessions): scalping samo u likvidnim
-      // satima. Ostali stilovi imaju prazan spisak — ponašanje im se ne menja.
+      // Style-level session window (STYLE_PROFILES.sessions): scalping RECOMMENDS liquid
+      // hours. Advisory styles (`sessionsAdvisory: true`) yield to the user's own choice:
+      // passing `config.inactiveSessions` makes the style window a pure default, so the
+      // strategy no longer dies at 21:00 UTC while the checkboxes are ignored.
       //
       // VAŽNO: ovo se NE sme vratiti kao tihi `continue` — bez emitovanja nema ni
       // bannera ni loga, pa je stranica izgledala kao da engine „ne radi" iako ga je
       // stil pauzirao. Emitujemo isti `session_gate` događaj kao za inactiveSessions.
       const styleSessions = getStyleProfile(config.style).sessions;
-      if (styleSessions.length > 0 && !isWithinStyleSessions(config.style)) {
+      if (styleSessions.length > 0 && !isWithinStyleSessions(config.style, config.inactiveSessions)) {
         this.emitSessionPaused(config, [], null, 'style_window');
         continue;
       }

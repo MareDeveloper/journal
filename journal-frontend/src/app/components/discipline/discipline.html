@@ -652,16 +652,31 @@
                         It turns back on automatically when the session ends.
                     </p>
                     <!--
-                      The trading style has its OWN session window (scalping = London + New York only),
-                      enforced by the engine. It is NOT these checkboxes — say so here, next to them,
-                      so a style-imposed pause is never mistaken for a user-chosen one.
+                      The trading style has its OWN session window (scalping = London + New York only).
+                      For ADVISORY styles it is only a DEFAULT: your checkboxes below override it.
+                      For MANDATORY styles the engine enforces it regardless. Say which one applies here,
+                      next to the checkboxes, so a style-imposed pause is never mistaken for a user-chosen one.
                     -->
-                    <p class="text-hint style-session-hint" *ngIf="styleBlockedSessions(strategyFormStyle).length > 0">
+                    <p class="text-hint style-session-hint" *ngIf="styleBlockedSessions(strategyFormStyle).length > 0 && styleSessionWindowMandatory(strategyFormStyle)">
                         <i class="fa-solid fa-circle-info"></i>
-                        Your <strong>{{ styleLabel(strategyFormStyle) }}</strong> style already trades only
+                        Your <strong>{{ styleLabel(strategyFormStyle) }}</strong> style trades only
                         {{ styleAllowedSessions(strategyFormStyle).map(sessionLabel).join(' + ') }} and never
-                        {{ styleBlockedSessions(strategyFormStyle).map(sessionLabel).join(', ') }}. That is a
-                        property of the style — these checkboxes are separate and stay as you set them.
+                        {{ styleBlockedSessions(strategyFormStyle).map(sessionLabel).join(', ') }}. That is enforced
+                        by the style and cannot be changed here.
+                    </p>
+                    <p class="text-hint style-session-hint" *ngIf="styleBlockedSessions(strategyFormStyle).length > 0 && !styleSessionWindowMandatory(strategyFormStyle)">
+                        <i class="fa-solid fa-circle-info"></i>
+                        <strong>{{ styleLabel(strategyFormStyle) }}</strong> recommends trading only
+                        {{ styleAllowedSessions(strategyFormStyle).map(sessionLabel).join(' + ') }}
+                        (tighter spreads) and is set to <em>skip</em>
+                        {{ styleBlockedSessions(strategyFormStyle).map(sessionLabel).join(', ') }} by default.
+                        <ng-container *ngIf="strategyFormInactiveSessions.length > 0">
+                            You have chosen sessions below, so <strong>your choice wins</strong> — the style
+                            default is not applied.
+                        </ng-container>
+                        <ng-container *ngIf="strategyFormInactiveSessions.length === 0">
+                            Tick any session below to take control — your choice overrides this default.
+                        </ng-container>
                     </p>
                     <table class="session-table">
                         <thead>

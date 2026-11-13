@@ -77,8 +77,31 @@ export interface StyleProfile {
    * 0 = isključeno. Scalp ne sme da "visi" 2h na 5m grafiku.
    */
   timeStopCandles: number;
-  /** Soft gate — trguje samo u ovim sesijama (UTC). Prazno = sve sesije. */
+  /**
+   * Preferred sessions for the style (UTC). Empty = no preference (all sessions).
+   *
+   * ⚠️ ADVISORY. See `sessionsAdvisory` below — this is a RECOMMENDATION, not a veto.
+   */
   sessions: string[];
+  /**
+   * When `true`, `sessions` is a DEFAULT the user may override; when `false` (or
+   * omitted) the style window is enforced unconditionally.
+   *
+   * WHY THIS EXISTS
+   * ---------------
+   * Scalping recommends London + New York (tight spreads), but the engine applied
+   * that as a hard veto BEFORE reading the user's own `inactiveSessions`. A user who
+   * wanted Asia or the NY close could not get it: the strategy stopped at 21:00 UTC
+   * regardless of the session checkboxes, and the UI honestly said so
+   * ("this window cannot be toggled off — it follows the style").
+   *
+   * That is the wrong power balance: the style is a starting preset, the user owns
+   * the decision. With `sessionsAdvisory: true` the window applies ONLY while the
+   * user has expressed no session preference of their own (no `inactiveSessions`),
+   * so a fresh scalping strategy still defaults to liquid hours, while an explicit
+   * choice always wins.
+   */
+  sessionsAdvisory?: boolean;
   /**
    * Da li stil SMIJE u counter-trend ulaze (npr. S/R i S/D rade mean-reversion sa
    * nivoa, pa im je trend filter samo smetnja). `false` = trend filter važi.
@@ -156,6 +179,8 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     trailAtrMult: 0.5,
     timeStopCandles: 3,          // 3 sveće bez profita → izlaz
     sessions: ['london', 'newyork'],
+    sessionsAdvisory: true,      // PREPORUKA: likvidni sati. Korisnikov izbor
+                                 // inactiveSessions uvek pobeđuje (vidi isWithinStyleSessions).
     trendingEmaSepPct: 0.08,     // 5m EMA su prirodno blizu: normalna trend sesija
                                  // na EURUSD ima 2-6 pips (0.02-0.06%) rascepa, pa
                                  // je 0.22% tražilo 24 pips = praktično neprobojno.
@@ -354,11 +379,32 @@ export function styleCooldownMs(style: string | null | undefined, timeframe?: st
 
 /**
  * Da li je trenutni UTC trenutak unutar stilskih sesija?
+ *
  * Profili bez `sessions` (ostali stilovi) vraćaju true — ponašanje im se ne menja.
+ *
+ * KORISNIK POBEĐUJE (advisory window)
+ * -----------------------------------
+ * Kada stil ima `sessionsAdvisory: true`, njegov prozor je samo DEFAULT: čim je
+ * korisnik izrazio sopstveni izbor (bilo koja stavka u `inactiveSessions`), stilski
+ * prozor se NE primenjuje — odluku tada donosi isključivo korisnik preko svoje
+ * liste. Bez toga je scalping tvrdo blokirao sve sesije van Londona/NY, pa checkbox
+ * u UI-ju nije radio ništa i strategija se zaustavljala u 21:00 UTC bez izlaza.
+ *
+ * @param style          trading style (STYLE_PROFILES ključ)
+ * @param userInactiveSessions  korisnikov izbor sa strategije — kada nije prazan,
+ *                      nadjačava advisory prozor stila
  */
-export function isWithinStyleSessions(style: string | null | undefined, now: Date = new Date()): boolean {
+export function isWithinStyleSessions(
+  style: string | null | undefined,
+  userInactiveSessions?: string[] | null,
+  now: Date = new Date()
+): boolean {
   const profile = getStyleProfile(style);
   if (!profile.sessions || profile.sessions.length === 0) return true;
+  // Advisory window: korisnikov eksplicitan izbor ga isključuje.
+  if (profile.sessionsAdvisory && Array.isArray(userInactiveSessions) && userInactiveSessions.length > 0) {
+    return true;
+  }
   const minutes = now.getUTCHours() * 60 + now.getUTCMinutes();
   return profile.sessions.some((id) => {
     const s = TRADING_SESSIONS.find((x) => x.id === id);
@@ -367,6 +413,17 @@ export function isWithinStyleSessions(style: string | null | undefined, now: Dat
       ? minutes >= s.fromUtc || minutes < s.toUtc
       : minutes >= s.fromUtc && minutes < s.toUtc;
   });
+}
+
+/**
+ * Da li stil nameće sesijski prozor koji korisnik NE može isključiti?
+ * `false` za advisory prozore (korisnik ga može nadjačati svojom listom).
+ * UI koristi ovo da zna da li da prikaže "fixed by style" ili "default (override-able)".
+ */
+export function isStyleSessionWindowMandatory(style: string | null | undefined): boolean {
+  const profile = getStyleProfile(style);
+  if (!profile.sessions || profile.sessions.length === 0) return false;
+  return !profile.sessionsAdvisory;
 }
 
 /**
@@ -427,13 +484,19 @@ export interface StylePreset {
    * Sessions this style does NOT trade (e.g. scalping → Asia, Australia).
    *
    * ⚠️ INFORMATIONAL ONLY — never copy these into a strategy's `inactiveSessions`.
-   * The strategy field is the user's OWN decision; the style window is already enforced
-   * by the engines (`auto-trader.ts` / `price-engine.ts` → `isWithinStyleSessions`).
+   * The strategy field is the user's OWN decision. Whether the style window is a hard
+   * veto or just a default is reported separately in `styleSessionWindowMandatory`
+   * (see `sessionsAdvisory` on the profile).
    * Writing them into the strategy duplicated the gate and made the session checkboxes
    * appear ticked for something the user never chose (and could not un-tick, because
    * `applyStylePreset()` put them back).
    */
   styleBlockedSessions: string[];
+  /**
+   * `true` when the style window is a hard veto the user cannot override;
+   * `false` when it is only a DEFAULT (advisory) that the user's own session list wins.
+   */
+  styleSessionWindowMandatory: boolean;
   /**
    * @deprecated Nothing writes this any more. Kept optional so older payloads/clients
    * can still be read, but `saveStrategy()` must NOT apply it to the form.
@@ -498,6 +561,7 @@ export function getStylePreset(style?: string | null): StylePreset {
     trendMode: p.trendMode,
     partialTpEnabled: p.exitMode === 'partial_1r',
     styleBlockedSessions,
+    styleSessionWindowMandatory: isStyleSessionWindowMandatory(key),
     summary: buildPresetSummary(p),
   };
 }
@@ -528,6 +592,12 @@ export function buildPresetSummary(p: StyleProfile): string {
   else if (p.trendMode === 'off') parts.push('trend filter off');
   else parts.push('trend must not be against');
   parts.push(p.avoidRangingMarket ? 'skips ranging markets' : 'trades ranges too');
-  if (p.sessions.length > 0) parts.push(`sessions: ${p.sessions.join(' + ')}`);
+  if (p.sessions.length > 0) {
+    parts.push(
+      p.sessionsAdvisory
+        ? `sessions: ${p.sessions.join(' + ')} (default — your own choice wins)`
+        : `sessions: ${p.sessions.join(' + ')} (fixed by the style)`
+    );
+  }
   return parts.join(' · ');
 }

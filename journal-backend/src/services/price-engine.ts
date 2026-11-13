@@ -1342,10 +1342,13 @@ export class PriceEngine {
     }
     const isZoneGated = (z: any): boolean => {
       const gate = gateByUser.get(z.userId);
-      // Style-level session window (STYLE_PROFILES.sessions): scalping trguje samo u
-      // likvidnim satima (London + NY). Ostali stilovi imaju prazan spisak pa se ovde
-      // ništa ne menja za njih.
-      if (!isWithinStyleSessions(z.style)) return true;
+      // Style-level session window (STYLE_PROFILES.sessions): scalping RECOMMENDS liquid
+      // hours. Advisory styles yield to the user's own list — we pass the live
+      // per-strategy list (falling back to the zone's parsed copy) so an explicit user
+      // choice overrides the style default instead of being silently ignored.
+      const styleUserList = gate?.byStrategyId.get(z.strategyId)
+        ?? (Array.isArray(z.inactiveSessions) ? z.inactiveSessions : []);
+      if (!isWithinStyleSessions(z.style, styleUserList)) return true;
       if (!gate) return false;
       // Prefer the LIVE per-strategy list; fall back to the zone's parsed copy when
       // the strategy id is unknown (legacy zone) so we never fail-open unexpectedly.
@@ -4841,10 +4844,12 @@ requirements that are literally listed in the strategy description or the checkl
       //  - the STYLE only trades certain sessions (scalping → London + NY);
       //  - the user ticked a session OFF on the strategy (inactiveSessions).
       const styleAllowed = getStyleProfile(z.style).sessions;
-      const styleBlocked = styleAllowed.length > 0 && !isWithinStyleSessions(z.style);
-
       const live = z.strategyId ? gate.byStrategyId.get(z.strategyId) : undefined;
       const inactive = live !== undefined ? live : (Array.isArray(z.inactiveSessions) ? z.inactiveSessions : []);
+      // Advisory styles yield to the user's list, so a style-imposed pause must be
+      // reported only when the style window actually applies.
+      const styleBlocked = styleAllowed.length > 0
+        && !isWithinStyleSessions(z.style, inactive);
       const inactiveGated = inactive.length > 0 &&
         isStrategyGatedBySessions(gate.byStrategyId, z.strategyId, z.inactiveSessions, gate.timeZone);
 
