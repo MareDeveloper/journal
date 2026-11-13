@@ -955,8 +955,9 @@ export class Discipline implements OnInit, OnDestroy {
   /**
    * Sessions the strategy's STYLE never trades (from the backend preset).
    *
-   * Deliberately separate from the user's `inactiveSessions`: this window cannot be
-   * toggled off per strategy — it follows the style and is enforced by the engines.
+   * Deliberately separate from the user's `inactiveSessions`. Whether this window is a
+   * hard veto or only a DEFAULT is reported by `styleSessionWindowMandatory()`
+   * (advisory styles — e.g. scalping — yield to the user's own checkboxes).
    */
   styleBlockedSessions(style?: string | null): string[] {
     const key = String(style || '').toLowerCase();
@@ -964,6 +965,28 @@ export class Discipline implements OnInit, OnDestroy {
     if (!preset) return [];
     const blocked = Array.isArray(preset.styleBlockedSessions) ? preset.styleBlockedSessions : [];
     return blocked.filter((id) => this.sessionWindowsUtc[id]);
+  }
+
+  /**
+   * Is the style's session window a HARD veto (`true`) or just a DEFAULT (`false`)?
+   * Advisory styles (scalping) only apply while the user has not chosen sessions of
+   * their own — so the UI must not claim "cannot be toggled off" for them.
+   */
+  styleSessionWindowMandatory(style?: string | null): boolean {
+    const key = String(style || '').toLowerCase();
+    const preset = this.stylePresets[key];
+    if (!preset) return false;
+    return preset.styleSessionWindowMandatory === true;
+  }
+
+  /**
+   * Does the style window still apply to this strategy? Only when the style has a
+   * window AND (it is mandatory OR the user has not picked sessions themselves).
+   */
+  styleWindowApplies(style?: string | null, userInactiveSessions?: string[] | null): boolean {
+    if (this.styleBlockedSessions(style).length === 0) return false;
+    if (this.styleSessionWindowMandatory(style)) return true;
+    return !(Array.isArray(userInactiveSessions) && userInactiveSessions.length > 0);
   }
 
   /** Sessions the strategy's style DOES trade (complement of `styleBlockedSessions`). */
@@ -976,6 +999,8 @@ export class Discipline implements OnInit, OnDestroy {
   /** Sessions the strategy effectively does NOT trade (user's inactive + style window). */
   effectiveBlockedSessions(strategy: Strategy): string[] {
     const userBlocked = Array.isArray(strategy.inactiveSessions) ? strategy.inactiveSessions : [];
+    // Only add the style window when it actually applies (advisory styles yield).
+    if (!this.styleWindowApplies(strategy.style, userBlocked)) return Array.from(new Set(userBlocked));
     return Array.from(new Set([...userBlocked, ...this.styleBlockedSessions(strategy.style)]));
   }
 
@@ -987,10 +1012,14 @@ export class Discipline implements OnInit, OnDestroy {
    *  - 'inactive'     → the user unticked this session on the strategy
    */
   strategyPauseNow(strategy: Strategy): { cause: 'inactive' | 'style_window'; sessionLabel: string; resumesAt: string } | null {
+    const userBlockedNow = Array.isArray(strategy.inactiveSessions) ? strategy.inactiveSessions : [];
+    // Advisory styles yield to the user's own list — never report a style pause the
+    // engine would not actually apply.
+    const styleApplies = this.styleWindowApplies(strategy.style, userBlockedNow);
     const activeStyleAllowed = this.styleAllowedSessions(strategy.style);
     const styleBlockedIds = this.sessionOptions
       .map((o) => o.value)
-      .filter((id) => activeStyleAllowed.length > 0 && !activeStyleAllowed.includes(id));
+      .filter((id) => styleApplies && activeStyleAllowed.length > 0 && !activeStyleAllowed.includes(id));
     const styleHit = styleBlockedIds.filter((id) => this.isSessionActiveNow(id));
     if (styleHit.length > 0) {
       const id = styleHit[0];
@@ -1025,6 +1054,7 @@ export class Discipline implements OnInit, OnDestroy {
    */
   strategySessionsSummary(strategy: Strategy): string {
     const allowed = this.styleAllowedSessions(strategy.style);
+    const styleApplies = this.styleWindowApplies(strategy.style, strategy.inactiveSessions);
     const styleBlocked = this.styleBlockedSessions(strategy.style);
     const userBlocked = Array.isArray(strategy.inactiveSessions) ? strategy.inactiveSessions : [];
     const label = (id: string) => this.sessionWindowsUtc[id]?.label || id;
@@ -1036,16 +1066,22 @@ export class Discipline implements OnInit, OnDestroy {
     const redundant = userBlocked.filter((id) => styleBlocked.includes(id));
 
     const parts: string[] = [];
-    if (allowed.length > 0) {
+    if (allowed.length > 0 && styleApplies) {
       parts.push(
         `Style (${this.styleLabel(strategy.style)}): ${allowed.map(label).join(' + ')} only` +
           (styleBlocked.length > 0 ? ` — not ${styleBlocked.map(label).join(', ')}` : '')
+      );
+    } else if (allowed.length > 0) {
+      // Advisory style overridden by the user's own choice.
+      parts.push(
+        `Style (${this.styleLabel(strategy.style)}) suggests ${allowed.map(label).join(' + ')} — ` +
+          `overridden by your session choice`
       );
     }
     if (userOnly.length > 0) {
       parts.push(`Your checkboxes: off ${userOnly.map(label).join(', ')}`);
     }
-    if (redundant.length > 0) {
+    if (redundant.length > 0 && styleApplies) {
       parts.push(`(leftover from an old preset: ${redundant.map(label).join(', ')} — already covered by the style)`);
     }
     if (parts.length === 0) {

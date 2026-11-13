@@ -104,8 +104,14 @@ function resolveCurrentlyGatedStrategies(
 
       // 1) Style window (scalping → London + NY only). The engine pauses these too, but
       //    the pause must be VISIBLE: it used to be a silent skip with no banner.
+      //    Advisory styles yield to the user's own list, so the window applies only when
+      //    the strategy has no session choice of its own — otherwise we would report a
+      //    pause that the engine does not actually apply.
       const allowed = getStyleProfile(s.style).sessions;
-      if (allowed.length > 0 && !isWithinStyleSessions(s.style, now)) {
+      const userIds = Array.isArray(s.inactiveSessions)
+        ? s.inactiveSessions.filter((x: any) => typeof x === 'string' && getTradingSession(x.trim().toLowerCase()))
+        : [];
+      if (allowed.length > 0 && !isWithinStyleSessions(s.style, userIds, now)) {
         const blocked = sessionsBlockedByStyle(allowed);
         if (!isInAnyInactiveSession(blocked, now, timeZone)) {
           // `blocked` is exactly what pauses it; isInAnyInactiveSession guards clock skew.
@@ -115,9 +121,7 @@ function resolveCurrentlyGatedStrategies(
       }
 
       // 2) Sessions the user ticked OFF on this strategy.
-      const ids = Array.isArray(s.inactiveSessions)
-        ? s.inactiveSessions.filter((x: any) => typeof x === 'string' && getTradingSession(x.trim().toLowerCase()))
-        : [];
+      const ids = userIds;
       if (ids.length === 0) continue;
       if (!isInAnyInactiveSession(ids.map((x: string) => x.trim().toLowerCase()), now, timeZone)) continue;
       push(s, 'inactive', ids.map((x: string) => x.trim().toLowerCase()), allowed);

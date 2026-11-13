@@ -25,11 +25,16 @@ export interface StylePreset {
    * Sessions the STYLE never trades (scalping → Asia, Australia).
    *
    * ⚠️ Display only. Never copy into `strategyFormInactiveSessions` — that array is the
-   * user's own choice and is persisted on the strategy; the style window is enforced by
-   * the engines. Copying it here made the session checkboxes look ticked for sessions the
-   * user never selected.
+   * user's own choice and is persisted on the strategy. Copying it here made the session
+   * checkboxes look ticked for sessions the user never selected.
    */
   styleBlockedSessions?: string[];
+  /**
+   * `true` = the style session window is a hard veto the user cannot override.
+   * `false`/absent = it is only a DEFAULT (advisory); the user's own session
+   * checkboxes win. Scalping recommends London + NY but no longer locks them in.
+   */
+  styleSessionWindowMandatory?: boolean;
   /** @deprecated No longer sent by the backend. */
   inactiveSessions?: string[];
   /** Šta profil znači u runtime-u (SL cap, spread floor, cost, cooldown, izlaz). */
