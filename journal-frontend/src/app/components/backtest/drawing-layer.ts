@@ -14,7 +14,7 @@
 
 import type { IChartApi, ISeriesApi, UTCTimestamp } from 'lightweight-charts';
 import {
-  Drawing, Anchor, ZoneDrawing, TrendDrawing, TriangleDrawing, HLineDrawing,
+  Drawing, Anchor, ZoneDrawing, TrendDrawing, TriangleDrawing, HLineDrawing, drawingHandles,
 } from './drawing-model';
 
 export interface RenderContext {
@@ -26,6 +26,8 @@ export interface RenderContext {
   pending: Anchor[];
   /** Boja preview-a. */
   previewColor: string;
+  /** Id izabranog crteža — crta se deblje i sa ručkama. */
+  selectedId?: string | null;
 }
 
 export class DrawingLayer {
@@ -53,8 +55,30 @@ export class DrawingLayer {
     const h = this.canvas.clientHeight;
     ctx.clearRect(0, 0, w, h);
 
-    for (const d of drawings) this.drawOne(ctx, d, rc, w, h);
+    for (const d of drawings) {
+      const selected = !!rc.selectedId && d.id === rc.selectedId;
+      this.drawOne(ctx, d, rc, w, h, selected);
+      if (selected) this.drawSelectionHandles(ctx, d, rc);
+    }
     if (rc.pending.length > 0) this.drawPending(ctx, rc, w, h);
+  }
+
+  /** Ručke izabranog crteža — beli kvadrati koje korisnik može da vuče. */
+  private drawSelectionHandles(
+    ctx: CanvasRenderingContext2D, d: Drawing, rc: RenderContext,
+  ): void {
+    const handles = drawingHandles(d);
+    for (const hd of handles) {
+      const p = this.toScreen(rc, hd.anchor);
+      if (!p) continue;
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = d.color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.rect(p.x - 5, p.y - 5, 10, 10);
+      ctx.fill();
+      ctx.stroke();
+    }
   }
 
   /** Konverzija: domenska tačka → ekran.
@@ -75,44 +99,48 @@ export class DrawingLayer {
   }
 
   /** Domensko vreme → x piksel preko logičkog indeksa (radi i između sveća). */
-  private timeToX(rc: RenderContext, time: number): number | null {
-    const times = rc.times;
+  static timeToXInChart(chart: IChartApi, times: number[], time: number): number | null {
     if (!Array.isArray(times) || times.length === 0) return null;
-
     const last = times.length - 1;
     let logical: number;
 
     if (time <= times[0]) {
-      // Levo od prve sveće — ekstrapolacija.
       const step = times.length >= 2 ? Math.max(1, (times[1] - times[0])) : 60;
       logical = (time - times[0]) / step;
     } else if (time >= times[last]) {
       const step = times.length >= 2 ? Math.max(1, (times[last] - times[last - 1])) : 60;
       logical = last + (time - times[last]) / step;
     } else {
-      // Binarna pretraga segmenta koji sadrži vreme.
       let lo = 0, hi = last;
       while (hi - lo > 1) {
         const mid = (lo + hi) >> 1;
         if (times[mid] <= time) lo = mid; else hi = mid;
       }
       const t0 = times[lo], t1 = times[hi];
-      const frac = t1 > t0 ? (time - t0) / (t1 - t0) : 0;
-      logical = lo + frac;
+      logical = lo + (t1 > t0 ? (time - t0) / (t1 - t0) : 0);
     }
 
-    const x = rc.chart.timeScale().logicalToCoordinate(logical as any);
+    const x = chart.timeScale().logicalToCoordinate(logical as any);
     return x === null || x === undefined ? null : (x as number);
+  }
+
+  /** Domensko vreme → x piksel preko logičkog indeksa (radi i između sveća). */
+  private timeToX(rc: RenderContext, time: number): number | null {
+    return DrawingLayer.timeToXInChart(rc.chart, rc.times, time);
   }
 
   private drawOne(
     ctx: CanvasRenderingContext2D, d: Drawing, rc: RenderContext, w: number, h: number,
+    selected = false,
   ): void {
-    switch (d.kind) {
-      case 'zone': return this.drawZone(ctx, d, rc);
-      case 'trend': return this.drawTrend(ctx, d, rc);
-      case 'triangle': return this.drawTriangle(ctx, d, rc);
-      case 'hline': return this.drawHLine(ctx, d, rc, w);
+    // Izabran crtež se crta deblje — jasan feedback koji je uhvaćen za drag.
+    const width = selected ? d.width + 1.5 : d.width;
+    const styled = selected ? { ...d, width } as Drawing : d;
+    switch (styled.kind) {
+      case 'zone': return this.drawZone(ctx, styled, rc);
+      case 'trend': return this.drawTrend(ctx, styled, rc);
+      case 'triangle': return this.drawTriangle(ctx, styled, rc);
+      case 'hline': return this.drawHLine(ctx, styled, rc, w);
     }
   }
 

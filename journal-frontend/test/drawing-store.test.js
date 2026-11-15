@@ -324,3 +324,136 @@ test('vremena uvek monotono rastu (bez NaN u crtežu)', () => {
     prev = t;
   }
 });
+
+// ============================================================
+// F) KORAK 5: pomeranje, ručke, selekcija, oznake
+// ============================================================
+const { drawingHandles, moveDrawing, moveHandle, setDrawingLabel } = model;
+
+test('drawingHandles vraća tačan broj ručki po tipu', () => {
+  assert.strictEqual(drawingHandles({ kind: 'zone', a: P(1, 1), b: P(2, 2) }).length, 2);
+  assert.strictEqual(drawingHandles({ kind: 'trend', a: P(1, 1), b: P(2, 2) }).length, 2);
+  assert.strictEqual(
+    drawingHandles({ kind: 'triangle', a: P(1, 1), b: P(2, 2), c: P(3, 3) }).length, 3,
+  );
+  const h = drawingHandles({ kind: 'hline', price: 1.5 });
+  assert.strictEqual(h.length, 1);
+  assert.strictEqual(h[0].id, 'price');
+});
+
+test('moveDrawing pomera zonu po vremenu I ceni', () => {
+  const z = { id: 'z', kind: 'zone', color: '#fff', width: 2, a: P(100, 1.10), b: P(200, 1.20) };
+  const moved = moveDrawing(z, 50, 0.01);
+  assert.deepStrictEqual(moved.a, P(150, 1.11));
+  assert.deepStrictEqual(moved.b, P(250, 1.21));
+  // Original ostaje netaknut (vraća NOVI objekat).
+  assert.deepStrictEqual(z.a, P(100, 1.10));
+});
+
+test('moveDrawing pomera hline SAMO po ceni (vreme je ne definiše)', () => {
+  const h = { id: 'h', kind: 'hline', color: '#fff', width: 2, price: 1.15 };
+  const moved = moveDrawing(h, 9999, 0.05);
+  assert.strictEqual(moved.price, 1.2, 'cena se pomera');
+  assert.strictEqual(moved.kind, 'hline');
+});
+
+test('moveHandle pomera samo jedno teme', () => {
+  const z = { id: 'z', kind: 'zone', color: '#fff', width: 2, a: P(100, 1.10), b: P(200, 1.20) };
+  const moved = moveHandle(z, 'a', P(150, 1.30));
+  assert.deepStrictEqual(moved.a, P(150, 1.30), 'teme a je pomereno');
+  assert.deepStrictEqual(moved.b, P(200, 1.20), 'teme b je netaknuto');
+});
+
+test('moveHandle za trougao pomera treće teme', () => {
+  const t = { id: 't', kind: 'triangle', color: '#fff', width: 2, a: P(1, 1), b: P(2, 2), c: P(3, 3) };
+  const moved = moveHandle(t, 'c', P(9, 9));
+  assert.deepStrictEqual(moved.c, P(9, 9));
+  assert.deepStrictEqual(moved.a, P(1, 1));
+});
+
+test('setDrawingLabel trimuje i briše praznu oznaku', () => {
+  const z = { id: 'z', kind: 'hline', color: '#fff', width: 2, price: 1 };
+  assert.strictEqual(setDrawingLabel(z, '  Demand  ').label, 'Demand');
+  assert.strictEqual(setDrawingLabel(z, '   ').label, undefined, 'prazno = bez oznake');
+  assert.strictEqual(setDrawingLabel(z, undefined).label, undefined);
+});
+
+test('store: selekcija se pamti i menja', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  s.addPoint(P(2, 2));
+  const [d1, d2] = s.getDrawings();
+
+  s.select(d1.id);
+  assert.strictEqual(s.getSelected()?.id, d1.id);
+  s.select(d2.id);
+  assert.strictEqual(s.getSelected()?.id, d2.id);
+  s.select(null);
+  assert.strictEqual(s.getSelected(), null);
+});
+
+test('store: selekcija nepostojećeg id-a se ignoriše', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  s.select('nepostoji');
+  assert.strictEqual(s.getSelectedId(), null, 'selekcija ostaje nepromenjena');
+});
+
+test('store: brisanje izabranog crteža čisti selekciju', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  const id = s.getDrawings()[0].id;
+  s.select(id);
+  s.removeById(id);
+  assert.strictEqual(s.getSelectedId(), null, 'selekcija mora biti očišćena');
+});
+
+test('store: uklanjanje selekcije posle undo-a koji je briše', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  const id = s.getDrawings()[0].id;
+  s.select(id);
+  s.clear();                       // undo snapshot čuva crtež
+  assert.strictEqual(s.getSelectedId(), null, 'clear čisti selekciju');
+  s.undo();                        // crtež se vraća
+  assert.strictEqual(s.getDrawings().length, 1);
+});
+
+test('store: updateDrawing menja crtež i može da upiše undo', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  const d = s.getDrawings()[0];
+
+  const moved = moveDrawing(d, 0, 0.5);
+  s.updateDrawing(moved, false);
+  assert.strictEqual(s.getDrawings()[0].price, d.price + 0.5);
+
+  // Bez undo zapisa — undo vraća stanje PRE dodavanja crteža (nema ga).
+  const moved2 = moveDrawing(s.getDrawings()[0], 0, 0.5);
+  s.updateDrawing(moved2, true);
+  assert.strictEqual(s.undo(), true);
+  assert.strictEqual(s.getDrawings()[0].price, d.price + 0.5, 'undo vraća stanje pre drugog pomeranja');
+});
+
+test('store: pushUndoSnapshot čuva original za undo posle drag-a', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  const original = JSON.parse(JSON.stringify(s.getDrawings()[0]));
+
+  // Simuliraj drag: mnogo update-a bez undo-a, pa jedan snapshot na kraju.
+  for (let i = 1; i <= 5; i++) {
+    s.updateDrawing(moveDrawing(original, 0, i * 0.1) /* svaki put od originala */, false);
+  }
+  const finalPrice = s.getDrawings()[0].price;
+  s.pushUndoSnapshot(original);
+
+  assert.strictEqual(s.undo(), true);
+  assert.strictEqual(s.getDrawings()[0].price, original.price, 'undo vraća cenu pre drag-a');
+  assert.notStrictEqual(original.price, finalPrice, 'drag je zaista pomerio crtež');
+});

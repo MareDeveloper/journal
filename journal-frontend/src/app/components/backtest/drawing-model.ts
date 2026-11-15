@@ -71,6 +71,70 @@ export interface HLineDrawing extends DrawingBase {
 
 export type Drawing = ZoneDrawing | TrendDrawing | TriangleDrawing | HLineDrawing;
 
+/**
+ * Koja je "ručka" crteža uhvaćena — za pomeranje.
+ *
+ *   a / b / c   → teme (zone: a=gornji-levi, b=donji-desni; trougao: tri temena)
+ *   price       → hline (pomera se samo po ceni)
+ *   body        → ceo crtež (zone: ivica; trend/trougao: unutrašnjost)
+ */
+export type HandleId = 'a' | 'b' | 'c' | 'price' | 'body';
+
+/** Vrati sve ručke crteža sa njihovim anchor-ima (za hit-test i pomera). */
+export function drawingHandles(d: Drawing): Array<{ id: HandleId; anchor: Anchor }> {
+  switch (d.kind) {
+    case 'zone':
+    case 'trend':
+      return [{ id: 'a', anchor: d.a }, { id: 'b', anchor: d.b }];
+    case 'triangle':
+      return [{ id: 'a', anchor: d.a }, { id: 'b', anchor: d.b }, { id: 'c', anchor: d.c }];
+    case 'hline':
+      return [{ id: 'price', anchor: { time: 0, price: d.price } }];
+  }
+}
+
+/** Pomeri crtež za datu deltu (koristi se pri drag-u). Vraća NOVI objekat. */
+export function moveDrawing(d: Drawing, dTime: number, dPrice: number): Drawing {
+  const shift = (a: Anchor): Anchor => ({ time: a.time + dTime, price: a.price + dPrice });
+  switch (d.kind) {
+    case 'zone':
+    case 'trend':
+      return { ...d, a: shift(d.a), b: shift(d.b) };
+    case 'triangle':
+      return { ...d, a: shift(d.a), b: shift(d.b), c: shift(d.c) };
+    case 'hline':
+      // Horizontalna linija se pomera samo po ceni — vreme je ne definiše.
+      return { ...d, price: d.price + dPrice };
+  }
+}
+
+/**
+ * Pomeri SAMO jednu ručku (drag temena). Vraća NOVI objekat.
+ * `body` je ekvivalent celog pomeranja.
+ */
+export function moveHandle(d: Drawing, handle: HandleId, anchor: Anchor): Drawing {
+  switch (d.kind) {
+    case 'zone':
+    case 'trend':
+      if (handle === 'a') return { ...d, a: { ...anchor } };
+      if (handle === 'b') return { ...d, b: { ...anchor } };
+      return d;
+    case 'triangle':
+      if (handle === 'a') return { ...d, a: { ...anchor } };
+      if (handle === 'b') return { ...d, b: { ...anchor } };
+      if (handle === 'c') return { ...d, c: { ...anchor } };
+      return d;
+    case 'hline':
+      return { ...d, price: anchor.price };
+  }
+}
+
+/** Postavi/ukloni oznaku crteža. Vraća NOVI objekat. */
+export function setDrawingLabel(d: Drawing, label: string | undefined): Drawing {
+  const trimmed = (label ?? '').trim();
+  return { ...d, label: trimmed || undefined };
+}
+
 /** Koliko tačaka dati alat traži pre nego što je crtež kompletan. */
 export function pointsRequired(kind: DrawingKind): number {
   switch (kind) {

@@ -15,7 +15,10 @@ import { computeStats, TradeStats, sessionLabel, SessionId, SESSION_WINDOWS } fr
 import { BacktestStorage, StoredSession, createMemoryStorage } from './backtest-storage';
 import { DrawingStore, Tool, DEFAULT_DRAWING_COLOR } from './drawing-store';
 import { DrawingLayer } from './drawing-layer';
-import { Drawing } from './drawing-model';
+import {
+  Drawing, Anchor, drawingHitTest, drawingHandles, moveDrawing, moveHandle,
+  moveHandle as moveHandleFn, HandleId, setDrawingLabel,
+} from './drawing-model';
 
 // lightweight-charts v5: boje kroz `options`, serije kroz `addSeries(CandlestickSeries, ...)`.
 import {
@@ -94,6 +97,10 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   canUndoDrawing = false;
   /** Izabrana boja novih crteža. */
   drawingColor = DEFAULT_DRAWING_COLOR;
+  /** Oznaka izabranog crteža (editable u panelu). */
+  selectedLabel = '';
+  /** Ima li izabranog crteža (za UI). */
+  hasSelection = false;
   readonly drawingTools: Array<{ id: Tool; label: string; icon: string; title: string }> = [
     { id: 'zone', label: 'Zone', icon: 'fa-vector-square', title: 'Zone (2 clicks) — drag between two prices' },
     { id: 'trend', label: 'Trend', icon: 'fa-slash', title: 'Trend line (2 clicks)' },
@@ -104,6 +111,18 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
 
   private drawings = new DrawingStore();
   private drawingLayer?: DrawingLayer;
+
+  /** Stanje aktivnog prevlačenja (null = ne vučemo ništa). */
+  private drag: {
+    drawingId: string;
+    handle: HandleId;
+    startX: number;
+    startY: number;
+    startTime: number;
+    startPrice: number;
+    original: Drawing;
+    moved: boolean;
+  } | null = null;
 
   // --- internals ---
   private engine = new ReplayEngine();
@@ -217,6 +236,11 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.activeTool = this.drawings.getTool();
     this.drawingCount = this.drawings.getDrawings().length;
     this.canUndoDrawing = this.drawings.canUndo();
+
+    const sel = this.drawings.getSelected();
+    this.hasSelection = !!sel;
+    this.selectedLabel = sel?.label || '';
+
     this.renderDrawings();
     this.cdr.detectChanges();
   }
@@ -234,6 +258,7 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
       times,
       pending: this.drawings.getPending(),
       previewColor: this.drawingColor,
+      selectedId: this.drawings.getSelectedId(),
     });
   }
 
@@ -275,17 +300,75 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
    * `offsetX/offsetY` su relativni na canvas, što odgovara koordinatama charta jer
    * overlay leži tačno preko njega.
    */
+  /**
+   * Klik na chart.
+   *
+   * Dva režima:
+   *   - ALAT AKTIVAN → dodaje tačku novog crteža
+   *   - ALAT NEAKTIVAN → selektuje crtež pod mišem (ili poništi selekciju)
+   */
   onCanvasClick(ev: MouseEvent): void {
-    if (this.activeTool === 'none' || !this.chart || !this.series) return;
-    // Vremena vidljivih sveća — ista lista koju koristi render, da klik i crtež
-    // koriste ISTI logički indeks (inače bi tačka pala na pogrešno mesto).
+    if (!this.chart || !this.series) return;
     const times = this.candles.slice(0, this.engine.visibleCount()).map((c) => c.time);
     const anchor = DrawingLayer.screenToAnchor(
       this.chart, this.series, ev.offsetX, ev.offsetY, times,
     );
-    if (!anchor) return;
-    this.drawings.addPoint(anchor);
+
+    if (this.activeTool !== 'none') {
+      if (!anchor) return;
+      this.drawings.addPoint(anchor);
+      this.syncDrawingState();
+      return;
+    }
+
+    // Nema alata → selekcija postojećeg crteža.
+    const hit = anchor ? this.hitTestDrawings(anchor) : null;
+    this.drawings.select(hit?.id ?? null);
     this.syncDrawingState();
+  }
+
+  /** Nađi crtež pod datom tačkom (najnoviji ima prioritet). */
+  private hitTestDrawings(anchor: Anchor): Drawing | null {
+    const list = this.drawings.getDrawings();
+    const timeTolerance = this.timeframeSeconds();
+    const priceTolerance = this.priceTolerance();
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (drawingHitTest(list[i], anchor.time, anchor.price, timeTolerance, priceTolerance)) {
+        return list[i];
+      }
+    }
+    return null;
+  }
+
+  /** Trajanje jedne sveće u sekundama (za toleranciju hit-testa). */
+  private timeframeSeconds(): number {
+    const map: Record<string, number> = { '5m': 300, '15m': 900, '1H': 3600, '4H': 14400, '1D': 86400 };
+    return map[this.selectedTimeframe] || 900;
+  }
+
+  /** Tolerancija cene za hit-test — ~1.5% visine vidljivog opsega. */
+  private priceTolerance(): number {
+    const visible = this.candles.slice(0, this.engine.visibleCount());
+    if (visible.length === 0) return 0;
+    let hi = -Infinity, lo = Infinity;
+    for (const c of visible) {
+      if (c.high > hi) hi = c.high;
+      if (c.low < lo) lo = c.low;
+    }
+    return Math.max((hi - lo) * 0.015, 1e-9);
+  }
+
+  /** Ima li izabrani crtež ručku blizu klika (tolerancija u pikselima)? */
+  private hitHandle(d: Drawing, x: number, y: number, times: number[]): HandleId | null {
+    if (!this.chart || !this.series) return null;
+    const PX = 9;
+    for (const h of drawingHandles(d)) {
+      const sx = DrawingLayer.timeToXInChart(this.chart, times, h.anchor.time);
+      const sy = this.series.priceToCoordinate(h.anchor.price);
+      if (sx === null || sy === null) continue;
+      if (Math.abs(sx - x) <= PX && Math.abs((sy as number) - y) <= PX) return h.id;
+    }
+    return null;
   }
 
   /** Desni klik prekida nedovršen crtež. */
@@ -293,6 +376,115 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     if (this.activeTool === 'none') return;
     ev.preventDefault();
     this.drawings.cancelPending();
+    this.syncDrawingState();
+  }
+
+  // ============================================================
+  // DRAG: pomeranje crteža (Korak 5)
+  // ============================================================
+  /**
+   * Mouse down — uhvati ručku izabranog crteža ili telo crteža i počni prevlačenje.
+   * Ne radi dok je alat aktivan (tada klikovi crtaju nove crteže).
+   */
+  onCanvasMouseDown(ev: MouseEvent): void {
+    if (this.activeTool !== 'none' || ev.button !== 0) return;
+    if (!this.chart || !this.series) return;
+
+    const times = this.candles.slice(0, this.engine.visibleCount()).map((c) => c.time);
+    const anchor = DrawingLayer.screenToAnchor(this.chart, this.series, ev.offsetX, ev.offsetY, times);
+    if (!anchor) return;
+
+    // 1) Ručka IZABRANOG crteža ima prioritet (najpreciznije pomeranje).
+    const selected = this.drawings.getSelected();
+    if (selected) {
+      const handle = this.hitHandle(selected, ev.offsetX, ev.offsetY, times);
+      if (handle) {
+        this.startDrag(selected, handle, anchor, ev);
+        return;
+      }
+    }
+
+    // 2) Telo crteža — pomeranje celog crteža.
+    const hit = this.hitTestDrawings(anchor);
+    if (hit) {
+      this.drawings.select(hit.id);
+      this.startDrag(hit, 'body', anchor, ev);
+      this.syncDrawingState();
+    }
+  }
+
+  private startDrag(d: Drawing, handle: HandleId, anchor: Anchor, ev: MouseEvent): void {
+    this.drag = {
+      drawingId: d.id,
+      handle,
+      startX: ev.offsetX,
+      startY: ev.offsetY,
+      startTime: anchor.time,
+      startPrice: anchor.price,
+      // Duboka kopija — original ostaje netaknut za undo.
+      original: JSON.parse(JSON.stringify(d)) as Drawing,
+      moved: false,
+    };
+  }
+
+  /** Mouse move — ako vučemo, pomeri crtež. */
+  onCanvasMouseMove(ev: MouseEvent): void {
+    if (!this.drag || !this.chart || !this.series) return;
+
+    // Prag od 3px da običan klik ne "mrdne" crtež.
+    if (!this.drag.moved) {
+      if (Math.abs(ev.offsetX - this.drag.startX) < 3
+        && Math.abs(ev.offsetY - this.drag.startY) < 3) return;
+      this.drag.moved = true;
+    }
+
+    const times = this.candles.slice(0, this.engine.visibleCount()).map((c) => c.time);
+    const anchor = DrawingLayer.screenToAnchor(this.chart, this.series, ev.offsetX, ev.offsetY, times);
+    if (!anchor) return;
+
+    const updated = this.drag.handle === 'body'
+      ? moveDrawing(
+          this.drag.original,
+          anchor.time - this.drag.startTime,
+          anchor.price - this.drag.startPrice,
+        )
+      : moveHandle(this.drag.original, this.drag.handle, anchor);
+
+    // Undo se NE pamti po pikselu — samo jednom, na mouseUp.
+    this.drawings.updateDrawing(updated, false);
+    this.renderDrawings();
+  }
+
+  /** Mouse up — završi prevlačenje i upiši JEDAN undo korak. */
+  onCanvasMouseUp(): void {
+    const drag = this.drag;
+    if (!drag) return;
+    this.drag = null;
+
+    if (drag.moved) {
+      // Jedan undo korak za celo prevlačenje: original ide u istoriju, a novo
+      // stanje ostaje u listi (updateDrawing ga je već upisao tokom move-a).
+      this.drawings.pushUndoSnapshot(drag.original);
+    }
+    this.syncDrawingState();
+  }
+
+  // ============================================================
+  // OZNAKA IZABRANOG CRTEŽA
+  // ============================================================
+  /** Postavi oznaku izabranom crtežu (npr. "Demand zone"). */
+  applyLabelToSelection(): void {
+    const sel = this.drawings.getSelected();
+    if (!sel) return;
+    this.drawings.updateDrawing(setDrawingLabel(sel, this.selectedLabel), true);
+    this.syncDrawingState();
+  }
+
+  /** Obriši izabrani crtež. */
+  deleteSelected(): void {
+    const sel = this.drawings.getSelected();
+    if (!sel) return;
+    this.drawings.removeById(sel.id);
     this.syncDrawingState();
   }
 

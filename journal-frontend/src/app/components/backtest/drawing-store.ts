@@ -38,12 +38,44 @@ export class DrawingStore {
   private tool: Tool = 'none';
   private pending: Anchor[] = [];
   private style: DrawingStyle = { color: DEFAULT_DRAWING_COLOR, width: 2 };
+  /** Id izabranog crteža (selekcija) — null = ništa nije izabrano. */
+  private selectedId: string | null = null;
 
   /** Emitovan kad se promeni lista crteža ili pending tačke (za re-render). */
   onChange: (() => void) | null = null;
 
   getDrawings(): Drawing[] {
     return [...this.drawings];
+  }
+
+  /** Trenutno izabran crtež (ili null). */
+  getSelected(): Drawing | null {
+    if (!this.selectedId) return null;
+    return this.drawings.find((d) => d.id === this.selectedId) ?? null;
+  }
+
+  getSelectedId(): string | null {
+    return this.selectedId;
+  }
+
+  /** Izaberi crtež po id-u (null = poništi selekciju). */
+  select(id: string | null): void {
+    if (id !== null && !this.drawings.some((d) => d.id === id)) return;
+    this.selectedId = id;
+    this.emit();
+  }
+
+  /**
+   * Zameni crtež novim stanjem (posle pomeranja ili promene oznake).
+   * Upisuje undo SAMO ako je `recordUndo` true — drag emituje mnogo koraka, pa
+   * se undo pamti jednom na početku prevlačenja, ne na svakom pikselu.
+   */
+  updateDrawing(updated: Drawing, recordUndo = false): void {
+    const idx = this.drawings.findIndex((d) => d.id === updated.id);
+    if (idx === -1) return;
+    if (recordUndo) this.pushUndo();
+    this.drawings[idx] = updated;
+    this.emit();
   }
 
   getTool(): Tool {
@@ -125,6 +157,7 @@ export class DrawingStore {
     this.drawings = Array.isArray(drawings) ? drawings.filter((d) => d?.id) : [];
     this.undoStack = [];
     this.pending = [];
+    this.selectedId = null;
     this.emit();
   }
 
@@ -133,6 +166,7 @@ export class DrawingStore {
     if (idx === -1) return false;
     this.pushUndo();
     this.drawings.splice(idx, 1);
+    if (this.selectedId === id) this.selectedId = null;
     this.emit();
     return true;
   }
@@ -142,6 +176,7 @@ export class DrawingStore {
     if (this.drawings.length === 0) return;
     this.pushUndo();
     this.drawings = [];
+    this.selectedId = null;
     this.emit();
   }
 
@@ -150,12 +185,33 @@ export class DrawingStore {
     const prev = this.undoStack.pop();
     if (!prev) return false;
     this.drawings = prev;
+    // Selekcija može da pokazuje na crtež koji posle undo-a ne postoji.
+    if (this.selectedId && !this.drawings.some((d) => d.id === this.selectedId)) {
+      this.selectedId = null;
+    }
     this.emit();
     return true;
   }
 
   canUndo(): boolean {
     return this.undoStack.length > 0;
+  }
+
+  /**
+   * Ručno upiši undo snapshot (koristi se posle drag-a).
+   *
+   * Drag emituje mnogo `updateDrawing` poziva bez undo-a (da se ne bi napravilo
+   * 200 undo koraka za jedan pokret mišem). Na kraju drag-a se original upiše
+   * JEDNOM, pa undo vraća stanje pre prevlačenja.
+   *
+   * `snapshot` zamenjuje crtež sa tim id-em u istoriji — ne dodaje stanje liste.
+   */
+  pushUndoSnapshot(snapshot: Drawing): void {
+    // Napravi stanje liste koje sadrži `snapshot` umesto trenutnog crteža.
+    const state = this.drawings.map((d) => (d.id === snapshot.id ? { ...snapshot } as Drawing : { ...d } as Drawing));
+    this.undoStack.push(state);
+    if (this.undoStack.length > 50) this.undoStack.shift();
+    this.emit();
   }
 
   private pushUndo(): void {

@@ -97,6 +97,23 @@
           <i class="fa-solid fa-hand-pointer"></i>
           Click the chart to place points · right-click to cancel
         </span>
+
+        <!-- Selekcija: prikaz kad je crtež izabran (alat neaktivan) -->
+        <div class="selection-bar" *ngIf="hasSelection && activeTool === 'none'">
+          <i class="fa-solid fa-arrows-up-down-left-right"></i>
+          <input
+            type="text"
+            [(ngModel)]="selectedLabel"
+            (keyup.enter)="applyLabelToSelection()"
+            placeholder="Label (Enter to apply)"
+            maxlength="40" />
+          <button class="tool-btn" (click)="applyLabelToSelection()" title="Apply label">
+            <i class="fa-solid fa-check"></i>
+          </button>
+          <button class="tool-btn danger" (click)="deleteSelected()" title="Delete this drawing">
+            <i class="fa-solid fa-trash-can"></i>
+          </button>
+        </div>
       </div>
 
       <div class="chart-wrap">
@@ -106,7 +123,12 @@
           #drawingCanvas
           class="drawing-canvas"
           [class.drawing-active]="activeTool !== 'none'"
+          [class.has-selection]="hasSelection"
           (click)="onCanvasClick($event)"
+          (mousedown)="onCanvasMouseDown($event)"
+          (mousemove)="onCanvasMouseMove($event)"
+          (mouseup)="onCanvasMouseUp()"
+          (mouseleave)="onCanvasMouseUp()"
           (contextmenu)="onCanvasContextMenu($event)">
         </canvas>
       </div>
