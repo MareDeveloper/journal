@@ -9,10 +9,15 @@ import {
 } from '../../core/services/backtest.service';
 import { ReplayEngine, ReplaySpeed, ReplayState, REPLAY_SPEEDS } from './replay-engine';
 
+import { TradeSimulator, SimTrade, TradeDirection, validateLevels } from './trade-simulator';
+import { computeStats, TradeStats, sessionLabel, SessionId, SESSION_WINDOWS } from './trade-stats';
+
 // lightweight-charts v5: boje kroz `options`, serije kroz `addSeries(CandlestickSeries, ...)`.
 import {
   createChart, CandlestickSeries, ColorType, CrosshairMode,
-  type IChartApi, type ISeriesApi, type UTCTimestamp,
+  createSeriesMarkers,
+  type IChartApi, type ISeriesApi, type ISeriesMarkersPluginApi,
+  type UTCTimestamp, type SeriesMarker, type Time,
 } from 'lightweight-charts';
 
 @Component({
@@ -46,11 +51,29 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   readonly speeds: ReplaySpeed[] = REPLAY_SPEEDS;
   currentCandle: ReplayCandle | null = null;
 
+  // --- Trade simulation (Korak 3) ---
+  /** Ručni nivoi koje korisnik unosi PRE ulaska. */
+  formStopLoss: number | null = null;
+  formTakeProfit: number | null = null;
+  formError = '';
+  /** Otvoren trejd (ili null). */
+  openTrade: SimTrade | null = null;
+  /** Agregatna statistika zatvorenih trejdova. */
+  stats: TradeStats = computeStats([]);
+  /** Poslednjih N zatvorenih trejdova za listu. */
+  recentTrades: SimTrade[] = [];
+  /** Nerealizovani R otvorenog trejda. */
+  unrealizedR: number | null = null;
+  readonly sessionLabel = sessionLabel;
+  readonly sessionOrder: SessionId[] = ['london', 'newyork', 'asia', 'australia', 'outside'];
+
   // --- internals ---
   private engine = new ReplayEngine();
+  private simulator = new TradeSimulator();
   private candles: ReplayCandle[] = [];
   private chart?: IChartApi;
   private series?: ISeriesApi<'Candlestick'>;
+  private markersApi?: ISeriesMarkersPluginApi<Time>;
   private resizeObserver?: ResizeObserver;
   private viewReady = false;
 
@@ -88,6 +111,7 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   ngOnInit(): void {
     this.engine.onChange = (s) => this.onReplayChange(s);
     this.engine.onEnd = () => this.cdr.detectChanges();
+    this.simulator.onChange = () => this.syncTradeState();
 
     this.backtest.getInstruments().subscribe({
       next: (r) => {
@@ -177,6 +201,7 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.engine.dispose();
+    this.simulator.onChange = null;
     this.resizeObserver?.disconnect();
     this.chart?.remove();
   }
@@ -212,6 +237,9 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
       wickDownColor: Backtest.DOWN,
     });
 
+    // v5: markeri su plugin na seriji (`createSeriesMarkers`), ne `series.setMarkers`.
+    this.markersApi = createSeriesMarkers(this.series, []);
+
     this.resizeObserver = new ResizeObserver(() => {
       this.chart?.applyOptions({ width: host.clientWidth, height: host.clientHeight });
     });
@@ -228,8 +256,56 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
         open: c.open, high: c.high, low: c.low, close: c.close,
       }))
     );
+    this.markersApi?.setMarkers(this.buildMarkers(visible));
     this.chart?.timeScale().scrollToRealTime();
     this.currentCandle = visible.length ? visible[visible.length - 1] : null;
+  }
+
+  /**
+   * Markeri za ulaze/izlaze trejdova.
+   *
+   * lightweight-charts nema native horizontalne linije po trejdu (to bi zahtevalo
+   * price-line serije), pa SL/TP prikazujemo kao marker-tekst u panelu + marker na
+   * svećama. Ovako chart ostaje jednostavan i brz za 50× replay.
+   */
+  private buildMarkers(visible: ReplayCandle[]): SeriesMarker<Time>[] {
+    const markers: SeriesMarker<Time>[] = [];
+    const closedIdx = new Set<number>();
+
+    for (const t of this.simulator.getClosedTrades()) {
+      if (t.entryIndex < visible.length) {
+        markers.push({
+          time: visible[t.entryIndex].time as UTCTimestamp,
+          position: t.direction === 'BUY' ? 'belowBar' : 'aboveBar',
+          color: t.direction === 'BUY' ? '#26a69a' : '#ef5350',
+          shape: t.direction === 'BUY' ? 'arrowUp' : 'arrowDown',
+          text: `${t.direction} ${this.formatR(t.rMultiple)}`,
+        });
+      }
+      if (t.exitIndex !== null && t.exitIndex < visible.length) {
+        markers.push({
+          time: visible[t.exitIndex].time as UTCTimestamp,
+          position: t.direction === 'BUY' ? 'aboveBar' : 'belowBar',
+          color: t.outcome === 'win' ? '#26a69a' : '#ef5350',
+          shape: 'circle',
+          text: t.outcome === 'win' ? 'TP' : (t.outcome === 'loss' ? 'SL' : 'EXIT'),
+        });
+      }
+    }
+
+    // Otvoren trejd: marker ulaza.
+    const open = this.simulator.getOpenTrade();
+    if (open && open.entryIndex < visible.length) {
+      markers.push({
+        time: visible[open.entryIndex].time as UTCTimestamp,
+        position: open.direction === 'BUY' ? 'belowBar' : 'aboveBar',
+        color: open.direction === 'BUY' ? '#26a69a' : '#ef5350',
+        shape: open.direction === 'BUY' ? 'arrowUp' : 'arrowDown',
+        text: `${open.direction} open`,
+      });
+    }
+
+    return markers.sort((a, b) => (a.time as number) - (b.time as number));
   }
 
   // ============================================================
@@ -266,8 +342,14 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.maxDays = res.maxDays;
     this.servedFromCache = res.meta?.servedFromCache === true;
 
+    // Nova sesija → simulator dobija sveće i počinje čisto.
+    this.simulator.setCandles(this.candles);
+    this.simulator.reset();
+    this.resetTradeForm();
+
     this.engine.load(this.totalCandles);
     if (this.viewReady) this.render();
+    this.syncTradeState();
   }
 
   private describeResponse(res: CandleResponse): string {
@@ -295,9 +377,18 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   // REPLAY KONTROLE
   // ============================================================
   private onReplayChange(state: ReplayState): void {
+    const prevCursor = this.replay.cursor;
     this.replay = state;
+
+    // Otkrij nove sveće simulatoru — on sam odlučuje da li je trejd zatvoren.
+    if (state.cursor > prevCursor) {
+      for (let i = prevCursor + 1; i <= state.cursor; i++) {
+        this.simulator.onCandle(i);
+      }
+    }
+
     this.render();
-    this.cdr.detectChanges();
+    this.syncTradeState();
   }
 
   togglePlay(): void {
@@ -335,6 +426,132 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   get visibleLabel(): string {
     if (this.replay.total === 0) return '—';
     return `${this.engine.visibleCount()} / ${this.replay.total}`;
+  }
+
+  // ============================================================
+  // TRADE SIMULATION (Korak 3)
+  // ============================================================
+  /**
+   * Otvori trejd sa RUČNO unetim SL/TP.
+   *
+   * Entry je close trenutne (poslednje vidljive) sveće — to je cena koju korisnik
+   * vidi kao trenutnu. Validacija je u `validateLevels` (isti kod koji testiramo).
+   */
+  openSimTrade(direction: TradeDirection): void {
+    this.formError = '';
+    const c = this.currentCandle;
+    if (!c) {
+      this.formError = 'Load candles and step at least one candle first.';
+      return;
+    }
+    if (this.formStopLoss === null || this.formTakeProfit === null) {
+      this.formError = 'Enter both a stop-loss and a take-profit before entering.';
+      return;
+    }
+
+    const entry = c.close;
+    const req = {
+      direction,
+      entry,
+      stopLoss: Number(this.formStopLoss),
+      takeProfit: Number(this.formTakeProfit),
+      entryTime: c.time,
+      entryIndex: this.replay.cursor,
+    };
+
+    const err = validateLevels(req);
+    if (err) {
+      this.formError = err;
+      this.cdr.detectChanges();
+      return;
+    }
+
+    const res = this.simulator.openTrade(req);
+    if (!res.ok) {
+      this.formError = res.error || 'Could not open the trade.';
+      this.cdr.detectChanges();
+      return;
+    }
+
+    // Ako je replay pauziran, odmah proveri da li je ISTA sveća već preskočila nivo
+    // (ne bi trebalo — ulaz je na close-u te sveće — ali provera je jeftina).
+    this.syncTradeState();
+  }
+
+  /** Ručno zatvori otvoren trejd na close-u trenutne sveće. */
+  closeSimTrade(): void {
+    if (!this.openTrade || !this.currentCandle) return;
+    this.simulator.closeManually(
+      this.currentCandle.close,
+      this.currentCandle.time,
+      this.replay.cursor,
+    );
+    this.syncTradeState();
+  }
+
+  /** Predlog nivoa: SL/TP po ATR-u (kao live engine) — korisnik ipak može da prepravi. */
+  suggestLevels(direction: TradeDirection): void {
+    const c = this.currentCandle;
+    if (!c) return;
+    const atr = this.estimateAtr();
+    if (!atr || atr <= 0) return;
+    // Isti duh kao live: stop na 1.5xATR, target na 2R (day-trading realno).
+    const risk = atr * 1.5;
+    this.formStopLoss = Number((direction === 'BUY' ? c.close - risk : c.close + risk).toFixed(5));
+    this.formTakeProfit = Number((direction === 'BUY' ? c.close + risk * 2 : c.close - risk * 2).toFixed(5));
+    this.formError = '';
+    this.cdr.detectChanges();
+  }
+
+  /** ATR(14) iz vidljivih sveća — za predlog SL/TP. */
+  private estimateAtr(period = 14): number | null {
+    const visible = this.candles.slice(0, this.engine.visibleCount());
+    if (visible.length < 2) return null;
+    const lookback = Math.min(period, visible.length - 1);
+    let sum = 0;
+    for (let i = visible.length - lookback; i < visible.length; i++) {
+      const c = visible[i];
+      const prev = visible[i - 1];
+      const tr = Math.max(
+        c.high - c.low,
+        Math.abs(c.high - prev.close),
+        Math.abs(c.low - prev.close),
+      );
+      sum += tr;
+    }
+    return lookback > 0 ? sum / lookback : null;
+  }
+
+  /** Osveži izvedeno stanje iz simulatora (P&L, statistika, lista). */
+  private syncTradeState(): void {
+    this.openTrade = this.simulator.getOpenTrade();
+    const closed = this.simulator.getClosedTrades();
+    this.stats = computeStats(closed);
+    // Najnoviji prvo, ograničeno na 20 za listu.
+    this.recentTrades = [...closed].reverse().slice(0, 20);
+    this.unrealizedR = this.currentCandle && this.openTrade
+      ? this.simulator.unrealizedR(this.currentCandle.close)
+      : null;
+    this.cdr.detectChanges();
+  }
+
+  private resetTradeForm(): void {
+    this.formStopLoss = null;
+    this.formTakeProfit = null;
+    this.formError = '';
+  }
+
+  /** Klase/boje za R vrednost. */
+  rClass(r: number | null | undefined): string {
+    if (r === null || r === undefined) return '';
+    if (r > 0) return 'is-win';
+    if (r < 0) return 'is-loss';
+    return '';
+  }
+
+  formatR(r: number | null | undefined): string {
+    if (r === null || r === undefined || !Number.isFinite(r)) return '—';
+    return `${r >= 0 ? '+' : ''}${r.toFixed(2)} R`;
   }
 
   // ============================================================

@@ -99,7 +99,122 @@
     </div>
 
     <!-- Info panel -->
-    <div class="card info-card">
+    <div class="side">
+      <!-- TRADE PANEL (Korak 3) -->
+      <div class="card trade-card">
+        <h3>Simulate a trade</h3>
+
+        <ng-container *ngIf="!openTrade; else openTradeBox">
+          <div class="trade-form">
+            <div class="form-row">
+              <label for="bt-sl">Stop-loss</label>
+              <div class="input-wrap">
+                <input id="bt-sl" type="number" step="any" [(ngModel)]="formStopLoss" placeholder="0.00000" />
+                <button class="mini-btn" type="button" (click)="suggestLevels('BUY')" title="Suggest levels from ATR">
+                  <i class="fa-solid fa-wand-magic-sparkles"></i>
+                </button>
+              </div>
+            </div>
+            <div class="form-row">
+              <label for="bt-tp">Take-profit</label>
+              <input id="bt-tp" type="number" step="any" [(ngModel)]="formTakeProfit" placeholder="0.00000" />
+            </div>
+
+            <p class="entry-hint">
+              Entry = current close
+              <strong *ngIf="currentCandle">{{ formatPrice(currentCandle.close) }}</strong>
+            </p>
+
+            <div class="trade-buttons">
+              <button class="btn btn-buy" (click)="openSimTrade('BUY')" [disabled]="!currentCandle">
+                <i class="fa-solid fa-arrow-up"></i> BUY
+              </button>
+              <button class="btn btn-sell" (click)="openSimTrade('SELL')" [disabled]="!currentCandle">
+                <i class="fa-solid fa-arrow-down"></i> SELL
+              </button>
+            </div>
+
+            <p class="form-error" *ngIf="formError">
+              <i class="fa-solid fa-triangle-exclamation"></i> {{ formError }}
+            </p>
+            <p class="hint">SL/TP are yours — the simulator only tracks whether price reaches them.</p>
+          </div>
+        </ng-container>
+
+        <ng-template #openTradeBox>
+          <div class="open-trade" [class.is-buy]="openTrade!.direction === 'BUY'" [class.is-sell]="openTrade!.direction === 'SELL'">
+            <div class="open-head">
+              <span class="dir-badge">{{ openTrade!.direction }}</span>
+              <span class="open-r" [ngClass]="rClass(unrealizedR)">{{ formatR(unrealizedR) }}</span>
+            </div>
+            <div class="info-row"><span>Entry</span><strong>{{ formatPrice(openTrade!.entry) }}</strong></div>
+            <div class="info-row"><span>Stop-loss</span><strong class="down">{{ formatPrice(openTrade!.stopLoss) }}</strong></div>
+            <div class="info-row"><span>Take-profit</span><strong class="up">{{ formatPrice(openTrade!.takeProfit) }}</strong></div>
+            <div class="info-row"><span>Price now</span><strong>{{ formatPrice(currentCandle?.close) }}</strong></div>
+            <button class="btn btn-close" (click)="closeSimTrade()">
+              <i class="fa-solid fa-xmark"></i> Close manually
+            </button>
+          </div>
+        </ng-template>
+      </div>
+
+      <!-- STATISTICS -->
+      <div class="card stats-card">
+        <h3>Statistics</h3>
+        <div class="stats-grid">
+          <div class="stat"><span>Trades</span><strong>{{ stats.trades }}</strong></div>
+          <div class="stat"><span>Win rate</span><strong>{{ stats.winRate === null ? '—' : stats.winRate + '%' }}</strong></div>
+          <div class="stat"><span>Wins</span><strong class="up">{{ stats.wins }}</strong></div>
+          <div class="stat"><span>Losses</span><strong class="down">{{ stats.losses }}</strong></div>
+          <div class="stat wide"><span>Total R</span><strong [ngClass]="rClass(stats.totalR)">{{ formatR(stats.totalR) }}</strong></div>
+          <div class="stat wide"><span>Avg R</span><strong [ngClass]="rClass(stats.avgR)">{{ formatR(stats.avgR) }}</strong></div>
+          <div class="stat"><span>Best</span><strong class="up">{{ formatR(stats.bestR) }}</strong></div>
+          <div class="stat"><span>Worst</span><strong class="down">{{ formatR(stats.worstR) }}</strong></div>
+        </div>
+
+        <ng-container *ngIf="stats.trades > 0">
+          <div class="info-divider"></div>
+          <h4 class="sub-head">By session</h4>
+          <ng-container *ngFor="let s of sessionOrder">
+            <div class="session-row" *ngIf="stats.bySession[s].trades > 0">
+              <span class="sess-name">{{ sessionLabel(s) }}</span>
+              <span class="sess-trades">{{ stats.bySession[s].trades }}t</span>
+              <span class="sess-wr">{{ stats.bySession[s].winRate }}%</span>
+              <span class="sess-r" [ngClass]="rClass(stats.bySession[s].totalR)">{{ formatR(stats.bySession[s].totalR) }}</span>
+            </div>
+          </ng-container>
+
+          <div class="info-divider"></div>
+          <h4 class="sub-head">By direction</h4>
+          <div class="session-row">
+            <span class="sess-name">BUY</span>
+            <span class="sess-trades">{{ stats.byDirection.BUY.trades }}t</span>
+            <span class="sess-wr">{{ stats.byDirection.BUY.winRate === null ? '—' : stats.byDirection.BUY.winRate + '%' }}</span>
+            <span class="sess-r" [ngClass]="rClass(stats.byDirection.BUY.totalR)">{{ formatR(stats.byDirection.BUY.totalR) }}</span>
+          </div>
+          <div class="session-row">
+            <span class="sess-name">SELL</span>
+            <span class="sess-trades">{{ stats.byDirection.SELL.trades }}t</span>
+            <span class="sess-wr">{{ stats.byDirection.SELL.winRate === null ? '—' : stats.byDirection.SELL.winRate + '%' }}</span>
+            <span class="sess-r" [ngClass]="rClass(stats.byDirection.SELL.totalR)">{{ formatR(stats.byDirection.SELL.totalR) }}</span>
+          </div>
+        </ng-container>
+
+        <ng-container *ngIf="recentTrades.length > 0">
+          <div class="info-divider"></div>
+          <h4 class="sub-head">Recent</h4>
+          <div class="trade-row" *ngFor="let t of recentTrades">
+            <span class="tr-dir" [class.is-buy]="t.direction === 'BUY'" [class.is-sell]="t.direction === 'SELL'">{{ t.direction }}</span>
+            <span class="tr-out">{{ t.outcome }}</span>
+            <span class="tr-r" [ngClass]="rClass(t.rMultiple)">{{ formatR(t.rMultiple) }}</span>
+          </div>
+        </ng-container>
+
+        <p class="empty" *ngIf="stats.trades === 0">No closed trades yet.</p>
+      </div>
+
+      <!-- Current candle + session -->
+      <div class="card info-card">
       <h3>Current candle</h3>
       <ng-container *ngIf="currentCandle; else noCandle">
         <div class="info-row"><span>Time</span><strong>{{ formatTime(currentCandle.time) }} UTC</strong></div>
@@ -122,11 +237,7 @@
         <span>Source</span>
         <strong>{{ servedFromCache ? 'Cache (0 API calls)' : 'Capital.com' }}</strong>
       </div>
-
-      <p class="hint">
-        <i class="fa-solid fa-circle-info"></i>
-        Drawing zones and simulating trades come next. Replay speed is candles per second.
-      </p>
+      </div>
     </div>
   </div>
 </div>
