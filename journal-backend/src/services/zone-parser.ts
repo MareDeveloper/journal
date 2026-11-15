@@ -10,7 +10,13 @@
  *   - Slobodan tekst u opisu: "entry: 1.1050-1.1060", "entry zone: 1.1045 - 1.1055"
  *
  * Ovo je čista TypeScript logika — nema spoljnih zavisnosti.
+ *
+ * IZUZETAK: `style-profile` (normalizacija stila). Taj modul je takođe bez
+ * spoljnih zavisnosti i jedini je izvor istine za `TradingStyle`, pa se stil
+ * normalizuje pri KREIRANJU zone umesto da engine kasnije tiho padne na default.
  */
+
+import { normalizeStyle, describeStyleResolution } from './style-profile';
 
 // ================================================
 // TIPOVI
@@ -405,6 +411,22 @@ function parseStrategy(
   const strategyDescriptionRaw = strategy.description || '';
 
   // ====================================
+  // 0. STIL — normalizuj JEDNOM, pri kreiranju zone
+  // ====================================
+  // Zone nose stil koji engine kasnije koristi za SVA pravilo po stilu (SL cap,
+  // maxCostR, RR enforcement, sesijski prozor). Ako u strategiji stoji nešto što
+  // nije poznat stil (npr. "scalp", "scalping ", sa navodnicima, ili prazno),
+  // `normalizeStyle` tiho padne na `day_trading` — i korisnik koji je izabrao
+  // scalping dobija day_trading pravila (maxCostR 15% umesto 25%, SL cap 2.5×
+  // umesto 2.0×) a log prikazuje "day_trading".
+  //
+  // Zato: normalizujemo vrednost OVDE (zona više nikad ne nosi nestandardan string)
+  // i prijavljujemo warning da pogrešan stil bude VIDLJIV u dijagnostici.
+  const styleIssue = describeStyleResolution(strategy.style, `Strategy "${strategyName}"`);
+  if (styleIssue) warnings?.push(styleIssue);
+  const resolvedStyle = strategy.style ? normalizeStyle(strategy.style) : undefined;
+
+  // ====================================
   // 1. Izvuci entry zone (strukturirana polja IMU prioritet)
   // ====================================
   // Prioritet: zones[] (novi format) > entryZoneMin/entryZoneMax (stari format) > opis
@@ -527,7 +549,9 @@ function parseStrategy(
         strategyId,
         strategyName,
         strategyDescription: strategyDescriptionRaw || undefined,
-        style: strategy.style || undefined,
+        // Normalizovano pri kreiranju (vidi korak 0) — zona nikad ne nosi
+        // nestandardan string koji bi engine tiho preveo u `day_trading`.
+        style: resolvedStyle,
         pair: normalizePairName(pair),
         epic,
         entryZoneMin,

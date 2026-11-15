@@ -350,6 +350,43 @@ export function normalizeStyle(style?: string | null): TradingStyle {
     : DEFAULT_STYLE;
 }
 
+/**
+ * Da li je primljena vrednost stila PREPOZNATA kao stil.
+ *
+ * Zašto odvojeno od `normalizeStyle`: fallback na `DEFAULT_STYLE` je tih po dizajnu
+ * (legacy zapisi bez stila moraju da rade), ali tiho prebacivanje na `day_trading`
+ * je opasno kada korisnik MISLI da trguje `scalping` — odjednom važe tuđa pravila
+ * (maxCostR 15% umesto 25%, SL cap 2.5× umesto 2.0×, enforceTargetRR itd.) i log
+ * prikazuje `day_trading` iako je u strategiji izabran `scalping`.
+ *
+ * Zato svaki pozivalac koji ima logger/warnings kanal treba da proveri ovo i prijavi
+ * kada padne na default — da pogrešan stil bude VIDLJIV, a ne tiha promena pravila.
+ */
+export function isKnownStyle(style?: string | null): boolean {
+  const key = String(style || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return !!(STYLE_PROFILES as Record<string, StyleProfile>)[key];
+}
+
+/**
+ * Ljudski čitljivo objašnjenje kako je stil razrešen — za log/warnings.
+ * Vraća `null` kada je stil ispravno prepoznat (nema šta da se prijavi).
+ */
+export function describeStyleResolution(
+  style: unknown,
+  where: string
+): string | null {
+  if (isKnownStyle(style as string | null | undefined)) return null;
+  const shown = style === undefined || style === null || style === ''
+    ? '(empty)'
+    : JSON.stringify(style);
+  return (
+    `${where}: unrecognised trading style ${shown} — falling back to ` +
+    `"${DEFAULT_STYLE}". The strategy will be traded with ${DEFAULT_STYLE} rules ` +
+    `(different SL cap, spread/cost limit and RR enforcement than the intended style). ` +
+    `Expected one of: ${(Object.keys(STYLE_PROFILES) as TradingStyle[]).join(', ')}.`
+  );
+}
+
 /** Profil za stil (nikad ne vraća undefined). */
 export function getStyleProfile(style?: string | null): StyleProfile {
   return STYLE_PROFILES[normalizeStyle(style)];

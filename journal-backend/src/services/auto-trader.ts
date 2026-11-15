@@ -17,7 +17,7 @@ import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-
 import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
-import { styleCooldownMs, isWithinStyleSessions, getStyleProfile, normalizeStyle, timeframeMs } from './style-profile';
+import { styleCooldownMs, isWithinStyleSessions, getStyleProfile, normalizeStyle, describeStyleResolution, timeframeMs } from './style-profile';
 import { nodeDecisionFunnel, assessZoneStrengthFromWidth, findPreviousCandle } from './node-decision';
 import type { TrendMode } from './node-decision';
 import { resolveSessionGateContext, normalizeInactiveSessions, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
@@ -191,6 +191,8 @@ export class AutoTrader {
   private circuitBreaker: SpreadCircuitBreaker | null = null;
   /** Da li je spread breaker upravo aktivirao (za logovanje bez dupliranja) */
   private lastBrokenLogged: Map<string, number> = new Map();
+  /** Throttle za "stil nije prepoznat" upozorenja — po strategiji. */
+  private styleWarnAt: Map<string, number> = new Map();
   /** Throttle za "skipped due to spread breaker" engine-log poruke (po epic-u) */
   private lastSpreadSkipLogged: Map<string, number> = new Map();
 
@@ -590,6 +592,36 @@ export class AutoTrader {
 
       const state = this.states.get(key);
       if (!state || !state.active) continue;
+
+      // STYLE RESOLUTION — vidi `describeStyleResolution`.
+      // Ako stil iz strategije nije prepoznat, `normalizeStyle` tiho padne na
+      // `day_trading`, pa sva pravila po stilu (SL cap, maxCostR, RR) postanu
+      // day_trading pravila iako je korisnik izabrao npr. scalping. Log tada
+      // prikazuje "day_trading" i to izgleda kao bug u engine-u.
+      // Upozorenje je throttled (jednom po strategiji u 10 min) da ne spamuje tick.
+      const styleIssue = describeStyleResolution(config.style, `Strategy "${config.strategyName}"`);
+      if (styleIssue) {
+        const nowMs = Date.now();
+        const warnKey = `style:${config.strategyId}`;
+        const lastWarn = this.styleWarnAt.get(warnKey) || 0;
+        if (nowMs - lastWarn > 600_000) {
+          this.styleWarnAt.set(warnKey, nowMs);
+          this.strapi.log.warn(`[AutoTrader] ⚠️ ${styleIssue}`);
+          this.emitSocketEvent('price-engine:log', {
+            userId: config.userId,
+            phase: 'phase3',
+            status: 'style_fallback',
+            rejectStage: 'user_rule',
+            pair: config.pair,
+            timeframe: config.timeframe,
+            strategyName: config.strategyName,
+            receivedStyle: String(config.style ?? ''),
+            resolvedStyle: normalizeStyle(config.style),
+            message: `[Auto] ⚠️ ${styleIssue}`,
+            timestamp: nowMs,
+          });
+        }
+      }
 
       // Trading session soft gate: preskoči config ako je NJEGOVA strategija trenutno
       // u neaktivnoj sesiji (runtime provera — čim sesija prođe, ponovo radi).

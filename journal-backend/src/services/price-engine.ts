@@ -29,7 +29,7 @@ import {
 import { getBaseUrl, getAuthenticatedClient, createClient, refreshAuth, capitalRateLimiter } from '../api/agent/services/capital-auth';
 import { SpreadCircuitBreaker, initializeSpreadCircuitBreaker } from './spread-circuit-breaker';
 import { calculateSLTP, calculateATRFromCandles, roundToNicePrice, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK, STYLE_LLM_CANDLE_COUNT, DEFAULT_LLM_CANDLE_COUNT } from './sl-tp-calculator';
-import { styleCooldownMs, isWithinStyleSessions, timeframeMs, getStyleProfile, normalizeStyle } from './style-profile';
+import { styleCooldownMs, isWithinStyleSessions, timeframeMs, getStyleProfile, normalizeStyle, describeStyleResolution } from './style-profile';
 import { capSizeByNotional, MAX_POSITION_LEVERAGE } from './position-sizing';
 import { assessSizeFeasibility, affordableStopDistance, scaleTakeProfitForStopChange } from './sizing-gate';
 import { nodeDecisionFunnel, assessZoneStrengthFromWidth, findPreviousCandle } from './node-decision';
@@ -196,6 +196,8 @@ export class PriceEngine {
 
   /** Throttle for the visible "paused by session gate" engine log (ms since epoch). */
   private sessionGateLogAt: Map<string, number> = new Map();
+  /** Throttle za "stil nije prepoznat" upozorenja — po zoni/strategiji. */
+  private styleWarnAt: Map<string, number> = new Map();
 
   /** Zadnje poznate cene po epic-u */
   private lastPrices: Map<string, PriceTick> = new Map();
@@ -1342,6 +1344,11 @@ export class PriceEngine {
     }
     const isZoneGated = (z: any): boolean => {
       const gate = gateByUser.get(z.userId);
+      // STYLE RESOLUTION — ako zona nosi neprepoznat stil, engine tiho koristi
+      // `day_trading` pravila. Zona se normalizuje pri kreiranju (zone-parser), ali
+      // stare zone u memoriji mogu nositi stari string — prijavi da bude vidljivo.
+      const styleIssue = describeStyleResolution(z.style, `Zone ${z.pair} (${z.strategyName || 'strategy'})`);
+      if (styleIssue) this.warnStyleFallback(z, styleIssue);
       // Style-level session window (STYLE_PROFILES.sessions): scalping RECOMMENDS liquid
       // hours. Advisory styles yield to the user's own list — we pass the live
       // per-strategy list (falling back to the zone's parsed copy) so an explicit user
@@ -4824,6 +4831,34 @@ requirements that are literally listed in the strategy description or the checkl
     const ctx = await resolveSessionGateContext(this.strapi, userId);
     this.sessionGateCache.set(userId, { ...ctx, at: now });
     return ctx;
+  }
+
+  /**
+   * Throttled upozorenje kada zona nosi stil koji engine ne prepoznaje i tiho
+   * padne na `DEFAULT_STYLE` (`day_trading`). Bez ovoga korisnik vidi log
+   * "day_trading" iako je u strategiji izabrao npr. scalping — i to izgleda kao
+   * bug u engine-u, a stvarno se primenjuju pogrešna pravila po stilu.
+   * Keyed per user+strategy, at most once per 10 minutes.
+   */
+  private warnStyleFallback(z: any, issue: string): void {
+    const key = `style:${z.userId}:${z.strategyId || z.strategyName || '?'}`;
+    const last = this.styleWarnAt.get(key) || 0;
+    if (Date.now() - last < 600_000) return;
+    this.styleWarnAt.set(key, Date.now());
+
+    this.strapi.log.warn(`[PriceEngine] ⚠️ ${issue}`);
+    this.emitSocketEvent('price-engine:log', {
+      userId: z.userId,
+      phase: 'phase3',
+      status: 'style_fallback',
+      pair: z.pair,
+      timeframe: z.timeframe,
+      strategyName: z.strategyName,
+      receivedStyle: String(z.style ?? ''),
+      resolvedStyle: normalizeStyle(z.style),
+      message: `[PE] ⚠️ ${issue}`,
+      timestamp: Date.now(),
+    });
   }
 
   /**
