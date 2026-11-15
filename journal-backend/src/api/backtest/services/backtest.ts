@@ -160,16 +160,40 @@ export async function listInstruments(
 
   try {
     const mod = await import('../../ai-trader/controllers/ai-trader.js');
-    const factory: any = mod.default;
 
-    // ⚠️ `ai-trader` kontroler je FACTORY oblik (`export default ({ strapi }) => ({...})`),
-    // ne goli objekat. Bez poziva sa `{ strapi }` dobije se funkcija koja nema
-    // `.availablePairs` → "controller.availablePairs is not a function" i pad na
-    // default-e (4 para umesto pune Capital liste).
-    const controller: any = typeof factory === 'function' ? factory({ strapi }) : factory;
+    // ⚠️ `ai-trader` kontroler je FACTORY oblik (`export default ({ strapi }) => ({...})`).
+    // Međutim, OBLIK modula zavisi od build/runtime interop-a:
+    //   - čist CJS:            mod.default === factory
+    //   - ESM->CJS interop:    mod.default === { default: factory }
+    //   - transpilovan await:  mod.default.default === factory
+    // Zato ne pretpostavljamo jedan oblik — probamo sve dok ne nađemo funkciju
+    // koja vraća objekat sa `availablePairs`.
+    const candidates: any[] = [mod, mod?.default, mod?.default?.default];
+    let controller: any = null;
+    let factory: any = null;
 
-    if (typeof controller?.availablePairs !== 'function') {
-      throw new Error('ai-trader controller has no availablePairs method');
+    for (const cand of candidates) {
+      if (!cand) continue;
+      // Već objekat sa metodom (npr. `export default { ... }`).
+      if (typeof cand.availablePairs === 'function') { controller = cand; break; }
+      // Factory — pozovi sa strapi i proveri rezultat.
+      if (typeof cand === 'function') {
+        try {
+          const produced = cand({ strapi });
+          if (produced && typeof produced.availablePairs === 'function') {
+            controller = produced;
+            factory = cand;
+            break;
+          }
+        } catch { /* probaj sledeći kandidat */ }
+      }
+    }
+
+    if (!controller) {
+      throw new Error(
+        'ai-trader controller could not be resolved to an object with availablePairs ' +
+        `(module keys: ${Object.keys(mod || {}).join(', ')})`,
+      );
     }
 
     // Minimalni ctx koji `availablePairs` očekuje.
@@ -212,9 +236,14 @@ export async function listInstruments(
     // Dijagnostika: `availablePairs` tiho vraća DEFAULT_PAIRS kada Capital ne
     // uspe (session 401, rate limit, itd.). To izgleda identično kao "radi ali
     // samo 4 para", pa ovde eksplicitno merimo da li je pala na default-e.
+    //
+    // Takođe beležimo KOJI je userId razrešen — Capital kredencijali se traže po
+    // numeričkom `id`, pa pogrešan id = "No Capital.com API credentials" i tiha
+    // zamena default-ima.
     strapi?.log?.info?.(
       `[Backtest] availablePairs returned ${raw.length} entries ` +
-      `(${instruments.length} usable) for user ${user?.id}`
+      `(${instruments.length} usable) for user ${fullUser?.id} ` +
+      `(env=${environment}, suspended/blocked=${fullUser?.blocked === true})`
     );
 
     if (instruments.length === 0) {

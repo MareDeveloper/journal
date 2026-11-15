@@ -217,6 +217,19 @@ test('fallback lista instrumenata nije prazna (nikad mrtav dropdown)', async () 
   assert.ok(res.pairs.length >= 4, `fallback mora imati parove, ima ${res.pairs.length}`);
   assert.ok(res.instruments.every((i) => i.pair && i.epic), 'svaki fallback instrument mora imati pair+epic');
 });
+test('listInstruments rešava factory kroz SVE interop oblike', () => {
+  // INCIDENT: u produkciji je log govorio
+  //   "ai-trader controller has no availablePairs method — using defaults"
+  // iako je `dist` imao ispravan kod. Uzrok: oblik modula zavisi od interop-a
+  // (mod.default / mod.default.default), pa se ne sme pretpostaviti jedan oblik.
+  const fs = require('fs');
+  const svc = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'services', 'backtest.ts'), 'utf8');
+  assert.match(svc, /const candidates: any\[\]/, 'mora probati više kandidata');
+  assert.match(svc, /mod\?\.default\?\.default/, 'mora pokriti dupli default (ESM interop)');
+  assert.match(svc, /typeof cand === 'function'/, 'mora zvati factory');
+});
+
 test('ai-trader kontroler je FACTORY — mora se pozvati sa { strapi }', () => {
   // INCIDENT: `controller.availablePairs is not a function` → pad na 4 default para.
   // `ai-trader` koristi `export default ({ strapi }) => ({...})`, pa je `mod.default`
@@ -236,10 +249,10 @@ test('listInstruments poziva factory pre korišćenja kontrolera', () => {
   const fs = require('fs');
   const svc = fs.readFileSync(
     path.join(__dirname, '..', 'src', 'api', 'backtest', 'services', 'backtest.ts'), 'utf8');
-  assert.match(svc, /typeof factory === 'function' \? factory\(\{ strapi \}\) : factory/,
-    'mora podržati factory i objekat oblik');
-  assert.match(svc, /typeof controller\?\.availablePairs !== 'function'/,
-    'mora jasno pasti ako metoda nema, umesto tihog pada na default-e');
+  // Mora probati sve oblike modula i jasno pasti ako nijedan ne radi.
+  assert.match(svc, /const candidates: any\[\]/, 'mora probati više kandidata za modul');
+  assert.match(svc, /could not be resolved to an object with availablePairs/,
+    'mora jasno pasti umesto tihog pada na default-e');
 });
 
 test('listInstruments prosleđuje PUNOG korisnika (numerički id), ne documentId', () => {
