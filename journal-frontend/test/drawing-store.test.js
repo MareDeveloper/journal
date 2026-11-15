@@ -1,0 +1,247 @@
+'use strict';
+/**
+ * DRAWING MODEL + STORE (Faza 2).
+ *
+ * Bez DOM-a: model drži geometriju, store drži kolekciju/alat/undo. Render je
+ * odvojen u `drawing-layer.ts` (canvas), pa se sve pravilo može proveriti ovde.
+ *
+ * POKRETANJE: npm run test:replay
+ */
+const test = require('node:test');
+const assert = require('node:assert');
+const path = require('path');
+
+const BUILD = process.env.REPLAY_ENGINE_BUILD || '/tmp/replaybuild';
+
+let model, storeMod;
+try {
+  model = require(path.join(BUILD, 'drawing-model.js'));
+  storeMod = require(path.join(BUILD, 'drawing-store.js'));
+} catch {
+  throw new Error(`Build the modules first (npm run test:replay). Looked in ${BUILD}`);
+}
+
+const { pointsRequired, zoneBounds, drawingHitTest, newDrawingId } = model;
+const { DrawingStore, DEFAULT_DRAWING_COLOR } = storeMod;
+
+const P = (time, price) => ({ time, price });
+
+// ============================================================
+// A) MODEL — osnovna pravila
+// ============================================================
+test('pointsRequired po alatu', () => {
+  assert.strictEqual(pointsRequired('hline'), 1);
+  assert.strictEqual(pointsRequired('zone'), 2);
+  assert.strictEqual(pointsRequired('trend'), 2);
+  assert.strictEqual(pointsRequired('triangle'), 3);
+});
+
+test('zoneBounds normalizuje bez obzira na redosled crtanja', () => {
+  const z = { kind: 'zone', a: P(200, 1.20), b: P(100, 1.10) };
+  const b = zoneBounds(z);
+  assert.deepStrictEqual(b, { fromTime: 100, toTime: 200, minPrice: 1.10, maxPrice: 1.20 });
+});
+
+test('generisan id je jedinstven i prefiksovan', () => {
+  const ids = new Set(Array.from({ length: 200 }, () => newDrawingId()));
+  assert.strictEqual(ids.size, 200, 'id-evi moraju biti jedinstveni');
+  for (const id of ids) assert.match(id, /^d_/);
+});
+
+// ============================================================
+// B) HIT TEST
+// ============================================================
+test('hit test: zona hvata tačke unutar opsega, ne spolja', () => {
+  const z = { kind: 'zone', a: P(100, 1.10), b: P(200, 1.20) };
+  assert.strictEqual(drawingHitTest(z, 150, 1.15, 0, 0.001), true, 'unutar');
+  assert.strictEqual(drawingHitTest(z, 250, 1.15, 0, 0.001), false, 'vreme van');
+  assert.strictEqual(drawingHitTest(z, 150, 1.30, 0, 0.001), false, 'cena van');
+});
+
+test('hit test: hline hvata po ceni, ignorše vreme', () => {
+  const h = { kind: 'hline', price: 1.15 };
+  assert.strictEqual(drawingHitTest(h, 0, 1.1505, 0, 0.002), true);
+  assert.strictEqual(drawingHitTest(h, 999999, 1.1505, 0, 0.002), true, 'vreme nije bitno');
+  assert.strictEqual(drawingHitTest(h, 0, 1.20, 0, 0.001), false);
+});
+
+test('hit test: trend linija hvata tačku na liniji, ne van', () => {
+  const t = { kind: 'trend', a: P(100, 1.0), b: P(200, 2.0) };
+  // Sredina linije: vreme 150, cena 1.5
+  assert.strictEqual(drawingHitTest(t, 150, 1.5, 100, 0.1), true);
+  assert.strictEqual(drawingHitTest(t, 150, 1.9, 100, 0.1), false);
+});
+
+test('hit test: trougao hvata unutrašnjost', () => {
+  const tri = { kind: 'triangle', a: P(0, 0), b: P(100, 0), c: P(50, 100) };
+  assert.strictEqual(drawingHitTest(tri, 50, 30, 5, 5), true, 'unutar');
+  assert.strictEqual(drawingHitTest(tri, 5, 90, 5, 5), false, 'izvan');
+});
+
+// ============================================================
+// C) STORE — tok crtanja
+// ============================================================
+test('zone: dve tačke kompletiraju crtež', () => {
+  const s = new DrawingStore();
+  s.setTool('zone');
+  assert.strictEqual(s.addPoint(P(100, 1.10)), false, 'posle prve tačke nije gotovo');
+  assert.strictEqual(s.getPending().length, 1);
+  assert.strictEqual(s.addPoint(P(200, 1.20)), true, 'posle druge jeste');
+  assert.strictEqual(s.getDrawings().length, 1);
+  assert.strictEqual(s.getDrawings()[0].kind, 'zone');
+  assert.strictEqual(s.getPending().length, 0, 'pending se čisti');
+});
+
+test('triangle traži TRI tačke', () => {
+  const s = new DrawingStore();
+  s.setTool('triangle');
+  assert.strictEqual(s.addPoint(P(1, 1)), false);
+  assert.strictEqual(s.addPoint(P(2, 2)), false);
+  assert.strictEqual(s.addPoint(P(3, 3)), true);
+  assert.strictEqual(s.getDrawings()[0].kind, 'triangle');
+});
+
+test('hline se kompletira jednom tačkom', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  assert.strictEqual(s.addPoint(P(100, 1.155)), true);
+  assert.strictEqual(s.getDrawings()[0].kind, 'hline');
+  assert.strictEqual(s.getDrawings()[0].price, 1.155);
+});
+
+test('alat ostaje aktivan za sledeći crtež', () => {
+  const s = new DrawingStore();
+  s.setTool('zone');
+  s.addPoint(P(1, 1)); s.addPoint(P(2, 2));
+  assert.strictEqual(s.getTool(), 'zone', 'alat ostaje aktivan');
+  s.addPoint(P(3, 3)); s.addPoint(P(4, 4));
+  assert.strictEqual(s.getDrawings().length, 2);
+});
+
+test('bez alata addPoint ne radi ništa', () => {
+  const s = new DrawingStore();
+  assert.strictEqual(s.addPoint(P(1, 1)), false);
+  assert.strictEqual(s.getDrawings().length, 0);
+});
+
+test('nevalidne koordinate se ignorišu', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  assert.strictEqual(s.addPoint(P(Number.NaN, 1)), false);
+  assert.strictEqual(s.addPoint(P(1, Number.NaN)), false);
+  assert.strictEqual(s.getDrawings().length, 0);
+});
+
+test('cancelPending prekida nedovršen crtež, alat ostaje', () => {
+  const s = new DrawingStore();
+  s.setTool('triangle');
+  s.addPoint(P(1, 1));
+  s.cancelPending();
+  assert.strictEqual(s.getPending().length, 0);
+  assert.strictEqual(s.getTool(), 'triangle', 'alat i dalje aktivan');
+  assert.strictEqual(s.getDrawings().length, 0, 'ništa nije sačuvano');
+});
+
+// ============================================================
+// D) STORE — undo / brisanje
+// ============================================================
+test('undo vraća prethodno stanje', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  s.addPoint(P(2, 2));
+  assert.strictEqual(s.getDrawings().length, 2);
+  assert.strictEqual(s.undo(), true);
+  assert.strictEqual(s.getDrawings().length, 1, 'undo skida poslednji');
+  assert.strictEqual(s.undo(), true);
+  assert.strictEqual(s.getDrawings().length, 0);
+  assert.strictEqual(s.undo(), false, 'nema više za undo');
+});
+
+test('removeById briše konkretan crtež i može se poništiti', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  s.addPoint(P(2, 2));
+  const id = s.getDrawings()[0].id;
+  assert.strictEqual(s.removeById(id), true);
+  assert.strictEqual(s.getDrawings().length, 1);
+  assert.strictEqual(s.removeById('nepostoji'), false);
+  s.undo();
+  assert.strictEqual(s.getDrawings().length, 2, 'undo vraća obrisani');
+});
+
+test('clear briše sve i undo-abilno je', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  s.addPoint(P(2, 2));
+  s.clear();
+  assert.strictEqual(s.getDrawings().length, 0);
+  s.undo();
+  assert.strictEqual(s.getDrawings().length, 2);
+});
+
+test('replaceAll učitava sesiju i čisti undo istoriju', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  s.replaceAll([
+    { id: 'a', kind: 'hline', color: '#fff', width: 2, price: 1.5 },
+    { id: 'b', kind: 'zone', color: '#fff', width: 2, a: P(1, 1), b: P(2, 2) },
+  ]);
+  assert.strictEqual(s.getDrawings().length, 2);
+  assert.strictEqual(s.undo(), false, 'undo istorija je očišćena');
+});
+
+test('replaceAll sa nevalidnim ulazom ne ruši store', () => {
+  const s = new DrawingStore();
+  s.replaceAll(null);
+  assert.strictEqual(s.getDrawings().length, 0);
+  s.replaceAll([{ kind: 'zone' }]);   // bez id-a
+  assert.strictEqual(s.getDrawings().length, 0, 'crteži bez id-a se odbacuju');
+});
+
+test('setStyle menja boju budućih crteža', () => {
+  const s = new DrawingStore();
+  assert.strictEqual(s.getStyle().color, DEFAULT_DRAWING_COLOR);
+  s.setStyle({ color: '#ff0000', width: 3 });
+  s.setTool('hline');
+  s.addPoint(P(1, 1));
+  const d = s.getDrawings()[0];
+  assert.strictEqual(d.color, '#ff0000');
+  assert.strictEqual(d.width, 3);
+});
+
+test('zona dobija default fill, hline ne', () => {
+  const s = new DrawingStore();
+  s.setTool('zone');
+  s.addPoint(P(1, 1)); s.addPoint(P(2, 2));
+  const zone = s.getDrawings()[0];
+  assert.ok(zone.fill, 'zona mora imati fill');
+
+  s.setTool('hline');
+  s.addPoint(P(3, 3));
+  const hline = s.getDrawings()[1];
+  assert.strictEqual(hline.fill, undefined, 'hline ne dobija fill');
+});
+
+test('onChange se emituje pri svakoj promeni', () => {
+  const s = new DrawingStore();
+  let calls = 0;
+  s.onChange = () => { calls++; };
+  s.setTool('zone');      // 1
+  s.addPoint(P(1, 1));    // 2
+  s.addPoint(P(2, 2));    // 3
+  s.undo();               // 4
+  assert.strictEqual(calls, 4);
+});
+
+test('undo istorija je ograničena na 50 stanja', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  for (let i = 0; i < 60; i++) s.addPoint(P(i, i));
+  let undos = 0;
+  while (s.undo()) undos++;
+  assert.ok(undos <= 50, `undo je vratio ${undos} stanja, mora biti ≤ 50`);
+});

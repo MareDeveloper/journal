@@ -26,6 +26,7 @@
  */
 
 import type { SimTrade } from './trade-simulator';
+import type { Drawing } from './drawing-model';
 
 /** Prefiks za sve ključeve — da ne kolidira sa drugim app podacima. */
 const KEY_PREFIX = 'journal.backtest.session.';
@@ -44,6 +45,8 @@ export interface StoredSession {
   formTakeProfit: number | null;
   /** Svi trejdovi (otvoreni je onaj sa outcome === null). */
   trades: SimTrade[];
+  /** Crteži na chartu (zone, trendovi, trouglovi, nivoi). Opciono za stare zapise. */
+  drawings?: Drawing[];
   /** UNIX ms — za sortiranje liste. */
   savedAt: number;
 }

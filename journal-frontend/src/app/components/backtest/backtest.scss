@@ -158,6 +158,87 @@
   min-width: 0;
 }
 
+/* ---------- Drawing toolbar ---------- */
+.draw-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 4px 4px 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid rgba(154, 164, 178, 0.15);
+}
+
+.tool-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+
+  &.tool-actions {
+    margin-left: auto;
+  }
+}
+
+.tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(154, 164, 178, 0.25);
+  background: rgba(154, 164, 178, 0.07);
+  color: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.12s ease;
+
+  &:hover:not(:disabled) { background: rgba(154, 164, 178, 0.16); }
+  &:disabled { opacity: 0.4; cursor: not-allowed; }
+
+  &.active {
+    background: rgba(74, 158, 255, 0.2);
+    border-color: #4a9eff;
+    color: #4a9eff;
+  }
+}
+
+.color-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease;
+
+  &:hover { transform: scale(1.15); }
+  &.active {
+    border-color: #fff;
+    box-shadow: 0 0 0 2px rgba(74, 158, 255, 0.6);
+  }
+}
+
+.draw-count {
+  font-size: 0.72rem;
+  color: var(--text-muted, #9aa4b2);
+  margin-left: 4px;
+}
+
+.tool-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.74rem;
+  color: #4a9eff;
+}
+
+/* ---------- Chart + overlay ---------- */
+.chart-wrap {
+  position: relative;
+  width: 100%;
+}
+
 .chart-host {
   width: 100%;
   height: 560px;
@@ -166,6 +247,23 @@
 
   @media (max-width: 768px) {
     height: 380px;
+  }
+}
+
+/*
+ * Overlay za crtanje.
+ * `pointer-events: none` po defaultu — inače bi canvas blokirao pan/zoom charta.
+ * Klikove prima SAMO kad je alat aktivan (`.drawing-active`).
+ */
+.drawing-canvas {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+
+  &.drawing-active {
+    pointer-events: auto;
+    cursor: crosshair;
   }
 }
 

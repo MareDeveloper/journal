@@ -1,5 +1,6 @@
 import {
   Component, OnInit, OnDestroy, ElementRef, ViewChild, ChangeDetectorRef, AfterViewInit,
+  HostListener,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
@@ -12,6 +13,9 @@ import { ReplayEngine, ReplaySpeed, ReplayState, REPLAY_SPEEDS } from './replay-
 import { TradeSimulator, SimTrade, TradeDirection, validateLevels } from './trade-simulator';
 import { computeStats, TradeStats, sessionLabel, SessionId, SESSION_WINDOWS } from './trade-stats';
 import { BacktestStorage, StoredSession, createMemoryStorage } from './backtest-storage';
+import { DrawingStore, Tool, DEFAULT_DRAWING_COLOR } from './drawing-store';
+import { DrawingLayer } from './drawing-layer';
+import { Drawing } from './drawing-model';
 
 // lightweight-charts v5: boje kroz `options`, serije kroz `addSeries(CandlestickSeries, ...)`.
 import {
@@ -30,6 +34,7 @@ import {
 })
 export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   @ViewChild('chartHost', { static: false }) chartHost?: ElementRef<HTMLDivElement>;
+  @ViewChild('drawingCanvas', { static: false }) drawingCanvas?: ElementRef<HTMLCanvasElement>;
 
   // --- UI state ---
   pairs: string[] = [];
@@ -80,6 +85,25 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   private storage = new BacktestStorage(
     typeof localStorage !== 'undefined' ? localStorage : createMemoryStorage(),
   );
+
+  // --- Drawings (Faza 2) ---
+  /** Aktivni alat (za UI highlight). */
+  activeTool: Tool = 'none';
+  /** Broj crteža (za UI). */
+  drawingCount = 0;
+  canUndoDrawing = false;
+  /** Izabrana boja novih crteža. */
+  drawingColor = DEFAULT_DRAWING_COLOR;
+  readonly drawingTools: Array<{ id: Tool; label: string; icon: string; title: string }> = [
+    { id: 'zone', label: 'Zone', icon: 'fa-vector-square', title: 'Zone (2 clicks) — drag between two prices' },
+    { id: 'trend', label: 'Trend', icon: 'fa-slash', title: 'Trend line (2 clicks)' },
+    { id: 'triangle', label: 'Triangle', icon: 'fa-play', title: 'Triangle (3 clicks)' },
+    { id: 'hline', label: 'Level', icon: 'fa-minus', title: 'Horizontal level (1 click)' },
+  ];
+  readonly drawingColors = ['#4a9eff', '#26a69a', '#ef5350', '#f5a623', '#9aa4b2'];
+
+  private drawings = new DrawingStore();
+  private drawingLayer?: DrawingLayer;
 
   // --- internals ---
   private engine = new ReplayEngine();
@@ -162,7 +186,138 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   ngAfterViewInit(): void {
     this.viewReady = true;
     this.initChart();
+    this.initDrawingLayer();
     if (this.candles.length > 0) this.render();
+  }
+
+  /**
+   * Inicijalizuj canvas overlay za crtanje.
+   *
+   * Canvas leži IZNAD charta; `subscribeVisibleLogicalRangeChange` osvežava crteže
+   * pri svakom pan/zoom-u, jer se ekranske koordinate menjaju a domenske ne.
+   */
+  private initDrawingLayer(): void {
+    const canvas = this.drawingCanvas?.nativeElement;
+    const host = this.chartHost?.nativeElement;
+    if (!canvas || !host || !this.chart || !this.series) return;
+
+    this.drawingLayer = new DrawingLayer(canvas);
+    this.drawingLayer.resize(host.clientWidth, host.clientHeight);
+
+    this.drawings.onChange = () => this.syncDrawingState();
+
+    // Svaki pan/zoom mora da re-renderuje overlay (koordinate se menjaju).
+    this.chart.timeScale().subscribeVisibleLogicalRangeChange(() => this.renderDrawings());
+
+    this.syncDrawingState();
+  }
+
+  /** Osveži UI stanje crtanja + overlay. */
+  private syncDrawingState(): void {
+    this.activeTool = this.drawings.getTool();
+    this.drawingCount = this.drawings.getDrawings().length;
+    this.canUndoDrawing = this.drawings.canUndo();
+    this.renderDrawings();
+    this.cdr.detectChanges();
+  }
+
+  /** Nacrtaj crteže na overlay canvas. */
+  private renderDrawings(): void {
+    if (!this.drawingLayer || !this.chart || !this.series) return;
+    this.drawingLayer.render(this.drawings.getDrawings(), {
+      chart: this.chart,
+      series: this.series,
+      pending: this.drawings.getPending(),
+      previewColor: this.drawingColor,
+    });
+  }
+
+  // ============================================================
+  // DRAWING TOOLS (Faza 2)
+  // ============================================================
+  /** Aktiviraj/deaktiviraj alat (klik na već aktivan alat ga gasi). */
+  selectTool(tool: Tool): void {
+    if (this.activeTool === tool) {
+      this.drawings.deactivateTool();
+    } else {
+      this.drawings.setTool(tool);
+    }
+    this.syncDrawingState();
+  }
+
+  /** Promeni boju budućih crteža. */
+  setDrawingColor(color: string): void {
+    this.drawingColor = color;
+    this.drawings.setStyle({ color });
+    this.cdr.detectChanges();
+  }
+
+  /** Undo poslednje crtačke akcije. */
+  undoDrawing(): void {
+    this.drawings.undo();
+    this.syncDrawingState();
+  }
+
+  /** Obriši sve crteže (undo-abilno). */
+  clearDrawings(): void {
+    this.drawings.clear();
+    this.syncDrawingState();
+  }
+
+  /**
+   * Klik na chart — dodaje tačku aktivnog alata.
+   *
+   * `offsetX/offsetY` su relativni na canvas, što odgovara koordinatama charta jer
+   * overlay leži tačno preko njega.
+   */
+  onCanvasClick(ev: MouseEvent): void {
+    if (this.activeTool === 'none' || !this.chart || !this.series) return;
+    const anchor = DrawingLayer.screenToAnchor(this.chart, this.series, ev.offsetX, ev.offsetY);
+    if (!anchor) return;
+    this.drawings.addPoint(anchor);
+    this.syncDrawingState();
+  }
+
+  /** Desni klik prekida nedovršen crtež. */
+  onCanvasContextMenu(ev: MouseEvent): void {
+    if (this.activeTool === 'none') return;
+    ev.preventDefault();
+    this.drawings.cancelPending();
+    this.syncDrawingState();
+  }
+
+  /**
+   * Prečice dok je stranica aktivna:
+   *   Esc   — otkaži nedovršen crtež, pa deaktiviraj alat
+   *   Ctrl+Z — undo crtanja
+   *
+   * Ne krademo prečice kada korisnik kuca u input (npr. SL/TP ili naziv sesije).
+   */
+  @HostListener('document:keydown', ['$event'])
+  onKeyDown(ev: KeyboardEvent): void {
+    const target = ev.target as HTMLElement | null;
+    const typing = !!target && (
+      target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable
+    );
+    if (typing) return;
+
+    if (ev.key === 'Escape') {
+      if (this.drawings.getPending().length > 0) {
+        this.drawings.cancelPending();
+      } else if (this.activeTool !== 'none') {
+        this.drawings.deactivateTool();
+      } else {
+        return;
+      }
+      this.syncDrawingState();
+      return;
+    }
+
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+      if (!this.canUndoDrawing) return;
+      ev.preventDefault();
+      this.undoDrawing();
+    }
   }
 
   /**
@@ -257,6 +412,8 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
 
     this.resizeObserver = new ResizeObserver(() => {
       this.chart?.applyOptions({ width: host.clientWidth, height: host.clientHeight });
+      this.drawingLayer?.resize(host.clientWidth, host.clientHeight);
+      this.renderDrawings();
     });
     this.resizeObserver.observe(host);
   }
@@ -274,6 +431,8 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.markersApi?.setMarkers(this.buildMarkers(visible));
     this.chart?.timeScale().scrollToRealTime();
     this.currentCandle = visible.length ? visible[visible.length - 1] : null;
+    // Crteži se crtaju POSLE sveća — overlay je iznad charta i menja se sa opsegom.
+    this.renderDrawings();
   }
 
   /**
@@ -598,6 +757,8 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
       formStopLoss: this.formStopLoss,
       formTakeProfit: this.formTakeProfit,
       trades,
+      // Crteži su deo korisnikovog rada — čuvaju se uz trejdove.
+      drawings: this.drawings.getDrawings(),
     });
 
     if (ok) {
@@ -622,14 +783,16 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.loadedSessionId = session.id;
 
     const restoreState = () => {
-      // Replay na sačuvanu poziciju, pa trejdovi.
+      // Replay na sačuvanu poziciju, pa trejdovi i crteži.
       this.engine.seek(session.cursor);
       this.simulator.restore(session.trades);
+      this.drawings.replaceAll(session.drawings || []);
       this.formStopLoss = session.formStopLoss;
       this.formTakeProfit = session.formTakeProfit;
       this.sessionName = session.name;
       this.render();
       this.syncTradeState();
+      this.syncDrawingState();
       this.storageMessage = `Loaded "${session.name}".`;
       this.cdr.detectChanges();
     };

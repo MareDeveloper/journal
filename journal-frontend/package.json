@@ -8,7 +8,7 @@
     "watch": "ng build --watch --configuration development",
     "prod:build": "ng build --configuration production",
     "test": "ng test",
-    "test:replay": "tsc src/app/components/backtest/replay-engine.ts src/app/components/backtest/trade-simulator.ts src/app/components/backtest/trade-stats.ts src/app/components/backtest/backtest-storage.ts --outDir /tmp/replaybuild --target ES2022 --module commonjs --skipLibCheck && node --test test/replay-engine.test.js test/trade-simulator.test.js test/backtest-storage.test.js"
+    "test:replay": "tsc src/app/components/backtest/replay-engine.ts src/app/components/backtest/trade-simulator.ts src/app/components/backtest/trade-stats.ts src/app/components/backtest/backtest-storage.ts src/app/components/backtest/drawing-model.ts src/app/components/backtest/drawing-store.ts --outDir /tmp/replaybuild --target ES2022 --module commonjs --skipLibCheck && node --test test/replay-engine.test.js test/trade-simulator.test.js test/backtest-storage.test.js test/drawing-store.test.js"
   },
   "prettier": {
     "printWidth": 100,

@@ -58,7 +58,58 @@
   <!-- Chart + side panel -->
   <div class="workspace">
     <div class="card chart-card">
-      <div class="chart-host" #chartHost></div>
+      <!-- DRAWING TOOLBAR (Faza 2) -->
+      <div class="draw-toolbar">
+        <div class="tool-group">
+          <button
+            *ngFor="let t of drawingTools"
+            class="tool-btn"
+            [class.active]="activeTool === t.id"
+            (click)="selectTool(t.id)"
+            [title]="t.title">
+            <i class="fa-solid" [ngClass]="t.icon"></i>
+            <span>{{ t.label }}</span>
+          </button>
+        </div>
+
+        <div class="tool-group">
+          <button
+            *ngFor="let c of drawingColors"
+            class="color-dot"
+            [class.active]="drawingColor === c"
+            [style.background]="c"
+            (click)="setDrawingColor(c)"
+            [title]="'Draw in ' + c">
+          </button>
+        </div>
+
+        <div class="tool-group tool-actions">
+          <button class="tool-btn" (click)="undoDrawing()" [disabled]="!canUndoDrawing" title="Undo (Ctrl+Z)">
+            <i class="fa-solid fa-rotate-left"></i>
+          </button>
+          <button class="tool-btn" (click)="clearDrawings()" [disabled]="drawingCount === 0" title="Clear all drawings">
+            <i class="fa-solid fa-trash-can"></i>
+          </button>
+          <span class="draw-count" *ngIf="drawingCount > 0">{{ drawingCount }} drawing{{ drawingCount === 1 ? '' : 's' }}</span>
+        </div>
+
+        <span class="tool-hint" *ngIf="activeTool !== 'none'">
+          <i class="fa-solid fa-hand-pointer"></i>
+          Click the chart to place points · right-click to cancel
+        </span>
+      </div>
+
+      <div class="chart-wrap">
+        <div class="chart-host" #chartHost></div>
+        <!-- Overlay za crtanje — leži IZNAD charta; prima klikove samo kad je alat aktivan -->
+        <canvas
+          #drawingCanvas
+          class="drawing-canvas"
+          [class.drawing-active]="activeTool !== 'none'"
+          (click)="onCanvasClick($event)"
+          (contextmenu)="onCanvasContextMenu($event)">
+        </canvas>
+      </div>
 
       <!-- Replay bar -->
       <div class="replay-bar">
