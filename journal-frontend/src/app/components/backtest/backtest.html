@@ -1,0 +1,124 @@
+<navbar title="Backtest Replay"></navbar>
+
+<div class="backtest-page">
+  <!-- Header -->
+  <div class="page-header">
+    <div>
+      <h1>Backtest Replay</h1>
+      <p class="page-subtitle">
+        Step through historical candles, then play them forward at your own speed.
+        Simulation and statistics arrive in the next step — for now this is the replay engine.
+      </p>
+    </div>
+    <div class="header-badges">
+      <span class="badge"><i class="fa-solid fa-clock-rotate-left"></i> 15m default (day trading)</span>
+      <span class="badge badge-muted" *ngIf="maxDays > 0">
+        <i class="fa-solid fa-database"></i> {{ selectedTimeframe }} · up to {{ maxDays }}d
+      </span>
+    </div>
+  </div>
+
+  <!-- Controls -->
+  <div class="card controls-card">
+    <div class="control">
+      <label for="bt-pair">Instrument</label>
+      <select id="bt-pair" [(ngModel)]="selectedPair" [disabled]="loading">
+        <option *ngFor="let p of pairs" [value]="p">{{ p }}</option>
+        <option *ngIf="pairs.length === 0" value="" disabled>No instruments available</option>
+      </select>
+    </div>
+
+    <div class="control">
+      <label for="bt-tf">Timeframe</label>
+      <select id="bt-tf" [(ngModel)]="selectedTimeframe" (ngModelChange)="onTimeframeChange()" [disabled]="loading">
+        <option *ngFor="let t of timeframes" [value]="t.timeframe">
+          {{ t.timeframe }} — up to {{ t.maxDays }}d (~{{ t.approxCandles }} candles)
+        </option>
+      </select>
+    </div>
+
+    <button class="btn btn-primary" (click)="loadCandles()" [disabled]="loading || !selectedPair">
+      <i class="fa-solid" [ngClass]="loading ? 'fa-spinner fa-spin' : 'fa-download'"></i>
+      {{ loading ? 'Loading…' : 'Load candles' }}
+    </button>
+  </div>
+
+  <!-- Status -->
+  <p class="status is-error" *ngIf="error"><i class="fa-solid fa-triangle-exclamation"></i> {{ error }}</p>
+  <p class="status is-info" *ngIf="message && !error"><i class="fa-solid fa-circle-info"></i> {{ message }}</p>
+
+  <!-- Chart + side panel -->
+  <div class="workspace">
+    <div class="card chart-card">
+      <div class="chart-host" #chartHost></div>
+
+      <!-- Replay bar -->
+      <div class="replay-bar">
+        <div class="replay-buttons">
+          <button class="icon-btn" (click)="resetReplay()" [disabled]="totalCandles === 0" title="Restart">
+            <i class="fa-solid fa-rotate-left"></i>
+          </button>
+          <button class="icon-btn" (click)="stepBack()" [disabled]="totalCandles === 0 || replay.cursor <= 0" title="Step back">
+            <i class="fa-solid fa-backward-step"></i>
+          </button>
+          <button class="icon-btn play-btn" (click)="togglePlay()" [disabled]="totalCandles === 0" [title]="replay.playing ? 'Pause' : 'Play'">
+            <i class="fa-solid" [ngClass]="replay.playing ? 'fa-pause' : 'fa-play'"></i>
+          </button>
+          <button class="icon-btn" (click)="step()" [disabled]="totalCandles === 0" title="Step forward">
+            <i class="fa-solid fa-forward-step"></i>
+          </button>
+        </div>
+
+        <div class="speed-group">
+          <span class="speed-label">Speed</span>
+          <button
+            *ngFor="let s of speeds"
+            class="speed-btn"
+            [class.active]="replay.speed === s"
+            (click)="setSpeed(s)"
+            [disabled]="totalCandles === 0">
+            {{ s }}×
+          </button>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-track">
+            <div class="progress-fill" [style.width.%]="progressPct"></div>
+          </div>
+          <span class="progress-label">{{ visibleLabel }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Info panel -->
+    <div class="card info-card">
+      <h3>Current candle</h3>
+      <ng-container *ngIf="currentCandle; else noCandle">
+        <div class="info-row"><span>Time</span><strong>{{ formatTime(currentCandle.time) }} UTC</strong></div>
+        <div class="info-row"><span>Open</span><strong>{{ formatPrice(currentCandle.open) }}</strong></div>
+        <div class="info-row"><span>High</span><strong class="up">{{ formatPrice(currentCandle.high) }}</strong></div>
+        <div class="info-row"><span>Low</span><strong class="down">{{ formatPrice(currentCandle.low) }}</strong></div>
+        <div class="info-row"><span>Close</span><strong>{{ formatPrice(currentCandle.close) }}</strong></div>
+      </ng-container>
+      <ng-template #noCandle>
+        <p class="empty">Load candles to begin.</p>
+      </ng-template>
+
+      <div class="info-divider"></div>
+
+      <h3>Session</h3>
+      <div class="info-row"><span>Instrument</span><strong>{{ selectedPair || '—' }}</strong></div>
+      <div class="info-row"><span>Timeframe</span><strong>{{ selectedTimeframe }}</strong></div>
+      <div class="info-row"><span>Revealed</span><strong>{{ visibleLabel }}</strong></div>
+      <div class="info-row">
+        <span>Source</span>
+        <strong>{{ servedFromCache ? 'Cache (0 API calls)' : 'Capital.com' }}</strong>
+      </div>
+
+      <p class="hint">
+        <i class="fa-solid fa-circle-info"></i>
+        Drawing zones and simulating trades come next. Replay speed is candles per second.
+      </p>
+    </div>
+  </div>
+</div>
