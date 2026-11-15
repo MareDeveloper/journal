@@ -341,44 +341,15 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   }
 
   // ================================================
-  // 2a. SPREAD FLOOR — SL nikad bliže od min × spread za taj stil
+  // 2a. SPREAD FLOOR — primenjuje ga SL WIDTH POLICY (2a-bis), na jednom mestu
   // ================================================
-  // Za scalping je ovo ključno: 1.5×ATR na 5m može biti isti red veličine kao spread,
-  // pa pozicija izlazi na prvi tick iako je smer bio tačan. Prag je izveden iz
-  // STYLE_PROFILES (minSlSpreadMult), pa važi za svaki instrument bez hardkodovanja —
-  // spread se dobija live iz Capital tick-a (bid/ask), ne iz konstante.
-  {
-    const profile = getStyleProfile(styleKey);
-    const spread = Number((input as any).spread);
-    if (Number.isFinite(spread) && spread > 0) {
-      const spreadFloor = spread * profile.minSlSpreadMult;
-      const dist = Math.abs(entryPrice - stopLoss);
-      if (dist > 0 && dist < spreadFloor) {
-        // Ako bi čak i sam spread-floor premašio stil-cap, setup je NETRADABLE za taj
-        // stil (stop bi morao biti bliži od spread-a). To nije "rastegnut" trejd —
-        // odbijamo ga jasnim razlogom umesto da ga gurnemo u SL-cap reject.
-        const capForFloor = input.maxStructuralSLDistance ?? atr * slCapMultiplier;
-        if (capForFloor > 0 && spreadFloor > capForFloor) {
-          return {
-            stopLoss: null,
-            takeProfit: null,
-            priceRisk: 0,
-            slDistance: spreadFloor,
-            slMethod: 'rejected',
-            tpMethod: 'risk_reward',
-            rejected: true,
-            rejectReason:
-              `Spread floor ${spreadFloor.toFixed(6)} (${profile.minSlSpreadMult}× spread ` +
-              `${spread.toFixed(6)}) exceeds the ${styleKey || 'default'} style cap ` +
-              `${capForFloor.toFixed(6)} — the stop cannot be placed outside the spread.`,
-          };
-        }
-        stopLoss = direction === 'BUY' ? entryPrice - spreadFloor : entryPrice + spreadFloor;
-        slFloorApplied = 'spread';
-        slFloorDetail = `${profile.minSlSpreadMult}× spread (${spreadFloor.toFixed(6)}) vs ${dist.toFixed(6)}`;
-      }
-    }
-  }
+  // RANIJE: isti `minSlSpreadMult × spread` floor se primenjivao DVA puta — ovde i
+  // u `resolveSlFloor` ispod — pa je jedan od njih mogao da tvrdo odbije trejd
+  // ("Spread floor X exceeds the <style> style cap") dok je drugi pokušavao da ga
+  // primeni. Dva pravila o istom broju = dve različite odluke za isti setup.
+  //
+  // SADA: `resolveSlFloor` je JEDINI izvor spread floor-a (i on ga clamp-uje na udeo
+  // stil-cap-a, pa nikad ne može da probije cap). Ovde nema više nikkav reject.
 
   // ================================================
   // 2a-bis. SL WIDTH POLICY — mali nalozi dobijaju širi stop
@@ -395,20 +366,23 @@ export function calculateSLTP(input: SLTPInput): SLTPResult {
   // Feasibility guard: floor nikad ne prelazi `riskAmount / minDealSize`, jer bi
   // širi stop spustio poziciju ispod brokerovog minimuma i trejd bi bio nemoguć.
   let slWidthPolicy: SlWidthResult | undefined;
-  if (input.accountBalance && input.accountBalance > 0) {
+  // Politika se izvršava UVEK (ne samo uz `accountBalance`): spread floor i brokerov
+  // minimum moraju da važe i na pozivima koji ne prosleđuju balans, inače stop
+  // može ostati uži od spread-a. `resolveSlFloor` sam preskače komponente bez podataka.
+  {
     const profile = getStyleProfile(styleKey);
-    // `spread` je opciono polje ulaza (`SLTPInput.spread`, live ask − bid). Ranije
-    // se čitalo kroz `(input as any)`, a nijedan pozivalac ga nije prosleđivao —
-    // pa je `minSlSpreadMult` floor (STYLE_PROFILES) bio praktično mrtav.
     const spread = Number(input.spread);
     slWidthPolicy = resolveSlFloor({
       atr,
-      accountBalance: input.accountBalance,
+      accountBalance: Number(input.accountBalance) || 0,
       riskAmount: input.riskAmount ?? 0,
       minDealSize: input.minDealSize,
       minStopDistance: input.minStopDistance,
       spread: Number.isFinite(spread) && spread > 0 ? spread : undefined,
       minSlSpreadMult: profile.minSlSpreadMult,
+      // Floor se clamp-uje na udeo stil-cap-a — nikad ne sme da ga probije.
+      maxSlDistance,
+      slFloorCapShare: profile.slFloorCapShare,
       smallAccountBoost: input.smallAccountSl !== false,
     });
 
@@ -778,30 +752,41 @@ function findNearestSupportAbove(
 export function roundToNicePrice(price: number, direction: 'up' | 'down'): number {
   const absPrice = Math.abs(price);
 
+  // ⚠️ KRITIČNO: granularnost mora biti reda TICK-a, ne reda cene.
+  //
+  // Ranije je prag bio po CENI (price < 1 → 4 decimale, < 100 → 2, < 1000 → 1,
+  // inače 0). Za EURUSD @1.0850 to znači zaokruživanje na 0.01 — pa je SL
+  // 1.08440 postajao 1.08000: stop se ŠIRIO sa 10 pips na 50 pips (+400%),
+  // rizik je tiho postajao 7× veći od planiranog, a sizing je već bio izračunat
+  // za uži stop. Isto za GBPUSD (+733%), a USDJPY/xAU su gubili 20-48%.
+  //
+  // Sada se granularnost izvodi iz same cene kao najmanja "razumna" jedinica:
+  //   - forex 5-decimalnih parova (1.08500) → 0.0001 (1 pip)
+  //   - JPY parovi (150.500)              → 0.01   (1 pip)
+  //   - zlato/indeksi/kripto (2650.0)     → 0.1 / 1 u zavisnosti od veličine
+  // Ključno: NIKAD ne zaokružujemo više od ~0.05% cene, jer bi to bio veći
+  // pomak od samog stopa.
   let decimals: number;
   let roundingBase: number;
 
-  if (absPrice < 1) {
-    decimals = 4;
-    roundingBase = 0.0001;
-  } else if (absPrice < 100) {
-    decimals = 2;
-    roundingBase = 0.01;
+  if (absPrice < 10) {
+    decimals = 5; roundingBase = 0.00001;   // forex sa 5 decimala
   } else if (absPrice < 1000) {
-    decimals = 1;
-    roundingBase = 0.1;
+    decimals = 2; roundingBase = 0.01;      // JPY parovi, srebro, niski indeksi
+  } else if (absPrice < 100000) {
+    decimals = 1; roundingBase = 0.1;       // zlato, indeksi, ETH
   } else {
-    decimals = 0;
-    roundingBase = 1;
+    decimals = 0; roundingBase = 1;         // BTC i sl.
   }
 
-  if (direction === 'up') {
-    // Zaokruži na više (ceil)
-    return Math.ceil(price / roundingBase) * roundingBase;
-  } else {
-    // Zaokruži na niže (floor)
-    return Math.floor(price / roundingBase) * roundingBase;
-  }
+  // SAFETY: zaokruživanje ne sme da pomeri cenu više od 0.05% — ako bi pomerao,
+  // vrati original (nema smisla "ulepšavati" nivo po ceni većeg rizika).
+  const maxShift = absPrice * 0.0005;
+  const raw = direction === 'up'
+    ? Math.ceil(price / roundingBase) * roundingBase
+    : Math.floor(price / roundingBase) * roundingBase;
+  if (Math.abs(raw - price) > maxShift) return Number(price.toFixed(decimals > 5 ? 5 : decimals + 1));
+  return Number(raw.toFixed(decimals));
 }
 
 /**

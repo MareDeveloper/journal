@@ -43,6 +43,27 @@ export interface StyleProfile {
   /** Maksimalna SL distanca u × ATR(14) timeframe-a. */
   slCapAtr: number;
   /**
+   * Deo `slCapAtr`-a koji FLOOR sme da zauzme (0-1). Default 1.0 = staro ponašanje.
+   *
+   * ZAŠTO POSTOJI (kolizija floor vs cap)
+   * -------------------------------------
+   * `sl-tp-calculator` gradi stop kao:
+   *
+   *     slFloor = max(1.5×ATR, minSlSpreadMult×spread, brokerMin, smallAccountFloor)
+   *     cap     = slCapAtr × ATR
+   *     if (slFloor > cap) => REJECT "SL too far for <style> style"
+   *
+   * Floor i cap su bila ISTA brojka (1.5×ATR), pa je svaki floor iznad ATR-a —
+   * širi spread, brokerov minimum — probijao cap i odbijao trejd koji je potpuno
+   * validan. Na instrumentima sa nepovoljnim spread/ATR odnosom (silver, ETH)
+   * to je odbijalo SVE scalping ulaze.
+   *
+   * Vrednost < 1 garantuje da floor ostavlja cap-u prostor da ga prihvati: floor
+   * se pre clamp-uje na `slCapAtr × ATR × slFloorCapShare`, pa reject može da
+   * padne samo kada struktura realno premašuje stil-okvir (što je i svrha cap-a).
+   */
+  slFloorCapShare: number;
+  /**
    * Minimalna SL distanca u × trenutni spread. Sprečava da scalp sa tesnim stopom
    * ima spread veći od dela rizika (i da ga izbaci na prvi tick).
    */
@@ -163,13 +184,19 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
    * Range NIJE neprijatelj (radi se na mikrostrukturi), ali ilikvidne sesije jesu.
    */
   scalping: {
-    slCapAtr: 1.5,
+    slCapAtr: 2.0,               // 1.5 je bilo ISTO kao ATR floor → floor je uvek
+                                 // dodirivao cap i odbijao validne trejdove (silver/ETH).
+                                 // 2.0 daje floor-u prostor da ostane ispod cap-a.
+    slFloorCapShare: 0.85,       // floor nikad ne sme da zauzme više od 85% cap-a
     minSlSpreadMult: 3,          // stop bar 3× spread, inače ga spread „šeta"
     maxCostR: 0.25,              // spread+komisija < 25% R
     zoneLookback: 30,
     llmCandles: 60,
     baseRR: 1.4,
-    enforceTargetRR: true,
+    // `false`: 5m realno daje ~1.2-1.4 R. Sa `true` je node odbijao svaki setup
+    // između 1.0 i 1.4 (`rr_below_target`), a engine je DIZAO RR na strategijin
+    // target (npr. 2.0) — TP bi odleteo predaleko za scalp i nikad se ne bi dosegao.
+    enforceTargetRR: false,
     cooldownCandles: 0.8,        // 5m → provera na ~4 min
     avoidRangingMarket: false,   // skalping radi U range-u
     requireConfirmationCandle: false,
@@ -196,6 +223,7 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
    */
   day_trading: {
     slCapAtr: 2.5,
+    slFloorCapShare: 0.85,
     minSlSpreadMult: 2,
     maxCostR: 0.15,
     zoneLookback: 50,
@@ -227,6 +255,7 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
    */
   s_and_r: {
     slCapAtr: 2.5,
+    slFloorCapShare: 0.85,
     minSlSpreadMult: 2,
     maxCostR: 0.15,
     zoneLookback: 60,
@@ -256,6 +285,7 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
    */
   s_and_d: {
     slCapAtr: 2.5,
+    slFloorCapShare: 0.85,
     minSlSpreadMult: 2,
     maxCostR: 0.15,
     zoneLookback: 60,
@@ -285,6 +315,7 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
    */
   combined: {
     slCapAtr: 3.0,
+    slFloorCapShare: 0.85,
     minSlSpreadMult: 2,
     maxCostR: 0.15,
     zoneLookback: 100,
@@ -315,6 +346,7 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
    */
   swing: {
     slCapAtr: 4.0,
+    slFloorCapShare: 0.85,
     minSlSpreadMult: 1.5,        // spread je zanemarljiv na 4H/1D
     maxCostR: 0.08,              // 8% R je već mnogo za swing
     zoneLookback: 150,

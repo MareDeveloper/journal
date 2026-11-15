@@ -39,6 +39,36 @@ import { recordEngineLog, recordReasoning } from './engine-log-store';
 // INTERFEJSI
 // ================================================
 
+/**
+ * KOJI je stage odbio setup — dijagnostika za UI i za "zašto nema trejdova".
+ *
+ * Ranije su sva odbijanja posle LLM-a izgledala isto u logu ("skipped"/"rejected"),
+ * pa se nije moglo razlikovati da li je pao confidence prag, SL cap, naučena
+ * memorija gubitka, korisničko pravilo ili dnevni limit. Svaki od njih ima
+ * DRUGAČIJU popravku — bez ovog polja dijagnostika je bila nagađanje.
+ */
+export type AutoRejectStage =
+  /** Node hard filter (SL cap, RR, trend, confirmation, ranging) — pre LLM-a. */
+  | 'node_setup_invalid'
+  /** LLM je ocenio setup kao nevalidan. */
+  | 'llm_setup_invalid'
+  /** Ispod korisnikovog `minConfidence` praga. */
+  | 'confidence_below_min'
+  /** High-impact news blokada. */
+  | 'news_guard'
+  /** Identičan setup je već izgubljen (learning). */
+  | 'lost_setup_memory'
+  /** Korisničko pravilo tipa "block". */
+  | 'user_rule'
+  /** Dnevni limit broja trejdova. */
+  | 'daily_limit'
+  /** SL/TP ne pristaje stilu (SL cap / timeframu). */
+  | 'sl_not_within_style'
+  /** Sizing nemoguć (minDealSize vs rizik). */
+  | 'sizing_infeasible'
+  /** Sesijski gate (stil ili korisnikov izbor). */
+  | 'session_gated';
+
 export interface AutoTradeConfig {
   userId: number;
   strategyId: string;
@@ -1239,6 +1269,7 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         userId: config.userId,
         phase: 'phase3',
         status: 'llm_rejected',
+        rejectStage: 'node_setup_invalid',
         rejectCategory: nodeFunnel.rejectCategory,
         rejectSource: 'node',
         direction: matchedZone.direction,
@@ -1327,6 +1358,12 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         userId: config.userId,
         phase: 'phase3',
         status: 'llm_rejected',
+        // Dijagnostika: KOJI je stage odbio (vidi `AutoRejectStage`). Bez ovoga
+        // "odbijeno" u UI-ju ne razlikuje LLM od confidence gate-a, loss-memory,
+        // korisničkog pravila, SL cap-a ili daily limita.
+        rejectStage: llmCalled ? 'llm_setup_invalid' : 'node_setup_invalid',
+        rejectSource: 'llm',
+        rejectCategory: 'llm_rejected',
         pair: config.pair,
         timeframe: config.timeframe,
         message: `[Auto] AI rejected ${config.pair}: ${llmResult.reasoning}${llmCalled ? '' : ' (node)'}`,
@@ -1380,10 +1417,14 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         userId: config.userId,
         phase: 'phase3',
         status: 'confidence_below_min',
+        rejectStage: 'confidence_below_min',
+        rejectSource: 'confidence',
+        rejectCategory: 'confidence_below_min',
         pair: config.pair,
         timeframe: config.timeframe,
         direction: matchedZone.direction,
         confidence: confidenceVerdict.confidence ?? undefined,
+        minConfidence: confidenceVerdict.minConfidence,
         strategyName: config.strategyName,
         message:
           `[Auto] 🔒 Skipped ${config.pair}: ${confidenceVerdict.reason}`,
@@ -1432,6 +1473,9 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
         userId: config.userId,
         phase: 'phase3',
         status: 'news_blocked',
+        rejectStage: 'news_guard',
+        rejectSource: 'news',
+        rejectCategory: 'news_guard',
         pair: config.pair,
         timeframe: config.timeframe,
         message: `[Auto] 🗞️ Blocked: ${newsReason}`,
@@ -1482,6 +1526,9 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
           userId: config.userId,
           phase: 'phase3',
           status: 'loss_history_blocked',
+          rejectStage: 'lost_setup_memory',
+          rejectSource: 'learning',
+          rejectCategory: 'lost_setup_memory',
           pair: config.pair,
           timeframe: config.timeframe,
           message: `[Auto] 🛑 ${reason}`,
@@ -1556,6 +1603,9 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
             userId: config.userId,
             phase: 'phase3',
             status: 'user_rule_blocked',
+            rejectStage: 'user_rule',
+            rejectSource: 'user_rule',
+            rejectCategory: 'user_rule',
             pair: config.pair,
             timeframe: config.timeframe,
             message: `[Auto] 🚫 ${reason}`,
@@ -1639,6 +1689,26 @@ ${config.pair} ${matchedZone.direction}: ${nodeFunnel.reason}`,
           `[AutoTrader] ⏭️ SKIPPING trade execution for ${config.pair}: ` +
           `daily limit reached (${todayTradesUser}/${config.maxDailyTrades}) across all pairs`
         );
+        // VIDLJIVO odbijanje: ranije je ovo bio tihi `return`, pa je UI izgledao
+        // kao da engine ne radi ništa iako je setup prošao sve filtere.
+        this.emitSocketEvent('price-engine:log', {
+          userId: config.userId,
+          phase: 'phase4',
+          status: 'daily_limit_reached',
+          rejectStage: 'daily_limit',
+          rejectSource: 'limit',
+          rejectCategory: 'daily_limit',
+          pair: config.pair,
+          timeframe: config.timeframe,
+          direction: llmResult.direction,
+          confidence: llmResult.confidence,
+          tradesToday: todayTradesUser,
+          maxDailyTrades: config.maxDailyTrades,
+          message:
+            `[Auto] ⏭️ ${config.pair}: daily trade limit reached ` +
+            `(${todayTradesUser}/${config.maxDailyTrades}) — no entry today.`,
+          timestamp: Date.now(),
+        });
         return;
       }
     }
@@ -2500,16 +2570,34 @@ ${checklistStr}
     //
     // WIN-RATE MATEMATIKA: RR 1:2 → break-even 33.3%; RR 1:1.5 → 40%. Dinamički RR
     // je ranije mogao tiho pasti ispod strategijinog cilja (confidence < 50 je
-    // oduzimao 0.5), pa je trejd tražio VIŠI win rate od planiranog — tačno ono
-    // što daje "1 od 3 pozitivnih = nula". Sada cilj važi bez obzira na opt-in.
+    // oduzimao 0.5), pa je trejd tražio VIŠI win rate od planiranog.
+    //
+    // SCALPING IZUZETAK (popravljeno): floor je ranije važio BEZ obzira na
+    // `enforceTargetRR`, pa je scalping strategija sa RR 1:2 dobijala TP na 1:2
+    // iako 5m realno daje ~1.2-1.4 R. Takav TP se ne dosegne — trejd je izgledao
+    // kao ulaz, a bio je izgubljen na spread/time-stop. Zato floor važi SAMO kada
+    // ga strategija eksplicitno traži (`enforceTargetRR`) ili stil nije scalping.
+    const styleBaseRR = getStyleProfile(config.style).baseRR;
+    const isScalpStyle = normalizeStyle(config.style) === 'scalping';
     {
-      const minRR = config.riskRewardRatio && config.riskRewardRatio > 0 ? config.riskRewardRatio : 2.0;
+      const minRR = config.riskRewardRatio && config.riskRewardRatio > 0
+        ? config.riskRewardRatio
+        : styleBaseRR;
+      const floorApplies = config.enforceTargetRR === true || !isScalpStyle;
       if (rrMultiplier < minRR) {
-        this.strapi.log.info(
-          `[AutoTrader] 📐 RR raised to strategy target 1:${minRR.toFixed(2)} ` +
-          `(computed 1:${rrMultiplier.toFixed(2)}${config.enforceTargetRR ? '; enforce-target-RR ON' : '; hard floor'})`
-        );
-        rrMultiplier = minRR;
+        if (floorApplies) {
+          this.strapi.log.info(
+            `[AutoTrader] 📐 RR raised to strategy target 1:${minRR.toFixed(2)} ` +
+            `(computed 1:${rrMultiplier.toFixed(2)})`
+          );
+          rrMultiplier = minRR;
+        } else {
+          this.strapi.log.info(
+            `[AutoTrader] 📐 Keeping computed RR 1:${rrMultiplier.toFixed(2)} ` +
+            `(scalping: the 1:${minRR.toFixed(2)} target is aspirational, ` +
+            `a 5m TP that far is not reachable; enforce-target-RR is OFF)`
+          );
+        }
       }
       this.strapi.log.info(
         `[AutoTrader] 📊 Trade economics: ${describeRrEconomics(rrMultiplier)}`
@@ -2560,11 +2648,16 @@ ${checklistStr}
         userId: config.userId,
         phase: 'phase4',
         status: 'llm_rejected',
+        rejectStage: 'sl_not_within_style',
+        rejectSource: 'sltp',
+        rejectCategory: 'sl_out_of_bounds',
         pair: config.pair,
         timeframe: config.timeframe,
         direction: llmResult.direction,
         confidence: llmResult.confidence,
-        message: `🔴 Auto-Trader skipped: SL too far for ${config.style || 'default'} style — zone not within timeframe. Waiting for a better setup.`,
+        style: config.style,
+        rejectReason: sltpResult.rejectReason,
+        message: `🔴 Auto-Trader skipped: SL too far for ${config.style || 'default'} style — zone not within timeframe. Waiting for a better setup. (${sltpResult.rejectReason || 'no reason given'})`,
         timestamp: Date.now(),
       });
       return;

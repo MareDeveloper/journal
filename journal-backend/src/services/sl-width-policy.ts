@@ -96,6 +96,15 @@ export interface SlWidthInput {
   spread?: number;
   /** Iz STYLE_PROFILES; koristi se samo uz `spread`. */
   minSlSpreadMult?: number;
+  /**
+   * Maksimalna SL distanca koju stil dozvoljava (`slCapAtr × ATR`). Kada je
+   * prosleđena, floor se CLAMP-uje na `slFloorCapShare × maxSlDistance` — floor
+   * nikad ne sme da probije cap, jer bi to odbilo validan trejd samo zato što je
+   * spread širi od ATR-a (kolizija floor vs cap).
+   */
+  maxSlDistance?: number;
+  /** Deo `maxSlDistance`-a koji floor sme da zauzme (STYLE_PROFILES.slFloorCapShare). */
+  slFloorCapShare?: number;
   /** Per-user opt-out iz small-account proširenja. */
   smallAccountBoost?: boolean;
 }
@@ -148,6 +157,8 @@ export function resolveSlFloor(input: SlWidthInput): SlWidthResult {
     minStopDistance,
     spread,
     minSlSpreadMult,
+    maxSlDistance,
+    slFloorCapShare,
     smallAccountBoost = true,
   } = input;
 
@@ -220,13 +231,35 @@ export function resolveSlFloor(input: SlWidthInput): SlWidthResult {
   }
 
   const winner = candidates.reduce((a, b) => (b.distance > a.distance ? b : a));
-  const desiredFloor = winner.distance;
+  let desiredFloor = winner.distance;
+
+  // FLOOR vs CAP: floor nikad ne sme da probije stil-cap koji ga okružuje. Bez ovoga
+  // je širi spread / brokerov minimum pravio floor > cap i `sl-tp-calculator` je
+  // odbijao trejd ("SL too far") iako je setup validan — samo je spread bio širi od ATR-a.
+  let floorClampedByCap = false;
+  if (Number.isFinite(maxSlDistance) && (maxSlDistance as number) > 0) {
+    const share =
+      Number.isFinite(slFloorCapShare) && (slFloorCapShare as number) > 0
+        ? Math.min(1, slFloorCapShare as number)
+        : 1;
+    const maxFloor = (maxSlDistance as number) * share;
+    if (desiredFloor > maxFloor) {
+      desiredFloor = maxFloor;
+      floorClampedByCap = true;
+    }
+  }
 
   // --- Feasibility guard -----------------------------------------------------
   const limitedByDealSize = desiredFloor > maxFeasibleSL;
   const slFloor = limitedByDealSize ? maxFeasibleSL : desiredFloor;
 
   let detail = `SL floor ${slFloor.toFixed(6)} from ${winner.source} (${winner.note})`;
+  if (floorClampedByCap) {
+    detail +=
+      ` [clamped from ${winner.distance.toFixed(6)} by the style cap ` +
+      `${(maxSlDistance as number).toFixed(6)} × ${((slFloorCapShare as number) || 1).toFixed(2)} — ` +
+      `a floor wider than the cap would reject a valid trade]`;
+  }
   if (smallAccount) {
     detail +=
       ` — small account $${accountBalance.toFixed(2)} (< $${SMALL_ACCOUNT_THRESHOLD}): ` +

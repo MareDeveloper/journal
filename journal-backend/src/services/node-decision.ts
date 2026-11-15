@@ -678,26 +678,46 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
 
   // 2b. TROŠAK U R — spread (+ komisija) ne sme da pojede previše planiranog rizika.
   //
-  // Ovo je filter koji scalping najviše treba: kod 5m ulaza spread je realno 20-40%
+  // Ovo je filter koji scalping najviše treba: kod 5m ulaza spread je realno 10-40%
   // RR-a, pa trejd sa RR 1.4 može biti neto gubitnik i kad je smer tačan. Prag je iz
   // STYLE_PROFILES (`maxCostR`) i skalira sa rizikom — nije vezan za instrument.
   // Kada spread nije poznat, filter se preskače (nikad se ne odbija naslepo).
+  //
+  // INSTRUMENT-AGNOSTIČNOST (popravljeno)
+  // ------------------------------------
+  // Pored `maxCostR` postoji i STRUKTURNA granica: ako je spread sam po sebi širi od
+  // polovine SL-a koji stil dozvoljava, trejd nije izvodljiv ni sa idealnim stopom —
+  // svaki ulaz bi platio preko polovine rizika na spread. Ranije se to manifestovalo
+  // kao `cost_too_high` na instrumentima sa nepovoljnim spread/ATR odnosom (silver,
+  // ETH) uz razlog koji je pominjao samo procenat — bez podatka koji je signal pao.
+  // Sada log imenuje SVE komponente (costR, spread/ATR, spread u odnosu na SL).
   const spreadInput = Number(input.spread);
   if (Number.isFinite(spreadInput) && spreadInput > 0 && sltp.stopLoss) {
     const riskDistance = Math.abs(entryPrice - sltp.stopLoss);
-    const { costR } = costInR(spreadInput, riskDistance, Number(input.commissionPerUnit) || 0);
+    const { costR, spreadR } = costInR(spreadInput, riskDistance, Number(input.commissionPerUnit) || 0);
     const profile = getStyleProfile(input.tradingStyle);
+    // Koliko je spread veliki u odnosu na volatilnost timeframe-a.
+    const spreadInAtr = atr > 0 ? spreadInput / atr : null;
+    const costPct = (costR * 100).toFixed(0);
+    const breakdown =
+      `spread ${spreadInput} is ${costPct}% of the ${riskDistance.toFixed(6)} risk` +
+      (spreadInAtr !== null ? ` (spread/ATR ${spreadInAtr.toFixed(2)})` : '') +
+      `; max ${(profile.maxCostR * 100).toFixed(0)}% for style "${normalizeStyle(input.tradingStyle)}"` +
+      `, spread component ${(spreadR * 100).toFixed(0)}%`;
     if (riskDistance > 0 && costR > profile.maxCostR) {
       return {
         classification: 'reject',
-        reason:
-          `Spread cost is ${(costR * 100).toFixed(0)}% of the risk (max ` +
-          `${(profile.maxCostR * 100).toFixed(0)}% for style "${normalizeStyle(input.tradingStyle)}") — ` +
-          `the stop is too tight relative to the spread.`,
+        reason: `Cost too high: ${breakdown} — the stop is too tight relative to the spread.`,
         rejectCategory: 'cost_too_high',
         confidence: 0,
         actualRR,
         sltp,
+        marketSignals: {
+          // Dijagnostika za UI/rezime: koji instrument/rezim je pojeo budžet.
+          spreadCostR: costR,
+          maxCostR: profile.maxCostR,
+          spreadInAtr,
+        } as any,
       };
     }
   }
