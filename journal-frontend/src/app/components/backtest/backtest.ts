@@ -55,6 +55,29 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   private static readonly UP = '#26a69a';
   private static readonly DOWN = '#ef5350';
 
+  /**
+   * Fallback kada `/backtest/instruments` ili `/backtest/capabilities` padnu
+   * (npr. 403 zbog nedostajuće permisije, mrežna greška).
+   *
+   * Bez ovoga je UI bio prazan i NIJEDNA kontrola nije radila — korisnik nije
+   * mogao ni da vidi zašto. Sa fallback-om vidi listu i grešku, pa može da
+   * prijavi tačan uzrok.
+   */
+  private static readonly FALLBACK_PAIRS = [
+    'EUR/USD', 'GBP/USD', 'USD/JPY', 'XAU/USD', 'XAG/USD',
+    'US500', 'OIL', 'BTC/USD', 'ETH/USD',
+  ];
+  private static readonly FALLBACK_TIMEFRAMES: TimeframeCapability[] = [
+    { timeframe: '5m', resolution: 'MINUTE_5', maxDays: 2, approxCandles: 576 },
+    { timeframe: '15m', resolution: 'MINUTE_15', maxDays: 7, approxCandles: 672 },
+    { timeframe: '1H', resolution: 'HOUR', maxDays: 90, approxCandles: 2160 },
+    { timeframe: '4H', resolution: 'HOUR_4', maxDays: 90, approxCandles: 540 },
+    { timeframe: '1D', resolution: 'DAY', maxDays: 90, approxCandles: 90 },
+  ];
+
+  /** Sve dozvoljene timeframe vrednosti — backend ih validira isto. */
+  private allTimeframes: string[] = [];
+
   constructor(
     private backtest: BacktestService,
     private cdr: ChangeDetectorRef,
@@ -68,16 +91,32 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
       next: (r) => {
         this.pairs = r.pairs || [];
         this.selectedPair = this.selectedPair || this.pairs[0] || '';
+        this.cdr.detectChanges();
       },
-      error: (e) => (this.error = this.humanError(e)),
+      error: (e) => {
+        // Fallback: UI mora ostati upotrebljiv i ako /instruments padne.
+        this.pairs = Backtest.FALLBACK_PAIRS;
+        this.selectedPair = this.selectedPair || this.pairs[0];
+        this.error = this.humanError(e);
+        this.cdr.detectChanges();
+      },
     });
 
     this.backtest.getCapabilities().subscribe({
       next: (r) => {
-        this.timeframes = r.timeframes || [];
+        this.timeframes = r.timeframes?.length ? r.timeframes : Backtest.FALLBACK_TIMEFRAMES;
+        this.allTimeframes = this.timeframes.map((t) => t.timeframe);
         this.applyTimeframeLimit();
+        this.cdr.detectChanges();
       },
-      error: (e) => (this.error = this.humanError(e)),
+      error: (e) => {
+        // Isto: bez fallback-a bi timeframe dropdown bio prazan ("forbidden").
+        this.timeframes = Backtest.FALLBACK_TIMEFRAMES;
+        this.allTimeframes = this.timeframes.map((t) => t.timeframe);
+        this.applyTimeframeLimit();
+        if (!this.error) this.error = this.humanError(e);
+        this.cdr.detectChanges();
+      },
     });
   }
 
@@ -253,6 +292,14 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   // HELPERS
   // ============================================================
   private humanError(e: any): string {
+    const status = e?.status;
+    if (status === 403 || status === 401) {
+      return (
+        'Access denied (403). The backtest endpoints are not authorised for your role. ' +
+        'This is a server configuration issue — the routes must be granted in the ' +
+        'users-permissions role (index.ts bootstrap).'
+      );
+    }
     const msg = e?.error?.error?.message || e?.error?.message || e?.message || 'Unknown error';
     const code = e?.error?.error?.code || e?.error?.code;
     if (code === 'UNKNOWN_INSTRUMENT') return 'Unknown instrument. Pick one from the list.';

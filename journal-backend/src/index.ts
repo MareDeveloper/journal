@@ -381,6 +381,13 @@ export default {
         'api::user-settings.user-settings.toggleAutoTradeAccess',
         // Diagnostika: zašto auto-trade ne trguje za datog korisnika.
         'api::user-settings.user-settings.diagnoseAutoTrade',
+        // --- Backtest Replay ---------------------------------------------------
+        // Strapi NIKAD ne auto-grantuje nove endpointe; bez ovih redova rute
+        // vraćaju 403 i UI ostane prazan (nema instrumenata, timeframe "forbidden").
+        // Namerno dostupno SVAKOM registrovanom korisniku — nema owner/ACL provere.
+        'api::backtest.backtest.capabilities',
+        'api::backtest.backtest.instruments',
+        'api::backtest.backtest.candles',
       ];
 
       for (const action of permissionsToGrant) {

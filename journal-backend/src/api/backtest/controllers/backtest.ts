@@ -19,7 +19,10 @@ export default {
   /** Koliko dana po timeframe-u Capital dozvoljava — UI prikazuje ovaj limit. */
   async capabilities(ctx: any) {
     try {
-      return ctx.send(getCapabilities());
+      // Strapi ne obavija odgovor; frontend očekuje `{ data: ... }` (isti obrazac
+      // kao `trading-plan.stylePresets`). `ctx.send(payload)` bi vratio payload
+      // bez `data` omotača → klijent bi pročitao `undefined`.
+      return { data: getCapabilities() };
     } catch (err: any) {
       ctx.throw(500, err.message);
     }
@@ -33,11 +36,13 @@ export default {
       // Poznati parovi koje Capital može da razreši bez mrežnog poziva.
       const known = ['EUR/USD', 'GBP/USD', 'USD/JPY', 'XAU/USD', 'XAG/USD', 'US500', 'OIL', 'BTC/USD', 'ETH/USD'];
       const all = Array.from(new Set([...known, ...monitored.filter(Boolean)])).sort();
-      return ctx.send({
-        pairs: all,
-        timeframes: SUPPORTED_TIMEFRAMES,
-        defaultTimeframe: '15m',
-      });
+      return {
+        data: {
+          pairs: all,
+          timeframes: SUPPORTED_TIMEFRAMES,
+          defaultTimeframe: '15m',
+        },
+      };
     } catch (err: any) {
       ctx.throw(500, err.message);
     }
@@ -81,7 +86,7 @@ export default {
         timeframe,
         days: days as number | undefined,
       });
-      return ctx.send(result);
+      return { data: result };
     } catch (err: any) {
       if (err instanceof BacktestError) {
         return ctx.throw(err.status, { message: err.message, code: err.code });

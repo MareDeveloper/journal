@@ -144,3 +144,43 @@ test('BacktestError nosi status i kod (za jasan odgovor klijentu)', () => {
   assert.strictEqual(err.code, 'UNKNOWN_INSTRUMENT');
   assert.ok(err instanceof Error);
 });
+// ============================================================
+// G) PERMISIJE — Strapi ne auto-grantuje nove endpointe
+// ============================================================
+test('backtest akcije su grantovane u index.ts bootstrap-u', () => {
+  // Strapi NIKAD ne auto-grantuje nove endpointe: bez reda u `permissionsToGrant`
+  // ruta vraća 403 i UI ostane prazan ("no instruments", timeframe "forbidden").
+  // Ovaj test je nastao iz tog tačno incidenta.
+  const fs = require('fs');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.ts'), 'utf8');
+
+  const actionFor = (method) => `'api::backtest.backtest.${method}'`;
+  for (const method of ['capabilities', 'instruments', 'candles']) {
+    assert.ok(
+      src.includes(actionFor(method)),
+      `nedostaje grant za ${method} — ruta bi vratila 403`,
+    );
+  }
+
+  // Format akcije mora biti `api::<folder>.<controllerFile>.<method>` — kebab-case
+  // varijante plugin briše kao "dead" pri svakom bootu.
+  assert.doesNotMatch(src, /api::backtest\.backtest\.[a-z]+-[a-z]+/,
+    'kebab-case akcije se brišu pri bootu — koristi camelCase imena metoda');
+});
+
+test('kontroler vraća `{ data }` omotač (frontend čita r.data)', () => {
+  // `ctx.send(payload)` bi vratio payload BEZ `data` omotača → klijent bi pročitao
+  // `undefined` i UI bi ostao prazan iako je HTTP 200.
+  const fs = require('fs');
+  const src = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'controllers', 'backtest.ts'), 'utf8');
+  // Ukloni komentare pre provere — `ctx.send` se pominje u objašnjenju zašto ga
+  // NE koristimo, pa bi naivna provera lažno pala.
+  const code = src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(code, /ctx\.send\(/, 'kontroler ne sme koristiti ctx.send (nema data omotača)');
+  // Jedan `return {` po handleru koji uvodi `data:` (i jednolinijski i višelinijski).
+  const dataWraps = (code.match(/return \{\s*\n?\s*data:/g) || []).length;
+  assert.ok(dataWraps >= 3, `sva tri handlera moraju vraćati { data: ... }, nađeno ${dataWraps}`);
+});
