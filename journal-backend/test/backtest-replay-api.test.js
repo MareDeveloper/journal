@@ -184,3 +184,36 @@ test('kontroler vraća `{ data }` omotač (frontend čita r.data)', () => {
   const dataWraps = (code.match(/return \{\s*\n?\s*data:/g) || []).length;
   assert.ok(dataWraps >= 3, `sva tri handlera moraju vraćati { data: ... }, nađeno ${dataWraps}`);
 });
+
+test('kontroler koristi GLOBALNI `strapi`, ne `ctx.strapi`', () => {
+  // INCIDENT: `ctx.strapi` je `undefined` u ovoj Strapi verziji, pa je prosleđivanje
+  // u getCandles dovodilo do "Cannot read properties of undefined (reading 'db')"
+  // pri SVAKOM pozivu sa parametrima (load candles / promena timeframe-a).
+  const fs = require('fs');
+  const src = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'controllers', 'backtest.ts'), 'utf8');
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.doesNotMatch(code, /ctx\.strapi/, '`ctx.strapi` je undefined — koristi globalni `strapi`');
+  assert.match(code, /getCandles\(strapi,/, 'servis mora dobiti globalni strapi');
+});
+
+test('instruments koriste ISTI izvor kao Trading Settings (availablePairs)', () => {
+  // Ranije je lista bila hardkodovana (9 parova) i razišla se sa Settings-om.
+  // Sada `listInstruments` delegira na `ai-trader.availablePairs`.
+  const fs = require('fs');
+  const svc = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'services', 'backtest.ts'), 'utf8');
+  assert.match(svc, /availablePairs/, 'mora koristiti availablePairs (izvor Trading Settings)');
+  assert.match(svc, /ai-trader\/controllers\/ai-trader/, 'mora pozivati taj kontroler');
+
+  // Fallback mora postojati da dropdown nikad ne bude prazan.
+  const api = distApi('backtest.js');
+  assert.ok(typeof api.listInstruments === 'function');
+});
+
+test('fallback lista instrumenata nije prazna (nikad mrtav dropdown)', async () => {
+  const api = distApi('backtest.js');
+  const res = await api.listInstruments({ log: { warn() {} } }, {}, 'demo', { fallbackOnly: true });
+  assert.ok(res.pairs.length >= 4, `fallback mora imati parove, ima ${res.pairs.length}`);
+  assert.ok(res.instruments.every((i) => i.pair && i.epic), 'svaki fallback instrument mora imati pair+epic');
+});

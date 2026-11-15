@@ -118,6 +118,89 @@ export class BacktestError extends Error {
   }
 }
 
+export interface InstrumentInfo {
+  pair: string;
+  epic: string;
+  category: string;
+}
+
+/** Fallback kada Capital nije dostupan — isti parovi kao `ai-trader.DEFAULT_PAIRS`. */
+const FALLBACK_INSTRUMENTS: InstrumentInfo[] = [
+  { pair: 'EUR/USD', epic: 'EURUSD', category: 'forex' },
+  { pair: 'GBP/USD', epic: 'GBPUSD', category: 'forex' },
+  { pair: 'USD/JPY', epic: 'USDJPY', category: 'forex' },
+  { pair: 'XAU/USD', epic: 'GOLD', category: 'commodities' },
+];
+
+/**
+ * Instrumenti za replay — ISTI izvor kao Trading Settings.
+ *
+ * `ai-trader.availablePairs` je jedino mesto koje zna kako se Capital.com
+ * `GET /markets` prevodi u ticker oblik koji korisnik vidi ("BTC/USD", "XAU/USD"),
+ * uz filtriranje futures/wallet kripto varijanti. Replay mora da nudi ISTO, inače
+ * korisnik u backtestu vidi parove koje u Settings-u nema (ili obrnuto).
+ *
+ * Pozivamo kontroler direktno (ne preko HTTP-a) da ne dupliramo logiku i da
+ * izbegnemo dodatni round-trip. Kontroler već ima try/catch koji vraća default-e.
+ *
+ * @param fallbackOnly preskoči Capital poziv (koristi se u error putu kontrolera)
+ */
+export async function listInstruments(
+  strapi: any,
+  user: any,
+  environment: 'demo' | 'real',
+  opts: { fallbackOnly?: boolean } = {}
+): Promise<{ pairs: string[]; instruments: InstrumentInfo[] }> {
+  if (opts.fallbackOnly) {
+    return {
+      pairs: FALLBACK_INSTRUMENTS.map((i) => i.pair),
+      instruments: FALLBACK_INSTRUMENTS,
+    };
+  }
+
+  try {
+    const mod = await import('../../ai-trader/controllers/ai-trader.js');
+    const controller: any = mod.default;
+
+    // Minimalni ctx koji `availablePairs` očekuje: korisnik + query.
+    const ctx = {
+      state: { user },
+      query: { environment },
+      unauthorized: (msg: string) => { throw new BacktestError(msg, 401, 'UNAUTHORIZED'); },
+      throw: (status: number, msg: string) => { throw new BacktestError(msg, status); },
+    };
+
+    const response = await controller.availablePairs(ctx);
+    const raw = Array.isArray(response?.data) ? response.data : [];
+
+    const instruments: InstrumentInfo[] = raw
+      .map((p: any) => ({
+        pair: String(p?.name || '').trim(),
+        epic: String(p?.epic || '').trim(),
+        category: String(p?.category || 'other').toLowerCase(),
+      }))
+      .filter((p: InstrumentInfo) => p.pair && p.epic);
+
+    if (instruments.length === 0) {
+      return {
+        pairs: FALLBACK_INSTRUMENTS.map((i) => i.pair),
+        instruments: FALLBACK_INSTRUMENTS,
+      };
+    }
+
+    return {
+      pairs: Array.from(new Set(instruments.map((i) => i.pair))),
+      instruments,
+    };
+  } catch (err: any) {
+    strapi?.log?.warn?.(`[Backtest] availablePairs failed: ${err.message} — using defaults`);
+    return {
+      pairs: FALLBACK_INSTRUMENTS.map((i) => i.pair),
+      instruments: FALLBACK_INSTRUMENTS,
+    };
+  }
+}
+
 /** Remaining cooldown (ms) before this user may trigger another Capital fetch. */
 export function getCooldownMs(userId: number): number {
   const last = lastFetchAt.get(userId) || 0;

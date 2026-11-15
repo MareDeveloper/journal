@@ -56,8 +56,16 @@ export interface CapabilitiesResponse {
   timeframes: TimeframeCapability[];
 }
 
+export interface InstrumentInfo {
+  pair: string;
+  epic: string;
+  category: string;
+}
+
 export interface InstrumentsResponse {
   pairs: string[];
+  /** Isti izvor kao Trading Settings (`ai-trader.availablePairs`). */
+  instruments?: InstrumentInfo[];
   timeframes: string[];
   defaultTimeframe: string;
 }

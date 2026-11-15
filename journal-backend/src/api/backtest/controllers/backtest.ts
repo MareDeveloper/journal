@@ -12,6 +12,7 @@ import {
   normalizeTimeframe,
   SUPPORTED_TIMEFRAMES,
   BacktestError,
+  listInstruments,
 } from '../services/backtest';
 import { resolveTradingEnvironment } from '../../../services/trading-environment';
 
@@ -28,23 +29,42 @@ export default {
     }
   },
 
-  /** Lista instrumenata za replay (poznati parovi + korisnikovi monitored parovi). */
+  /**
+   * Instrumenti za replay — ISTI izvor kao Trading Settings.
+   *
+   * Ranije je ovde bila hardkodovana lista od 9 parova. To se razišlo sa onim što
+   * korisnik stvarno vidi u Settings-u (Capital.com `GET /markets`, filtriran i
+   * normalizovan u `ai-trader.availablePairs`). Sada pozivamo TU istu logiku, pa
+   * replay nudi tačno ono što korisnik može i da trguje.
+   *
+   * Ako Capital nije dostupan, `availablePairs` vraća svoje default-e — nikad
+   * praznu listu iz koje se ne može izabrati ništa.
+   */
   async instruments(ctx: any) {
     try {
       const user = ctx.state.user;
-      const monitored: string[] = Array.isArray(user?.ai_monitor_pairs) ? user.ai_monitor_pairs : [];
-      // Poznati parovi koje Capital može da razreši bez mrežnog poziva.
-      const known = ['EUR/USD', 'GBP/USD', 'USD/JPY', 'XAU/USD', 'XAG/USD', 'US500', 'OIL', 'BTC/USD', 'ETH/USD'];
-      const all = Array.from(new Set([...known, ...monitored.filter(Boolean)])).sort();
+      const environment = resolveTradingEnvironment(user);
+      const result = await listInstruments(strapi, user, environment);
       return {
         data: {
-          pairs: all,
+          pairs: result.pairs,
+          instruments: result.instruments,
           timeframes: SUPPORTED_TIMEFRAMES,
           defaultTimeframe: '15m',
         },
       };
     } catch (err: any) {
-      ctx.throw(500, err.message);
+      strapi?.log?.warn?.(`[Backtest] instruments failed: ${err.message}`);
+      // Degradiraj na default-e umesto praznog dropdown-a.
+      const fallback = await listInstruments(strapi, ctx.state.user, 'demo', { fallbackOnly: true });
+      return {
+        data: {
+          pairs: fallback.pairs,
+          instruments: fallback.instruments,
+          timeframes: SUPPORTED_TIMEFRAMES,
+          defaultTimeframe: '15m',
+        },
+      };
     }
   },
 
@@ -79,7 +99,10 @@ export default {
     const environment = resolveTradingEnvironment(user);
 
     try {
-      const result = await getCandles(ctx.strapi, {
+      // ⚠️ `strapi` je GLOBALNA instanca, ne `ctx.strapi` — `ctx.strapi` je
+      // `undefined` u ovoj Strapi verziji, pa je prosleđivanje dovodilo do
+      // "Cannot read properties of undefined (reading 'db')" pri svakom pozivu.
+      const result = await getCandles(strapi, {
         userId: user.id,
         environment,
         pair,
@@ -91,7 +114,7 @@ export default {
       if (err instanceof BacktestError) {
         return ctx.throw(err.status, { message: err.message, code: err.code });
       }
-      ctx.strapi?.log?.warn?.(`[Backtest] candles failed for ${pair}: ${err.message}`);
+      strapi?.log?.warn?.(`[Backtest] candles failed for ${pair}: ${err.message}`);
       return ctx.throw(500, `Could not load candles: ${err.message}`);
     }
   },

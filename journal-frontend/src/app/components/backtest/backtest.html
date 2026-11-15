@@ -23,7 +23,15 @@
     <div class="control">
       <label for="bt-pair">Instrument</label>
       <select id="bt-pair" [(ngModel)]="selectedPair" [disabled]="loading">
-        <option *ngFor="let p of pairs" [value]="p">{{ p }}</option>
+        <!-- Grupisano po kategoriji, isti izvor kao Trading Settings -->
+        <ng-container *ngIf="instrumentsByCategory.length > 0; else flatPairs">
+          <optgroup *ngFor="let g of instrumentsByCategory" [label]="g.label">
+            <option *ngFor="let i of g.items" [value]="i.pair">{{ i.pair }}</option>
+          </optgroup>
+        </ng-container>
+        <ng-template #flatPairs>
+          <option *ngFor="let p of pairs" [value]="p">{{ p }}</option>
+        </ng-template>
         <option *ngIf="pairs.length === 0" value="" disabled>No instruments available</option>
       </select>
     </div>

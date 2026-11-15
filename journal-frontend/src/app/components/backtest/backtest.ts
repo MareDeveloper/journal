@@ -5,7 +5,7 @@ import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { Navbar } from '../navbar/navbar';
 import {
-  BacktestService, CandleResponse, ReplayCandle, TimeframeCapability,
+  BacktestService, CandleResponse, ReplayCandle, TimeframeCapability, InstrumentInfo,
 } from '../../core/services/backtest.service';
 import { ReplayEngine, ReplaySpeed, ReplayState, REPLAY_SPEEDS } from './replay-engine';
 
@@ -27,6 +27,8 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
 
   // --- UI state ---
   pairs: string[] = [];
+  /** Grupisano po kategoriji — isti izvor i grupisanje kao Trading Settings. */
+  instrumentsByCategory: Array<{ category: string; label: string; items: InstrumentInfo[] }> = [];
   timeframes: TimeframeCapability[] = [];
   selectedPair = '';
   selectedTimeframe = '15m';
@@ -89,14 +91,12 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
 
     this.backtest.getInstruments().subscribe({
       next: (r) => {
-        this.pairs = r.pairs || [];
-        this.selectedPair = this.selectedPair || this.pairs[0] || '';
+        this.applyInstruments(r.instruments, r.pairs);
         this.cdr.detectChanges();
       },
       error: (e) => {
         // Fallback: UI mora ostati upotrebljiv i ako /instruments padne.
-        this.pairs = Backtest.FALLBACK_PAIRS;
-        this.selectedPair = this.selectedPair || this.pairs[0];
+        this.applyInstruments(undefined, Backtest.FALLBACK_PAIRS);
         this.error = this.humanError(e);
         this.cdr.detectChanges();
       },
@@ -124,6 +124,55 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.viewReady = true;
     this.initChart();
     if (this.candles.length > 0) this.render();
+  }
+
+  /**
+   * Popuni instrumente iz `availablePairs` (isti izvor kao Trading Settings) i
+   * grupiši ih po kategoriji — forex prvo, kao u Settings-u.
+   *
+   * `instruments` može biti `undefined` (fallback put), tada koristimo samo `pairs`.
+   */
+  private applyInstruments(instruments: InstrumentInfo[] | undefined, pairs: string[] | undefined): void {
+    const list = (instruments || []).filter((i) => i.pair && i.epic);
+    if (list.length > 0) {
+      // Redosled kategorija namerno isti kao `availablePairs` sort.
+      const order = ['forex', 'commodities', 'indices', 'shares', 'crypto', 'other'];
+      const byCat = new Map<string, InstrumentInfo[]>();
+      for (const i of list) {
+        const cat = (i.category || 'other').toLowerCase();
+        if (!byCat.has(cat)) byCat.set(cat, []);
+        byCat.get(cat)!.push(i);
+      }
+      this.instrumentsByCategory = Array.from(byCat.entries())
+        .sort((a, b) => {
+          const ai = order.indexOf(a[0]);
+          const bi = order.indexOf(b[0]);
+          return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+        })
+        .map(([category, items]) => ({
+          category,
+          label: category.charAt(0).toUpperCase() + category.slice(1),
+          items: items.sort((x, y) => x.pair.localeCompare(y.pair)),
+        }));
+      this.pairs = list.map((i) => i.pair);
+    } else {
+      this.pairs = pairs || [];
+      this.instrumentsByCategory = [];
+    }
+
+    if (!this.selectedPair || !this.pairs.includes(this.selectedPair)) {
+      // Prednost: parovi koje korisnik već prati (Trading Settings), pa prvi iz liste.
+      const monitored = this.monitoredPairs();
+      const preferred = monitored.find((p) => this.pairs.includes(p));
+      this.selectedPair = preferred || this.pairs[0] || '';
+    }
+  }
+
+  /** Korisnikovi monitored parovi — da replay otvori nešto što ga zanima. */
+  private monitoredPairs(): string[] {
+    const anyWin = window as any;
+    const fromStore = anyWin?.__journalMonitoredPairs;
+    return Array.isArray(fromStore) ? fromStore : [];
   }
 
   ngOnDestroy(): void {
