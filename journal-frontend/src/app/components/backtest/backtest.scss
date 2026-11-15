@@ -498,6 +498,112 @@
 .is-win, .up { color: #26a69a; }
 .is-loss, .down { color: #ef5350; }
 
+/* ---------- Saved sessions ---------- */
+.sessions-card { padding: 16px 18px; }
+
+.save-row {
+  display: flex;
+  gap: 8px;
+
+  input {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid rgba(154, 164, 178, 0.25);
+    background: rgba(0, 0, 0, 0.25);
+    color: inherit;
+    font-size: 0.82rem;
+  }
+}
+
+.btn-save {
+  background: rgba(38, 166, 154, 0.18);
+  border: 1px solid rgba(38, 166, 154, 0.45);
+  color: #26a69a;
+  padding: 8px 14px;
+  white-space: nowrap;
+
+  &:hover:not(:disabled) { background: rgba(38, 166, 154, 0.3); }
+}
+
+.btn-new {
+  width: 100%;
+  justify-content: center;
+  margin-top: 10px;
+  background: rgba(154, 164, 178, 0.1);
+  border: 1px solid rgba(154, 164, 178, 0.28);
+  color: inherit;
+  padding: 8px;
+
+  &:hover { background: rgba(154, 164, 178, 0.2); }
+}
+
+.storage-msg {
+  display: flex;
+  gap: 7px;
+  align-items: flex-start;
+  font-size: 0.76rem;
+  color: #26a69a;
+  margin: 8px 0 0;
+  line-height: 1.4;
+}
+
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.saved-item {
+  display: flex;
+  gap: 4px;
+  align-items: stretch;
+  border-radius: 7px;
+  border: 1px solid rgba(154, 164, 178, 0.16);
+  background: rgba(154, 164, 178, 0.05);
+  overflow: hidden;
+
+  &:hover { background: rgba(154, 164, 178, 0.1); }
+}
+
+.saved-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 7px 10px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  font-size: 0.8rem;
+
+  .saved-name {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .saved-meta { font-size: 0.72rem; color: var(--text-muted, #9aa4b2); }
+  .saved-date { font-size: 0.68rem; color: var(--text-muted, #9aa4b2); opacity: 0.8; }
+}
+
+.saved-del {
+  width: 32px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted, #9aa4b2);
+  cursor: pointer;
+  font-size: 0.75rem;
+
+  &:hover { color: #ef5350; background: rgba(239, 83, 80, 0.12); }
+}
+
 /* ---------- Info panel ---------- */
 .info-card {
   padding: 16px 18px;

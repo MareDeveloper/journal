@@ -81,6 +81,19 @@ export class ReplayEngine {
     return this.total === 0 || this.cursor >= this.total - 1;
   }
 
+  /**
+   * Skoči na dati indeks sveće (za učitavanje sačuvane sesije).
+   * Clamp-uje se u granice [0, total-1]; pauzira playback.
+   */
+  seek(cursor: number): void {
+    if (this.total === 0) return;
+    this.stopTimer();
+    this.playing = false;
+    const clamped = Math.max(0, Math.min(Math.floor(cursor), this.total - 1));
+    this.cursor = Number.isFinite(clamped) ? clamped : 0;
+    this.emit();
+  }
+
   /** Jedna sveća napred (koristi se za step i za timer). */
   step(): void {
     if (this.isAtEnd()) {

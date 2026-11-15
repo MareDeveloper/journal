@@ -11,6 +11,7 @@ import { ReplayEngine, ReplaySpeed, ReplayState, REPLAY_SPEEDS } from './replay-
 
 import { TradeSimulator, SimTrade, TradeDirection, validateLevels } from './trade-simulator';
 import { computeStats, TradeStats, sessionLabel, SessionId, SESSION_WINDOWS } from './trade-stats';
+import { BacktestStorage, StoredSession, createMemoryStorage } from './backtest-storage';
 
 // lightweight-charts v5: boje kroz `options`, serije kroz `addSeries(CandlestickSeries, ...)`.
 import {
@@ -67,6 +68,19 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   readonly sessionLabel = sessionLabel;
   readonly sessionOrder: SessionId[] = ['london', 'newyork', 'asia', 'australia', 'outside'];
 
+  // --- Saved sessions (Korak 4) ---
+  /** Lista sačuvanih sesija (LocalStorage), najnovije prve. */
+  savedSessions: StoredSession[] = [];
+  /** Naziv za novu sesiju (opciono). */
+  sessionName = '';
+  /** Poruka o uspehu/neuspehu čuvanja. */
+  storageMessage = '';
+  /** ID sesije koja je učitavana — da save ne pravi duplikat. */
+  private loadedSessionId: string | null = null;
+  private storage = new BacktestStorage(
+    typeof localStorage !== 'undefined' ? localStorage : createMemoryStorage(),
+  );
+
   // --- internals ---
   private engine = new ReplayEngine();
   private simulator = new TradeSimulator();
@@ -112,6 +126,7 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.engine.onChange = (s) => this.onReplayChange(s);
     this.engine.onEnd = () => this.cdr.detectChanges();
     this.simulator.onChange = () => this.syncTradeState();
+    this.refreshSavedSessions();
 
     this.backtest.getInstruments().subscribe({
       next: (r) => {
@@ -539,6 +554,153 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.formStopLoss = null;
     this.formTakeProfit = null;
     this.formError = '';
+  }
+
+  // ============================================================
+  // SAVED SESSIONS (Korak 4, LocalStorage)
+  // ============================================================
+  /** Osveži listu sačuvanih sesija iz LocalStorage. */
+  refreshSavedSessions(): void {
+    this.savedSessions = this.storage.list();
+    this.cdr.detectChanges();
+  }
+
+  /**
+   * Sačuvaj trenutnu sesiju.
+   *
+   * Čuva se SAMO korisnikov rad (cursor, nivoi, trejdovi) — sveće se ponovo
+   * dohvataju iz keša, pa zapis ostaje mali i ne može da probije kvotu.
+   *
+   * Ako je sesija učitana ranije (`loadedSessionId`), čuva se pod ISTIM id-em da
+   * se ne bi pravili duplikati svakim čuvanjem.
+   */
+  saveSession(): void {
+    if (!this.selectedPair) {
+      this.storageMessage = 'Load candles first — there is nothing to save yet.';
+      this.cdr.detectChanges();
+      return;
+    }
+
+    const all = this.simulator.getClosedTrades();
+    const open = this.simulator.getOpenTrade();
+    const trades = open ? [...all, open] : all;
+
+    const id = this.loadedSessionId || `s_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const name = (this.sessionName || '').trim()
+      || `${this.selectedPair} ${this.selectedTimeframe}`;
+
+    const ok = this.storage.save({
+      id,
+      name,
+      pair: this.selectedPair,
+      timeframe: this.selectedTimeframe,
+      cursor: this.replay.cursor,
+      formStopLoss: this.formStopLoss,
+      formTakeProfit: this.formTakeProfit,
+      trades,
+    });
+
+    if (ok) {
+      this.loadedSessionId = id;
+      this.storageMessage = `Saved "${name}" — ${trades.length} trade(s).`;
+      this.refreshSavedSessions();
+    } else {
+      this.storageMessage = 'Could not save: browser storage is full or disabled.';
+      this.cdr.detectChanges();
+    }
+  }
+
+  /**
+   * Učitaj sačuvanu sesiju.
+   *
+   * Ako se instrument/timeframe razlikuje od trenutnog, prvo se dohvate sveće
+   * (iz keša), pa se replay vrati na sačuvani cursor i trejdovi se restauriraju.
+   */
+  loadSession(session: StoredSession): void {
+    this.storageMessage = '';
+    this.sessionName = session.name;
+    this.loadedSessionId = session.id;
+
+    const restoreState = () => {
+      // Replay na sačuvanu poziciju, pa trejdovi.
+      this.engine.seek(session.cursor);
+      this.simulator.restore(session.trades);
+      this.formStopLoss = session.formStopLoss;
+      this.formTakeProfit = session.formTakeProfit;
+      this.sessionName = session.name;
+      this.render();
+      this.syncTradeState();
+      this.storageMessage = `Loaded "${session.name}".`;
+      this.cdr.detectChanges();
+    };
+
+    const sameInstrument =
+      this.selectedPair === session.pair &&
+      this.selectedTimeframe === session.timeframe &&
+      this.totalCandles > 0;
+
+    if (sameInstrument) {
+      restoreState();
+      return;
+    }
+
+    // Različit instrument/timeframe — dohvati sveće pa restauriraj.
+    this.selectedPair = session.pair;
+    this.selectedTimeframe = session.timeframe;
+    this.applyTimeframeLimit();
+    this.loading = true;
+
+    this.backtest.getCandles(session.pair, session.timeframe).subscribe({
+      next: (res) => {
+        this.loading = false;
+        // applyResponse resetuje simulator — zato restore ide POSLE njega.
+        this.applyResponse(res);
+        this.message = this.describeResponse(res);
+        restoreState();
+      },
+      error: (e) => {
+        this.loading = false;
+        this.error = this.humanError(e);
+        this.cdr.detectChanges();
+      },
+    });
+  }
+
+  /** Obriši jednu sačuvanu sesiju. */
+  deleteSession(session: StoredSession, ev?: Event): void {
+    ev?.stopPropagation();
+    this.storage.remove(session.id);
+    if (this.loadedSessionId === session.id) this.loadedSessionId = null;
+    this.storageMessage = `Deleted "${session.name}".`;
+    this.refreshSavedSessions();
+  }
+
+  /** Počni novu sesiju (odveži se od sačuvane, resetuj trejdove). */
+  newSession(): void {
+    this.loadedSessionId = null;
+    this.sessionName = '';
+    this.simulator.reset();
+    this.resetTradeForm();
+    this.syncTradeState();
+    this.storageMessage = 'Started a new session.';
+    this.cdr.detectChanges();
+  }
+
+  /** Ljudski format datuma za listu sesija. */
+  formatSavedAt(ms: number | undefined): string {
+    if (!ms) return '—';
+    const d = new Date(ms);
+    return d.toLocaleString(undefined, {
+      day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
+    });
+  }
+
+  /** Kratak sažetak sesije u listi (npr. "12 trades · +3.4R"). */
+  sessionSummary(s: StoredSession): string {
+    const closed = (s.trades || []).filter((t) => t.outcome !== null);
+    const totalR = closed.reduce((a, t) => a + (t.rMultiple ?? 0), 0);
+    const r = `${totalR >= 0 ? '+' : ''}${totalR.toFixed(2)}R`;
+    return `${closed.length} trade${closed.length === 1 ? '' : 's'} · ${r}`;
   }
 
   /** Klase/boje za R vrednost. */

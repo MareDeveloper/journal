@@ -213,6 +213,53 @@
         <p class="empty" *ngIf="stats.trades === 0">No closed trades yet.</p>
       </div>
 
+      <!-- SAVED SESSIONS (Korak 4) -->
+      <div class="card sessions-card">
+        <h3>Sessions</h3>
+
+        <div class="save-row">
+          <input
+            type="text"
+            [(ngModel)]="sessionName"
+            placeholder="Session name (optional)"
+            maxlength="60" />
+          <button class="btn btn-save" (click)="saveSession()" [disabled]="!selectedPair" title="Save to browser storage">
+            <i class="fa-solid fa-floppy-disk"></i> Save
+          </button>
+        </div>
+
+        <p class="storage-msg" *ngIf="storageMessage">
+          <i class="fa-solid fa-circle-info"></i> {{ storageMessage }}
+        </p>
+
+        <div class="info-divider"></div>
+
+        <div class="session-list" *ngIf="savedSessions.length > 0; else noSessions">
+          <div class="saved-item" *ngFor="let s of savedSessions">
+            <button class="saved-main" (click)="loadSession(s)" [title]="'Load ' + s.name">
+              <span class="saved-name">{{ s.name }}</span>
+              <span class="saved-meta">{{ s.pair }} · {{ s.timeframe }} · {{ sessionSummary(s) }}</span>
+              <span class="saved-date">{{ formatSavedAt(s.savedAt) }}</span>
+            </button>
+            <button class="saved-del" (click)="deleteSession(s, $event)" title="Delete">
+              <i class="fa-solid fa-trash-can"></i>
+            </button>
+          </div>
+        </div>
+        <ng-template #noSessions>
+          <p class="empty">No saved sessions yet.</p>
+        </ng-template>
+
+        <button class="btn btn-new" (click)="newSession()">
+          <i class="fa-solid fa-plus"></i> New session
+        </button>
+
+        <p class="hint">
+          Sessions are stored in this browser only. Candles are re-fetched from the
+          cache on load, so a saved session is a few KB.
+        </p>
+      </div>
+
       <!-- Current candle + session -->
       <div class="card info-card">
       <h3>Current candle</h3>

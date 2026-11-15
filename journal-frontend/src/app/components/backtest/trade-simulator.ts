@@ -121,6 +121,34 @@ export class TradeSimulator {
     return [...this.closed];
   }
 
+  /**
+   * Vrati stanje iz sačuvane sesije (LocalStorage).
+   *
+   * Otvoreni trejd (outcome === null) se restaurira kao otvoren, zatvoreni idu u
+   * `closed`. `nextId` se pomera iznad najvišeg postojećeg da novi trejdovi ne bi
+   * dobili duplikat id.
+   */
+  restore(trades: SimTrade[] | undefined | null): void {
+    const list = Array.isArray(trades) ? trades : [];
+    this.closed = [];
+    this.open = null;
+    let maxId = 0;
+
+    for (const t of list) {
+      if (!t || typeof t !== 'object') continue;
+      if (Number.isFinite(t.id)) maxId = Math.max(maxId, t.id);
+      if (t.outcome === null) {
+        // Samo jedan otvoren trejd može postojati; ako ih je više, prvi pobedi.
+        if (!this.open) this.open = { ...t };
+      } else {
+        this.closed.push({ ...t });
+      }
+    }
+
+    this.nextId = maxId + 1;
+    this.emit();
+  }
+
   /** Otvori trejd. Vraća grešku ako je već otvoren ili su nivoi nevalidni. */
   openTrade(req: OpenTradeRequest): SimulatorResult {
     if (this.open) {
