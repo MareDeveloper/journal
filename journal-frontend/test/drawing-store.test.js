@@ -81,6 +81,43 @@ test('hit test: trougao hvata unutrašnjost', () => {
 // ============================================================
 // C) STORE — tok crtanja
 // ============================================================
+test('extendRight: crtež se prvo formira pa PRODUŽUJE udesno', () => {
+  // INCIDENT: korisnik nacrta zonu, ona stane na drugoj tački i "gleda u prošlost".
+  // Traži se TradingView ponašanje: formiraj, pa produži koliko želiš.
+  const s = new DrawingStore();
+  s.setTool('zone');
+  s.addPoint(P(100, 1.10));
+  s.addPoint(P(200, 1.20));
+  const d = s.getDrawings()[0];
+  assert.strictEqual(d.extendRight, undefined, 'novi crtež nije produžen po defaultu');
+
+  s.select(d.id);
+  assert.strictEqual(s.toggleExtendRight(), true, 'toggle uspeva');
+  assert.strictEqual(s.getDrawings()[0].extendRight, true, 'produžen udesno');
+
+  assert.strictEqual(s.toggleExtendRight(), true);
+  assert.strictEqual(s.getDrawings()[0].extendRight, false, 'toggle nazad');
+});
+
+test('extendRight: nivo (hline) se ne produžuje — ionako je preko celog charta', () => {
+  const s = new DrawingStore();
+  s.setTool('hline');
+  s.addPoint(P(100, 1.10));
+  const d = s.getDrawings()[0];
+  s.select(d.id);
+  assert.strictEqual(s.toggleExtendRight(), false, 'hline se ne menja');
+});
+
+test('extendRight: bez selekcije ne radi ništa', () => {
+  const s = new DrawingStore();
+  s.setTool('zone');
+  s.addPoint(P(100, 1.10));
+  s.addPoint(P(200, 1.20));
+  s.select(null);
+  assert.strictEqual(s.toggleExtendRight(), false);
+  assert.strictEqual(s.getDrawings()[0].extendRight, undefined);
+});
+
 test('zone: dve tačke kompletiraju crtež', () => {
   const s = new DrawingStore();
   s.setTool('zone');

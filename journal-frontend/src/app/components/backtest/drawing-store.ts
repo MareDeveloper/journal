@@ -161,6 +161,27 @@ export class DrawingStore {
     this.emit();
   }
 
+  /**
+   * Uključi/isključi `extendRight` na crtežu (ili na izabranom).
+   *
+   * TradingView ponašanje: crtež se prvo formira između tačaka, a korisnik ga
+   * POSLE produžava udesno koliko želi. Bez ovoga zone/trendovi "stanu" na drugoj
+   * tački i izgledaju kao da gledaju u prošlost.
+   */
+  toggleExtendRight(id?: string): boolean {
+    const targetId = id ?? this.selectedId;
+    if (!targetId) return false;
+    const drawing = this.drawings.find((d) => d.id === targetId);
+    if (!drawing) return false;
+    // Nivo (hline) je uvek preko celog charta — nema šta da se produžuje.
+    if (drawing.kind === 'hline') return false;
+
+    this.pushUndo();
+    drawing.extendRight = !drawing.extendRight;
+    this.emit();
+    return true;
+  }
+
   removeById(id: string): boolean {
     const idx = this.drawings.findIndex((d) => d.id === id);
     if (idx === -1) return false;

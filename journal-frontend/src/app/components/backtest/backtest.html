@@ -110,6 +110,14 @@
           <button class="tool-btn" (click)="applyLabelToSelection()" title="Apply label">
             <i class="fa-solid fa-check"></i>
           </button>
+          <button
+            class="tool-btn"
+            *ngIf="selectionCanExtend"
+            [class.active]="selectionExtended"
+            (click)="toggleExtendSelection()"
+            title="Extend to the right (into the future)">
+            <i class="fa-solid fa-arrow-right-long"></i>
+          </button>
           <button class="tool-btn danger" (click)="deleteSelected()" title="Delete this drawing">
             <i class="fa-solid fa-trash-can"></i>
           </button>

@@ -148,15 +148,32 @@ export class DrawingLayer {
     const a = this.toScreen(rc, d.a);
     const b = this.toScreen(rc, d.b);
     if (!a || !b) return;
+
     const x = Math.min(a.x, b.x);
     const y = Math.min(a.y, b.y);
-    const width = Math.abs(b.x - a.x);
+    // `extendRight` → desna ivica ide do kraja charta (nivo važi i u budućnosti).
+    const rightEdge = d.extendRight ? this.canvas.clientWidth : Math.max(a.x, b.x);
+    const width = Math.max(0, rightEdge - x);
     const height = Math.abs(b.y - a.y);
 
     if (d.fill) { ctx.fillStyle = d.fill; ctx.fillRect(x, y, width, height); }
     ctx.strokeStyle = d.color;
     ctx.lineWidth = d.width;
     ctx.strokeRect(x, y, width, height);
+
+    // Isprekidana linija na mestu gde se crtež "produžuje" — korisnik vidi šta je
+    // eksplicitno nacrtao, a šta je ekstenzija.
+    if (d.extendRight) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.globalAlpha = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(Math.max(a.x, b.x), y);
+      ctx.lineTo(Math.max(a.x, b.x), y + height);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     this.drawLabel(ctx, d, x + 4, y - 5);
   }
 
@@ -164,12 +181,28 @@ export class DrawingLayer {
     const a = this.toScreen(rc, d.a);
     const b = this.toScreen(rc, d.b);
     if (!a || !b) return;
+
     ctx.strokeStyle = d.color;
     ctx.lineWidth = d.width;
     ctx.beginPath();
     ctx.moveTo(a.x, a.y);
     ctx.lineTo(b.x, b.y);
     ctx.stroke();
+
+    // `extendRight` → nastavi pravac do desne ivice charta.
+    if (d.extendRight && Math.abs(b.x - a.x) > 0.5) {
+      const slope = (b.y - a.y) / (b.x - a.x);
+      const xEnd = this.canvas.clientWidth;
+      const yEnd = b.y + slope * (xEnd - b.x);
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(b.x, b.y);
+      ctx.lineTo(xEnd, yEnd);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     this.drawHandles(ctx, [a, b], d.color);
     this.drawLabel(ctx, d, Math.max(a.x, b.x) + 6, Math.min(a.y, b.y) - 5);
   }

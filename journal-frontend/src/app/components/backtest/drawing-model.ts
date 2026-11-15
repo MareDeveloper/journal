@@ -39,6 +39,17 @@ export interface DrawingBase {
   fill?: string;
   /** Opciona oznaka koja se prikazuje uz crtež. */
   label?: string;
+  /**
+   * Produži crtež UDESNO preko celog charta (kao "extend right" na TradingView-u).
+   *
+   * Zašto: zona ili trend linija obično treba da pokaže nivo i u BUDUĆNOSTI, ne
+   * samo između dve kliknute tačke. Bez ovoga crtež "staje" na drugoj tački, pa
+   * izgleda kao da ide u prošlost.
+   *
+   * Primenjuje se na: zone (desna ivica), trend linije (nastavak pravca) i
+   * trouglove (desno teme). Nivo (hline) je ionako preko celog charta.
+   */
+  extendRight?: boolean;
 }
 
 /** Pravougaonik između dve cene i dva vremena. */

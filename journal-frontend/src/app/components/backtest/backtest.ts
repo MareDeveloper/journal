@@ -101,6 +101,10 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   selectedLabel = '';
   /** Ima li izabranog crteža (za UI). */
   hasSelection = false;
+  /** Može li izabrani crtež da se produži udesno (sve osim nivoa). */
+  selectionCanExtend = false;
+  /** Je li izabrani crtež trenutno produžen udesno. */
+  selectionExtended = false;
   readonly drawingTools: Array<{ id: Tool; label: string; icon: string; title: string }> = [
     { id: 'zone', label: 'Zone', icon: 'fa-vector-square', title: 'Zone (2 clicks) — drag between two prices' },
     { id: 'trend', label: 'Trend', icon: 'fa-slash', title: 'Trend line (2 clicks)' },
@@ -240,6 +244,8 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     const sel = this.drawings.getSelected();
     this.hasSelection = !!sel;
     this.selectedLabel = sel?.label || '';
+    this.selectionCanExtend = !!sel && sel.kind !== 'hline';
+    this.selectionExtended = !!sel?.extendRight;
 
     this.renderDrawings();
     this.cdr.detectChanges();
@@ -481,6 +487,18 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   }
 
   /** Obriši izabrani crtež. */
+  /**
+   * Produži izabrani crtež udesno (u budućnost) ili to isključi.
+   *
+   * Korisnik prvo formira crtež između tačaka, pa ga ovim "pusti" do desne ivice —
+   * kao `extendRight` na TradingView-u. Bez ovoga nivo/zona staje na drugoj tački.
+   */
+  toggleExtendSelection(): void {
+    if (!this.drawings.toggleExtendRight()) return;
+    this.syncDrawingState();
+  }
+
+  /** Obriši izabrani crtež. */
   deleteSelected(): void {
     const sel = this.drawings.getSelected();
     if (!sel) return;
@@ -631,7 +649,12 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
       }))
     );
     this.markersApi?.setMarkers(this.buildMarkers(visible));
-    this.chart?.timeScale().scrollToRealTime();
+    // ⚠️ NEMA `scrollToRealTime()` ovde.
+    //
+    // Ranije je bio na svakom renderu, pa je svaka promena (klik dok se crta,
+    // selekcija, drag) vraćala chart na poslednju sveću — korisniku je izgledalo
+    // kao da crtež "odlazi u prošlost". Skrolovanje treba da se desi SAMO kada
+    // replay otkrije novu sveću, i to kontroliše `onReplayChange`.
     this.currentCandle = visible.length ? visible[visible.length - 1] : null;
     // Crteži se crtaju POSLE sveća — overlay je iznad charta i menja se sa opsegom.
     this.renderDrawings();
@@ -764,6 +787,9 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     }
 
     this.render();
+    // Skroluj na poslednju sveću SAMO kad je replay otkrio novu. Crtanje i
+    // selekcija ne smeju da pomeraju view.
+    if (state.cursor > prevCursor) this.chart?.timeScale().scrollToRealTime();
     this.syncTradeState();
   }
 
