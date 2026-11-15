@@ -224,9 +224,14 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   /** Nacrtaj crteže na overlay canvas. */
   private renderDrawings(): void {
     if (!this.drawingLayer || !this.chart || !this.series) return;
+    // Vremena VIDLJIVIH sveća — crteži se pozicioniraju preko logičkog indeksa.
+    const times = this.candles
+      .slice(0, this.engine.visibleCount())
+      .map((c) => c.time);
     this.drawingLayer.render(this.drawings.getDrawings(), {
       chart: this.chart,
       series: this.series,
+      times,
       pending: this.drawings.getPending(),
       previewColor: this.drawingColor,
     });
@@ -272,7 +277,12 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
    */
   onCanvasClick(ev: MouseEvent): void {
     if (this.activeTool === 'none' || !this.chart || !this.series) return;
-    const anchor = DrawingLayer.screenToAnchor(this.chart, this.series, ev.offsetX, ev.offsetY);
+    // Vremena vidljivih sveća — ista lista koju koristi render, da klik i crtež
+    // koriste ISTI logički indeks (inače bi tačka pala na pogrešno mesto).
+    const times = this.candles.slice(0, this.engine.visibleCount()).map((c) => c.time);
+    const anchor = DrawingLayer.screenToAnchor(
+      this.chart, this.series, ev.offsetX, ev.offsetY, times,
+    );
     if (!anchor) return;
     this.drawings.addPoint(anchor);
     this.syncDrawingState();

@@ -245,3 +245,82 @@ test('undo istorija je ograničena na 50 stanja', () => {
   while (s.undo()) undos++;
   assert.ok(undos <= 50, `undo je vratio ${undos} stanja, mora biti ≤ 50`);
 });
+
+// ============================================================
+// E) HORIZONTALNO CRTANJE — interpolacija preko logičkog indeksa
+// ============================================================
+/**
+ * INCIDENT: "crteži mogu samo vertikalno da se crtaju, horizontalno ne".
+ *
+ * Uzrok: `coordinateToTime(x)` vraća `null` kada x nije TAČNO na sveći ("if there
+ * are no bars found on that coordinate"). Klik između sveća = null = tačka se
+ * nikad ne postavi, pa je crtež radio samo kad se klikne u centar sveće.
+ *
+ * Rešenje: `coordinateToLogical(x)` daje frakcioni indeks (radi za svaki x), a
+ * vreme se interpolira između susednih sveća.
+ *
+ * Ovde testiramo interpolacionu matematiku kroz mock time-scale.
+ */
+const { DrawingLayer } = require(path.join(BUILD, 'drawing-layer.js'));
+
+/** Mock chart: coordinateToLogical vraća zadati logički indeks. */
+function mockChart(logical, xFor) {
+  return {
+    timeScale: () => ({
+      coordinateToLogical: () => logical,
+      logicalToCoordinate: (l) => (xFor ? xFor(l) : l * 10),
+    }),
+  };
+}
+
+test('xToTime interpolira između dve sveće (klik IZMEĐU sveća)', () => {
+  const times = [1000, 2000, 3000, 4000];
+  // logički indeks 1.5 = tačno između sveće 1 (t=2000) i 2 (t=3000)
+  const t = DrawingLayer.xToTime(mockChart(1.5), 15, times);
+  assert.strictEqual(t, 2500, 'mora biti sredina između dve sveće');
+});
+
+test('xToTime na sveći vraća tačno to vreme', () => {
+  const times = [1000, 2000, 3000];
+  assert.strictEqual(DrawingLayer.xToTime(mockChart(2), 20, times), 3000);
+  assert.strictEqual(DrawingLayer.xToTime(mockChart(0), 0, times), 1000);
+});
+
+test('xToTime radi za 0.25 frakciju (klik blizu sveće)', () => {
+  const times = [1000, 2000];
+  assert.strictEqual(DrawingLayer.xToTime(mockChart(0.25), 2, times), 1250);
+});
+
+test('xToTime ekstrapolira desno od poslednje sveće (budući prostor)', () => {
+  const times = [1000, 2000, 3000];   // last = 2
+  // logički 3 = jedna sveća desno od poslednje (korak 1000) → 3000 + 1*1000
+  assert.strictEqual(DrawingLayer.xToTime(mockChart(3), 30, times), 4000);
+  // logički 4 = dve sveće desno → 3000 + 2*1000
+  assert.strictEqual(DrawingLayer.xToTime(mockChart(4), 40, times), 5000);
+});
+
+test('xToTime ekstrapolira levo od prve sveće', () => {
+  const times = [2000, 3000, 4000];
+  const t = DrawingLayer.xToTime(mockChart(-1), -10, times);
+  assert.strictEqual(t, 1000, 'jedan korak levo');
+});
+
+test('xToTime bez sveća vraća null', () => {
+  assert.strictEqual(DrawingLayer.xToTime(mockChart(1.5), 15, []), null);
+  assert.strictEqual(DrawingLayer.xToTime(mockChart(1.5), 15, null), null);
+});
+
+test('xToTime vraća null kada chart nema podataka', () => {
+  assert.strictEqual(DrawingLayer.xToTime(mockChart(null), 0, [1000, 2000]), null);
+});
+
+test('vremena uvek monotono rastu (bez NaN u crtežu)', () => {
+  const times = [1000, 2000, 3000, 4000];
+  let prev = -Infinity;
+  for (let logical = 0; logical <= 3; logical += 0.1) {
+    const t = DrawingLayer.xToTime(mockChart(logical), logical * 10, times);
+    assert.ok(Number.isFinite(t), `logical=${logical} mora dati konačan broj`);
+    assert.ok(t >= prev, 'vreme mora monotono rasti');
+    prev = t;
+  }
+});

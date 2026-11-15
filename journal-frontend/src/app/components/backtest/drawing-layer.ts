@@ -20,6 +20,8 @@ import {
 export interface RenderContext {
   chart: IChartApi;
   series: ISeriesApi<'Candlestick'>;
+  /** Vremena sveća u rastućem redosledu — indeks = logički indeks na vremenskoj osi. */
+  times: number[];
   /** Nedovršene tačke aktivnog alata (preview). */
   pending: Anchor[];
   /** Boja preview-a. */
@@ -55,12 +57,52 @@ export class DrawingLayer {
     if (rc.pending.length > 0) this.drawPending(ctx, rc, w, h);
   }
 
-  /** Konverzija: domenska tačka → ekran (null ako je van vidnog opsega). */
+  /** Konverzija: domenska tačka → ekran.
+   *
+   * ⚠️ NE koristimo `timeToCoordinate(a.time)`: vraća `null` "if no time found on
+   * time scale", tj. za svako vreme koje nije TAČNO vreme neke sveće. Pošto crteži
+   * interpoliraju vreme između sveća (da bi se moglo crtati i između njih), takvo
+   * vreme NIKAD ne bi našlo koordinatu — crtež bi nestao.
+   *
+   * Zato vreme prevodimo u FRAKCIONI logički indeks i njega u x.
+   */
   private toScreen(rc: RenderContext, a: Anchor): { x: number; y: number } | null {
-    const x = rc.chart.timeScale().timeToCoordinate(a.time as UTCTimestamp);
     const y = rc.series.priceToCoordinate(a.price);
-    if (x === null || y === null) return null;
-    return { x: x as number, y: y as number };
+    if (y === null || y === undefined) return null;
+    const x = this.timeToX(rc, a.time);
+    if (x === null) return null;
+    return { x, y: y as number };
+  }
+
+  /** Domensko vreme → x piksel preko logičkog indeksa (radi i između sveća). */
+  private timeToX(rc: RenderContext, time: number): number | null {
+    const times = rc.times;
+    if (!Array.isArray(times) || times.length === 0) return null;
+
+    const last = times.length - 1;
+    let logical: number;
+
+    if (time <= times[0]) {
+      // Levo od prve sveće — ekstrapolacija.
+      const step = times.length >= 2 ? Math.max(1, (times[1] - times[0])) : 60;
+      logical = (time - times[0]) / step;
+    } else if (time >= times[last]) {
+      const step = times.length >= 2 ? Math.max(1, (times[last] - times[last - 1])) : 60;
+      logical = last + (time - times[last]) / step;
+    } else {
+      // Binarna pretraga segmenta koji sadrži vreme.
+      let lo = 0, hi = last;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >> 1;
+        if (times[mid] <= time) lo = mid; else hi = mid;
+      }
+      const t0 = times[lo], t1 = times[hi];
+      const frac = t1 > t0 ? (time - t0) / (t1 - t0) : 0;
+      logical = lo + frac;
+    }
+
+    const x = rc.chart.timeScale().logicalToCoordinate(logical as any);
+    return x === null || x === undefined ? null : (x as number);
   }
 
   private drawOne(
@@ -193,13 +235,64 @@ export class DrawingLayer {
     }
   }
 
-  /** Konverzija ekran → domenske koordinate (za klik mišem). */
+  /**
+   * Konverzija ekran → domenske koordinate (za klik mišem).
+   *
+   * ⚠️ NE koristimo `coordinateToTime(x)`: dokumentacija kaže da vraća `null`
+   * "if there are no bars found on that coordinate". Kada korisnik klikne IZMEĐU
+   * dve sveće (ili u prazan prostor desno od poslednje), vraća `null` — pa crtež
+   * nije mogao da se postavi horizontalno, samo tačno po svećama.
+   *
+   * Zato koristimo `coordinateToLogical(x)`, koji vraća FRAKCIONI indeks sveće i
+   * radi za svaki x, pa vreme izvedemo interpolacijom između susednih sveća.
+   *
+   * @param times vremena sveća u rastućem redosledu (indeks = logički indeks)
+   */
   static screenToAnchor(
-    chart: IChartApi, series: ISeriesApi<'Candlestick'>, x: number, y: number,
+    chart: IChartApi, series: ISeriesApi<'Candlestick'>, x: number, y: number, times: number[],
   ): Anchor | null {
-    const time = chart.timeScale().coordinateToTime(x);
     const price = series.coordinateToPrice(y);
-    if (time === null || price === null) return null;
-    return { time: time as number, price: price as number };
+    if (price === null || price === undefined || !Number.isFinite(price as number)) return null;
+
+    const time = DrawingLayer.xToTime(chart, x, times);
+    if (time === null) return null;
+
+    return { time, price: price as number };
+  }
+
+  /**
+   * x piksel → UNIX vreme (sekunde) preko logičkog indeksa.
+   *
+   * `logical` je frakcioni indeks sveće (npr. 12.4 = 40% između sveće 12 i 13).
+   * Vreme se linearno interpolira; van opsega se ekstrapolira korakom sveće, pa
+   * je moguće crtati i u praznom prostoru desno (budućnost) — kao na TradingView-u.
+   */
+  static xToTime(chart: IChartApi, x: number, times: number[]): number | null {
+    if (!Array.isArray(times) || times.length === 0) return null;
+    const logical = chart.timeScale().coordinateToLogical(x);
+    if (logical === null || logical === undefined || !Number.isFinite(logical as number)) return null;
+
+    const idx = logical as number;
+    const last = times.length - 1;
+    const clampedIdx = Math.max(0, Math.min(idx, last));
+    const i0 = Math.floor(clampedIdx);
+    const i1 = Math.min(i0 + 1, last);
+    const frac = clampedIdx - i0;
+
+    const t0 = times[i0];
+    const t1 = times[i1];
+
+    // Unutar opsega: linearna interpolacija između dve sveće.
+    if (idx >= 0 && idx <= last && t1 > t0) {
+      return Math.round(t0 + (t1 - t0) * frac);
+    }
+
+    // Van opsega: ekstrapolacija korakom sveće (da desno od poslednje sveće
+    // crtež i dalje ima smisla).
+    const step = times.length >= 2
+      ? Math.max(1, Math.round((times[last] - times[0]) / last))
+      : 60;
+    if (idx < 0) return Math.round(times[0] + idx * step);
+    return Math.round(times[last] + (idx - last) * step);
   }
 }
