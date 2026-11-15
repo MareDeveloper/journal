@@ -160,7 +160,17 @@ export async function listInstruments(
 
   try {
     const mod = await import('../../ai-trader/controllers/ai-trader.js');
-    const controller: any = mod.default;
+    const factory: any = mod.default;
+
+    // ⚠️ `ai-trader` kontroler je FACTORY oblik (`export default ({ strapi }) => ({...})`),
+    // ne goli objekat. Bez poziva sa `{ strapi }` dobije se funkcija koja nema
+    // `.availablePairs` → "controller.availablePairs is not a function" i pad na
+    // default-e (4 para umesto pune Capital liste).
+    const controller: any = typeof factory === 'function' ? factory({ strapi }) : factory;
+
+    if (typeof controller?.availablePairs !== 'function') {
+      throw new Error('ai-trader controller has no availablePairs method');
+    }
 
     // Minimalni ctx koji `availablePairs` očekuje: korisnik + query.
     const ctx = {
