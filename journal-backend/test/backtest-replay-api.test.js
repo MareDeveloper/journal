@@ -241,3 +241,30 @@ test('listInstruments poziva factory pre korišćenja kontrolera', () => {
   assert.match(svc, /typeof controller\?\.availablePairs !== 'function'/,
     'mora jasno pasti ako metoda nema, umesto tihog pada na default-e');
 });
+
+test('listInstruments prosleđuje PUNOG korisnika (numerički id), ne documentId', () => {
+  // INCIDENT: `availablePairs` je tiho vraćao 4 default para iako je
+  // GET /api/ai-trader/available-pairs vraćao punu listu. Uzrok: Strapi v5 daje
+  // `ctx.state.user.id` kao documentId (UUID); `resolveUserId()` tada radi DB
+  // lookup i, ako padne, kontroler tiho vrati DEFAULT_PAIRS.
+  //
+  // Rešenje: pre poziva dohvatimo korisnika iz baze (po id ILI documentId) i
+  // prosledimo ga sa numeričkim `id`.
+  const fs = require('fs');
+  const svc = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'services', 'backtest.ts'), 'utf8');
+
+  assert.match(svc, /documentId/, 'mora obrađivati documentId (Strapi v5)');
+  assert.match(svc, /fullUser/, 'mora proslediti punog korisnika u ctx');
+  assert.match(svc, /internalServerError/,
+    'ctx mora imati internalServerError — ai-trader ga koristi u catch-u');
+});
+
+test('listInstruments loguje koliko je parova stiglo (da se vidi default fallback)', () => {
+  // Bez ovog loga "4 para" izgleda isto kao "radi ali malo parova" i ne može se
+  // razlikovati od tihe default zamene.
+  const fs = require('fs');
+  const svc = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'services', 'backtest.ts'), 'utf8');
+  assert.match(svc, /availablePairs returned/, 'mora logovati broj vraćenih parova');
+});

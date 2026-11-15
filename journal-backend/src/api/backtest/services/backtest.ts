@@ -172,12 +172,30 @@ export async function listInstruments(
       throw new Error('ai-trader controller has no availablePairs method');
     }
 
-    // Minimalni ctx koji `availablePairs` očekuje: korisnik + query.
+    // Minimalni ctx koji `availablePairs` očekuje.
+    //
+    // VAŽNO: `ai-trader` kontroler čita `ctx.query`, `ctx.state.user` i koristi
+    // `ctx.unauthorized(...)`. Takođe, u Strapi v5 `ctx.state.user.id` može biti
+    // **documentId (UUID)**, ne broj — `resolveUserId()` tada radi DB lookup.
+    // Zato moramo proslediti PUNOG korisnika iz baze (sa numeričkim `id`), inače
+    // lookup padne i kontroler tiho vrati DEFAULT_PAIRS (4 para).
+    let fullUser = user;
+    try {
+      if (user?.id !== undefined) {
+        const byId = await strapi.db.query('plugin::users-permissions.user').findOne({
+          where: typeof user.id === 'number' ? { id: user.id } : { documentId: user.id },
+        });
+        if (byId) fullUser = byId;
+      }
+    } catch { /* nastavi sa onim što imamo */ }
+
     const ctx = {
-      state: { user },
+      state: { user: fullUser },
       query: { environment },
       unauthorized: (msg: string) => { throw new BacktestError(msg, 401, 'UNAUTHORIZED'); },
       throw: (status: number, msg: string) => { throw new BacktestError(msg, status); },
+      internalServerError: (msg: string) => { throw new BacktestError(msg, 500); },
+      badRequest: (msg: string) => { throw new BacktestError(msg, 400); },
     };
 
     const response = await controller.availablePairs(ctx);
@@ -190,6 +208,14 @@ export async function listInstruments(
         category: String(p?.category || 'other').toLowerCase(),
       }))
       .filter((p: InstrumentInfo) => p.pair && p.epic);
+
+    // Dijagnostika: `availablePairs` tiho vraća DEFAULT_PAIRS kada Capital ne
+    // uspe (session 401, rate limit, itd.). To izgleda identično kao "radi ali
+    // samo 4 para", pa ovde eksplicitno merimo da li je pala na default-e.
+    strapi?.log?.info?.(
+      `[Backtest] availablePairs returned ${raw.length} entries ` +
+      `(${instruments.length} usable) for user ${user?.id}`
+    );
 
     if (instruments.length === 0) {
       return {
