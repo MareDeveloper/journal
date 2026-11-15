@@ -45,15 +45,46 @@ interface MapPairToEpicOptions { epic?: string }
 
 /**
  * Signal/flag set while a backtest download is actively draining the API budget.
- * Price Engine / Auto-Trader check `checkGate()` before executing trades.
+ *
+ * ⚠️ GLOBALNI flag je NAMERNO uklonjen. Ranije je `setBacktestGate(true)` bio jedan
+ * bool za CELU aplikaciju — jedan korisnik koji pokrene backtest pauzirao bi
+ * Auto-Trader i Price Engine SVIM korisnicima. To je nedopustivo: backtest je
+ * aktivnost JEDNOG korisnika i sme da pauzira samo NJEGOVE engine-e.
+ *
+ * Zato je stanje sada PER-USER (`backtestGateUsers`). Live engine-i pitaju
+ * `isUserBacktesting(userId)` i pauziraju isključivo taj nalog.
  */
-let backtestGate = false;
-let gateDetails: string | null = null;
+const backtestGateUsers = new Map<number, string>();
 
-/** Set/unset the backtest gate. */
-export function setBacktestGate(active: boolean, details?: string): void {
-  backtestGate = active;
-  gateDetails = active ? details || 'backtest data download in progress' : null;
+/** Postavi/ukloni per-user backtest flag. Nikad ne dira druge korisnike. */
+export function setUserBacktestActive(userId: number, active: boolean, details?: string): void {
+  if (!Number.isFinite(userId) || userId <= 0) return;
+  if (active) {
+    backtestGateUsers.set(userId, details || 'backtest data download in progress');
+  } else {
+    backtestGateUsers.delete(userId);
+  }
+}
+
+/** Da li OVAJ korisnik trenutno vuče backtest podatke? */
+export function isUserBacktesting(userId: number): boolean {
+  return backtestGateUsers.has(userId);
+}
+
+/** Razlog (za log/UI) — ili null. */
+export function getUserBacktestReason(userId: number): string | null {
+  return backtestGateUsers.get(userId) ?? null;
+}
+
+/**
+ * @deprecated GLOBALNI gate više ne postoji i ova funkcija je no-op.
+ *
+ * Zadržana samo da stari pozivi ne pucaju. Ako je neko očekivao da će zaustaviti
+ * sve korisnike — to je upravo ponašanje koje smo uklonili. Koristi
+ * `setUserBacktestActive(userId, ...)`.
+ */
+export function setBacktestGate(_active: boolean, _details?: string): void {
+  // Namerno prazno: globalni gate je uklonjen (pauzirao je sve korisnike).
 }
 
 // ================================================================
@@ -86,30 +117,31 @@ export function getLivePauseReason(): string | null {
 }
 
 // ================================================================
-// BACKTEST RUNTIME COORDINATOR
+// BACKTEST RUNTIME COORDINATOR (PER-USER)
 // ----------------------------------------------------------------
-// Global mutual-exclusion + stop support. A backtest is "active" for the
-// WHOLE run (data fetch + simulation + aggregation), not just the fetch.
-// While active, live auto-execution (Price Engine / Auto-Trader) pauses via
-// checkBacktestGate(). A user can request a stop; the engine polls the flag
-// and aborts cleanly. The two never run simultaneously.
+// Nekada globalni mutual-exclusion. Sada je stanje po korisniku: backtest
+// jednog naloga NE SME da utiče na engine-e drugih naloga.
 // ================================================================
 
-let backtestActive = false;
+const backtestActiveUsers = new Set<number>();
 const abortRequests = new Set<number>();
 
-/** Mark a backtest as running/finished. */
-export function setBacktestActive(active: boolean): void {
-  backtestActive = active;
+/** Označi da korisnik trenutno izvršava backtest. */
+export function setBacktestActive(active: boolean, userId?: number): void {
+  if (Number.isFinite(userId) && (userId as number) > 0) {
+    if (active) backtestActiveUsers.add(userId as number);
+    else backtestActiveUsers.delete(userId as number);
+  }
   if (!active) {
-    // A finished/aborted backtest clears abort requests so a later run is clean.
+    // Završen/prekinut backtest — očisti abort zahteve.
     abortRequests.clear();
   }
 }
 
-/** Is a backtest currently running? */
-export function getBacktestActive(): boolean {
-  return backtestActive;
+/** Da li korisnik ima aktivan backtest? Bez `userId` → false (ne blokira nikoga). */
+export function getBacktestActive(userId?: number): boolean {
+  if (!Number.isFinite(userId) || (userId as number) <= 0) return false;
+  return backtestActiveUsers.has(userId as number);
 }
 
 /** User asks the running backtest to stop. */
@@ -127,13 +159,22 @@ export function checkBacktestAbort(userId: number): boolean {
   return abortRequests.has(userId);
 }
 
-/** Live execution systems call this before placing a trade. */
-export function checkBacktestGate(): { busy: boolean; details: string | null } {
-  if (backtestActive) {
-    return { busy: true, details: gateDetails || 'backtest in progress' };
+/**
+ * Live execution systems call this before placing a trade.
+ *
+ * PER-USER: prosleđuje se `userId` onog koga pitamo. Bez njega se ponašamo
+ * fail-open (busy=false) — nikad ne blokiramo trejd zbog nečijeg tuđeg backtesta.
+ */
+export function checkBacktestGate(userId?: number): { busy: boolean; details: string | null } {
+  // Per-user backtest download (keš nije dovoljan, Capital se vuče)
+  if (Number.isFinite(userId) && (userId as number) > 0) {
+    const uid = userId as number;
+    const reason = backtestGateUsers.get(uid);
+    if (reason) return { busy: true, details: reason };
   }
-  if (backtestGate) {
-    return { busy: true, details: gateDetails };
+  // Globalni "backtest aktivan" je takođe sada per-user preko `backtestActiveUsers`
+  if (Number.isFinite(userId) && (userId as number) > 0 && backtestActiveUsers.has(userId as number)) {
+    return { busy: true, details: 'backtest in progress' };
   }
   if (livePaused) {
     return { busy: true, details: livePauseReason || 'live trading paused by user' };
@@ -185,7 +226,7 @@ function isFastEpic(pair: string, naive: string): boolean {
  * Uses the deterministic fast map for standard instruments and a runtime Capital
  * market search (same as the live engine) for everything else.
  */
-async function resolveBacktestEpic(
+export async function resolveBacktestEpic(
   strapi: any,
   userId: number,
   environment: 'demo' | 'real',
@@ -259,7 +300,16 @@ export async function ensureBacktestCandles(
   pair: string,
   timeframe: string,
   days: number,
-  opts?: { epic?: string; pageSize?: number; onPage?: (p: FetchProgress) => void }
+  opts?: {
+    epic?: string;
+    pageSize?: number;
+    onPage?: (p: FetchProgress) => void;
+    /**
+     * Preskoči per-user gate. Koristi se kada pozivalac sam upravlja flagom
+     * (npr. backtest API ga drži aktivnim dok traje cela sesija, ne samo fetch).
+     */
+    skipUserGate?: boolean;
+  }
 ): Promise<{ candles: BacktestCandle[]; progress: FetchProgress }> {
   const resolution = resolutionFromTimeframe(timeframe);
   const policy = resolutionPolicy(resolution);
@@ -322,7 +372,10 @@ export async function ensureBacktestCandles(
   }
 
   // 3. Fetch the full window (or the unfetched tail) from Capital.com, paged.
-  //    This is a deliberate, user-triggered operation → set the backtest gate
+  //    PER-USER gate: pauzira SAMO ovog korisnika, nikad ostale naloge.
+  if (!opts?.skipUserGate) {
+    setUserBacktestActive(userId, true, `Pre-fetching ${cappedDays}d ${resolution} for ${pair}`);
+  }
   //    so live auto-execution pauses while the bucket is draining.
   setBacktestGate(true, `Pre-fetching ${cappedDays}d ${resolution} for ${pair}`);
 
@@ -360,7 +413,8 @@ export async function ensureBacktestCandles(
 
     if (opts?.onPage) opts.onPage(progress);
   } finally {
-    setBacktestGate(false);
+    // Skini per-user flag (samo ovog korisnika) — osim ako ga pozivalac drži sam.
+    if (!opts?.skipUserGate) setUserBacktestActive(userId, false);
   }
 
   // 4. Merge cached + fresh, sort ascending, return.
