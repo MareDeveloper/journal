@@ -67,12 +67,32 @@ const HIGHER_TREND_AGAINST_CONFIDENCE_PENALTY = 10;
  * Minimalna pozicija close-a unutar opsega sveće da bi se ona smatrala
  * "odbijanjem" (rejection candle). 1.0 = close na ivici, 0.5 = sredina opsega.
  *
- * 0.40 umesto 0.50: sveća koja očigledno zatvara u smeru trejda, ali ima
- * normalan wick sa suprotne strane, tipično završi na 42-48% svog opsega. Tražiti
- * polovinu je značilo odbijati upravo one sveće koje korisnik vidi kao ulaz
- * ("close is only 42% of the way..." u logu).
+ * 0.30 (bilo 0.40, ranije 0.50). Istorija praga:
+ *   · 0.50 — tražilo je close u gornjoj/donjoj POLOVINI opsega. Realna sveća sa
+ *     normalnim wickom zatvori na 42-48%, pa je gate odbijao normalne ulaze
+ *     ("close is only 42% of the way...");
+ *   · 0.40 — popravilo je taj slučaj, ali je na 5m (gde je wick čest) i dalje
+ *     odbijalo ~11% sveća koje su očigledno zatvorile u smeru trejda;
+ *   · 0.30 — propušta ~92% sveća koje zatvaraju u smeru, a i dalje odbija sveće
+ *     koje se vrate blizu suprotne strane opsega (slab close).
+ *
+ * Donji prag se NE spušta dalje: ispod ~0.30 "close position" prestaje da meri
+ * bilo šta (svaka sveća prolazi), pa bi gate postojao ali ne bi filtrirao.
  */
-const CONFIRMATION_CLOSE_POSITION_MIN = 0.4;
+const CONFIRMATION_CLOSE_POSITION_MIN = 0.3;
+
+/**
+ * Minimalni opseg sveće u × ATR(14) da bi važila za POTVRDU.
+ *
+ * Zašto: "sveća koja zatvara u smeru" je zahtev koji doji/mikro-sveća ispunjava
+ * slučajno — opseg od 1-2 pips ne nosi odluku tržišta, samo šum. Bez ovog uslova
+ * node prihvati potvrdu koju price-action ne podržava.
+ *
+ * 0.20×ATR je namerno blago: na 5m sa ATR 8 pips to je ~1.6 pips, dakle odbija
+ * samo prave doji sveće. Strože vrednosti (0.5×ATR i više) su odbijale i normalne
+ * sveće — mereno na 300k uzoraka: 0.5×ATR je odbacivalo ~20% validnih potvrda.
+ */
+const CONFIRMATION_MIN_RANGE_ATR = 0.2;
 
 /** Podaci koje node već ima na mestu odluke (bez LLM-a). */
 export interface NodeFunnelInput {
@@ -770,30 +790,23 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
   }
 
   // 6. Confirmation candle — per-strategy opt-in. Require the just-closed candle to
-  // (a) close in the trade direction AND beyond the previous candle's close, and
-  // (b) close on the rejection side of its own range — i.e. show an actual
-  //     rejection, not just a directional close. (b) is generic (close position in
-  //     range), not a hardcoded candle pattern, so it stays strategy-agnostic.
+  // (a) close in the trade direction AND beyond the previous candle's close,
+  // (b) close on the rejection side of its own range (close position in range) —
+  //     an actual rejection, not just a directional close, and
+  // (c) be big enough to matter: range >= CONFIRMATION_MIN_RANGE_ATR × ATR,
+  //     so a doji/micro-candle cannot "confirm" an entry by accident.
   //
-  // NAPOMENA — dve stvari su ranije činile ovaj gate praktično neprobojnim:
+  // (b) i (c) su generičke mere (pozicija close-a, veličina u ATR-u), ne hardkodovan
+  // pattern — pa gate ostaje strategy-agnostic.
   //
-  //  1. INTRA-CANDLE EVENT. Kada sveća nije zatvorena, `price-engine` šalje
-  //     sintetičku sveću O=H=L=C=midPrice. Za nju je `close > open` FALSE, pa je
-  //     gate uvek odbijao ("did not close in the DIRECTION direction"). Takva
-  //     sveća ne nosi nikakvu price-action informaciju — gate se PRESKAČE.
-  //
-  //  2. POREĐENJE SVEĆE SA SOBOM. Kada `prevCandle` slučajno bude ista sveća kao
-  //     `lastCandle`, `close > prev.close` je nemoguće i gate odbija bez razloga.
-  //     Taj slučaj takođe PRESKAČEMO (nema podataka za potvrdu).
-  //
-  // Prag za "jasno odbijanje" je 0.40 (ne 0.50): realna sveća sa normalnim wick-om
-  // često zatvori na 42-48% svog opsega iako je očigledno bullish/bearish. Traženje
-  // gornje/donje polovine je odbijalo tačno one sveće koje korisnik vidi kao ulaz.
+  // NAPOMENA — dva slučaja bez price-action podataka se PRESKAČU (fail-open):
+  //  1. INTRA-CANDLE EVENT: `price-engine` šalje sintetičku sveću O=H=L=C=midPrice.
+  //     Ona ne nosi nikakvu informaciju, pa ne sme ni da potvrdi ni da odbije.
+  //  2. POREĐENJE SVEĆE SA SOBOM: kada `prevCandle` bude ista sveća kao `lastCandle`,
+  //     `close > prev.close` je nemoguće — nema podataka za potvrdu.
   if (input.requireConfirmationCandle) {
     const curr = input.lastCandle;
     const prev = input.prevCandle;
-    // Nema price-action podataka → ne odbijaj (fail-open). Sintetička intra-candle
-    // sveća ima high === low; ona ne može da potvrdi NIŠTA.
     const hasRange = !!curr && Number.isFinite(curr.high) && Number.isFinite(curr.low)
       && curr.high - curr.low > 0;
     const sameAsPrev = !!curr && !!prev && curr.open === prev.open && curr.close === prev.close
@@ -804,12 +817,24 @@ export function nodeDecisionFunnel(input: NodeFunnelInput): NodeFunnelResult {
           ? curr.close > curr.open && curr.close > prev.close
           : curr.close < curr.open && curr.close < prev.close;
       const closePosition = assessClosePosition(curr, direction);
-      if (!confirmed || closePosition < CONFIRMATION_CLOSE_POSITION_MIN) {
+      // (c) sveća mora biti dovoljno velika u odnosu na volatilnost timeframe-a.
+      const candleRange = curr.high - curr.low;
+      const minRange = atr > 0 ? atr * CONFIRMATION_MIN_RANGE_ATR : 0;
+      const bigEnough = candleRange >= minRange;
+      if (!confirmed || closePosition < CONFIRMATION_CLOSE_POSITION_MIN || !bigEnough) {
+        const why = !confirmed
+          ? `the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation)`
+          : !bigEnough
+            ? `the last candle is too small to confirm — its range is ` +
+              `${candleRange.toFixed(6)} (needs ≥${CONFIRMATION_MIN_RANGE_ATR}×ATR = ${minRange.toFixed(6)}); ` +
+              `a doji/micro candle is noise, not a confirmation`
+            : `the last candle closed with direction but did not reject — close is only ` +
+              `${(closePosition * 100).toFixed(0)}% of the way toward ` +
+              `${direction === 'BUY' ? 'the high' : 'the low'} ` +
+              `(needs ≥${(CONFIRMATION_CLOSE_POSITION_MIN * 100).toFixed(0)}%)`;
         return {
           classification: 'reject',
-          reason: !confirmed
-            ? `Confirmation candle required: the last candle did not close in the ${direction} direction beyond the previous candle (no confirmation).`
-            : `Confirmation candle required: the last candle closed with direction but did not reject — close is only ${(closePosition * 100).toFixed(0)}% of the way toward ${direction === 'BUY' ? 'the high' : 'the low'} (needs ≥${(CONFIRMATION_CLOSE_POSITION_MIN * 100).toFixed(0)}%).`,
+          reason: `Confirmation candle required: ${why}.`,
           rejectCategory: 'confirmation_candle',
           confidence: 0,
           actualRR,

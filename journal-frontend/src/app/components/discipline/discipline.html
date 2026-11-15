@@ -629,7 +629,7 @@
                         <span>Require a confirmation candle</span>
                     </label>
                     <p class="text-hint">
-                        When enabled, entry is allowed only after a candle closes in the trade direction beyond the previous candle (signal candle → confirmation candle).
+                        When enabled, entry is allowed only after a candle closes in the trade direction beyond the previous candle (signal candle → confirmation candle) <strong>and</strong> closes in the reaction side of its own range (upper part for a buy, lower part for a sell). A doji or a tiny candle cannot confirm — it must be at least 0.2×ATR tall.
                     </p>
                 </div>
 
