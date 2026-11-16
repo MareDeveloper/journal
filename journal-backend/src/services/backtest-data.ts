@@ -196,6 +196,80 @@ export function mapPairToEpic(pair: string, opts?: MapPairToEpicOptions): string
 }
 
 /**
+ * Known Capital.com EPICs for instruments whose display name does NOT map to the
+ * EPIC by simply stripping spaces.
+ *
+ * Why this exists: the instrument list comes from Capital's own market catalogue,
+ * which returns names such as "Brent Crude Oil Spot". Stripping spaces yields
+ * `BRENTCRUDEOILSPOT`, which is not a valid EPIC, so `/prices/...` answered 404 and
+ * the chart stayed empty. Previously the only recovery was the runtime market
+ * search, which also could not match these names (it looked for a `BASE/QUOTE`
+ * split that commodities and indices do not have) and fell through to the same
+ * bogus guess.
+ *
+ * Keyed by the space-stripped uppercase name, because that is what the catalogue
+ * names normalise to.
+ */
+const KNOWN_EPICS: Record<string, string> = {
+  // --- Energy ---
+  BRENTCRUDEOILSPOT: 'BRENTOIL',
+  BRENTOILSPOT: 'BRENTOIL',
+  BRENTOIL: 'BRENTOIL',
+  WTICRUDEOILSPOT: 'OIL_CRUDE',
+  WTIUSD: 'OIL_CRUDE',
+  CRUDEOILSPOT: 'OIL_CRUDE',
+  OIL: 'OIL_CRUDE',
+  NATURALGASSPOT: 'NATURALGAS',
+  NATGAS: 'NATURALGAS',
+  // --- Metals ---
+  COPPERSPOT: 'COPPER',
+  PLATINUMSPOT: 'PLATINUM',
+  PALLADIUMSPOT: 'PALLADIUM',
+  // --- Indices ---
+  US500: 'US500',
+  US500SPOT: 'US500',
+  US500CASH: 'US500',
+  US100: 'US100',
+  US100SPOT: 'US100',
+  USTECH100: 'US100',
+  US30: 'US30',
+  US30SPOT: 'US30',
+  DOWJONES: 'US30',
+  GERMANY40: 'DE40',
+  GER40: 'DE40',
+  DAX40: 'DE40',
+  UK100: 'UK100',
+  FTSE100: 'UK100',
+  FRANCE40: 'FR40',
+  CAC40: 'FR40',
+  HONGKONG50: 'HK50',
+  HK50: 'HK50',
+  JAPAN225: 'JP225',
+  JP225: 'JP225',
+  NETHERLANDS25: 'NL25',
+  SPAIN35: 'ES35',
+  AUSTRALIA200: 'AU200',
+  SWISS20: 'CH20',
+  US2000: 'US2000',
+  RUSSELL2000: 'US2000',
+  // --- Crypto (Capital naming) ---
+  BITCOIN: 'BTCUSD',
+  ETHEREUM: 'ETHUSD',
+  RIPPLE: 'XRPUSD',
+  LITECOIN: 'LTCUSD',
+  DOGECOIN: 'DOGUSD',
+};
+
+/**
+ * Capital EPIC for a pair, when we know it deterministically. Returns `undefined`
+ * when the pair still needs a runtime market search.
+ */
+export function knownEpic(pair: string): string | undefined {
+  const key = pair.trim().toUpperCase().replace(/[\s/]+/g, '');
+  return KNOWN_EPICS[key];
+}
+
+/**
  * Runtime memo of "pair name → real Capital EPIC" so instruments that need a
  * Capital market search (commodities, indexes, non ticker-style names) only pay
  * for that lookup once per server process.
@@ -238,6 +312,15 @@ export async function resolveBacktestEpic(
   if (isFastEpic(pair, naive)) return naive;
   const key = pair.trim().toUpperCase();
   if (RESOLVED_EPICS[key]) return RESOLVED_EPICS[key];
+
+  // Deterministicka mapa za instrumente čije ime iz kataloga NE daje validan EPIC
+  // prostim uklanjanjem razmaka ("Brent Crude Oil Spot" → BRENTOIL, ne
+  // BRENTCRUDEOILSPOT). Bez ovoga je /prices vraćao 404 i chart je ostajao prazan.
+  const known = knownEpic(pair);
+  if (known) {
+    RESOLVED_EPICS[key] = known;
+    return known;
+  }
 
   try {
     const { resolveEpic } = await import('../api/agent/services/market-data.js');
@@ -511,6 +594,18 @@ async function fetchPage(
     const ownerId = owner?.id ?? null;
     if (ownerId === null || ownerId === userId) {
       strapi.log.warn(`[BacktestData] Failed to fetch ${resolution} ${epic} for user ${userId}: ${firstErr.message}`);
+      // Ako je EPIC bio samo nagađanje (nije iz determinističke mape ni iz fast-mapa),
+      // ne pamtimo ga — sledeći poziv treba ponovo da pokuša razrešavanje, inače
+      // pogrešan guess trajno zatruje keš do restarta procesa.
+      // Ovde imamo samo `epic` (ne `pair`), pa brišemo svaki keš-unos koji pokazuje
+      // na njega.
+      const isGuessed = !Object.values(KNOWN_EPICS).includes(epic)
+        && !/^[A-Z]{6}$/.test(epic);
+      if (isGuessed) {
+        for (const [k, v] of Object.entries(RESOLVED_EPICS)) {
+          if (v === epic) delete RESOLVED_EPICS[k];
+        }
+      }
       return [];
     }
 
