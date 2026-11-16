@@ -54,6 +54,16 @@ export interface StyleProfile {
   maxCostR: number;
   /** Prozor sveća za detekciju S/D i S/R zona. */
   zoneLookback: number;
+  /**
+   * Da li stil KORISTI zone kao uslov za ulaz. Default `true` (vidi `styleUsesZones`).
+   *
+   * `false` (scalping) = stil se zasniva isključivo na korisnikovoj strategiji.
+   * `checkSetup` tada ne vraća rano kad nema zona, a LLM prompt označava zone kao
+   * "not used". Zone se i dalje računaju za druge stilove i intra-candle detection.
+   *
+   * Opciono da ne bi svaki profil morao da ga navede — samo onaj koji odstupa.
+   */
+  useZones?: boolean;
   /** Koliko sveća LLM dobija kao kontekst. */
   llmCandles: number;
   /** Bazni RR koji se traži (pre dinamičkih korekcija). */
@@ -163,8 +173,20 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
    * Range NIJE neprijatelj (radi se na mikrostrukturi), ali ilikvidne sesije jesu.
    */
   scalping: {
-    slCapAtr: 1.5,
-    minSlSpreadMult: 3,          // stop bar 3× spread, inače ga spread „šeta"
+    // CAP: 1.5 → 2.8.
+    //
+    // 1.5×ATR je bio najuži cap od svih stilova, pa je odbijao trejdove zbog
+    // mikronskih razlika između strukturnog SL-a i cap-a (vidi SL_CAP_TOLERANCE).
+    // 2.8 daje scalper-u prostor da postavi stop iza realne strukture, a i dalje
+    // ostaje STROGO uži od swing-a (3.0) — scalping ne sme da se pretvori u swing.
+    slCapAtr: 2.8,
+    // FLOOR: 3 → 1.5.
+    //
+    // Uz cap 2.8×ATR, `3×spread` je redovno premašivao cap na instrumentima sa
+    // širim spreadom (silver, ETH, egzotika) i tako odbijao SVE ulaze. 1.5×spread
+    // i dalje drži stop izvan spread-a, a nemoguće slučajeve hvata `maxCostR`
+    // (spread+komisija > 25% R) — to je pravo mesto za tu proveru, ne SL reject.
+    minSlSpreadMult: 1.5,
     maxCostR: 0.25,              // spread+komisija < 25% R
     zoneLookback: 30,
     llmCandles: 60,
@@ -189,6 +211,19 @@ export const STYLE_PROFILES: Record<TradingStyle, StyleProfile> = {
     flatEmaSepAtr: 0.35,         // <0.35×ATR = zalepljene
     chopRatio: 0.55,
     chopAtrEfficiency: 0.40,     // 0.55 je odbijalo trendove sa normalnim pullback-om
+    /**
+     * Scalping NE koristi zone.
+     *
+     * Stil se zasniva ISKLJUČIVO na strategiji koju korisnik unese. Bez ovoga je
+     * `auto-trader` vraćao ranije kad nije bilo zone (`if (!zones?.length) return`)
+     * i LLM je dobijao "CALCULATED ENTRY ZONES" kao obavezan kriterijum — pa je
+     * scalping tražio S/D zonu koju mu strategija uopšte ne propisuje.
+     *
+     * Kada je `false`: zone se i dalje izračunavaju (koriste ih drugi stilovi i
+     * intra-candle touch detection), ali NISU uslov za ulaz i prompt ih eksplicitno
+     * označava kao "not used" — kriterijum je samo strategija.
+     */
+    useZones: false,
   },
   /**
    * DAY TRADING — intraday, ali sa pravim pokretom. Traži potvrdu sveće i trend,
@@ -353,6 +388,17 @@ export function normalizeStyle(style?: string | null): TradingStyle {
 /** Profil za stil (nikad ne vraća undefined). */
 export function getStyleProfile(style?: string | null): StyleProfile {
   return STYLE_PROFILES[normalizeStyle(style)];
+}
+
+/**
+ * Da li stil koristi zone kao uslov za ulaz.
+ *
+ * Default `true` — samo `scalping` je izuzetak (zasniva se isključivo na strategiji).
+ * Izvučeno u funkciju da `auto-trader` i prompt dele ISTO pravilo, umesto da svako
+ * poredi string `'scalping'` (lako se raziđu).
+ */
+export function styleUsesZones(style?: string | null): boolean {
+  return getStyleProfile(style).useZones !== false;
 }
 
 /** Koliko milisekundi traje jedna sveća datog timeframe-a ('5m' → 300000). */
