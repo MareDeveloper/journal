@@ -244,6 +244,26 @@ export async function resolveEpic(
         const nameContainsQuote = normName.includes(quoteCurrency) || rawName.includes(quoteCurrency.toLowerCase());
         if (nameContainsBase && nameContainsQuote) return true;
       }
+
+      // Strategy C2: nema "/" (commodities, indeksi — "BRENT OIL SPOT", "US 500").
+      // Ranije je ovaj slučaj PROPADAO: uslov je zahtevao i quote valutu, pa su
+      // takvi instrumenti uvek padali na naive guess ("BRENTOILSPOT") → 404 i
+      // prazan chart.
+      //
+      // Pravilo: svaka ZNAČAJNA reč našeg naziva mora postojati u Capital imenu.
+      // SPOT/CASH/FUTURES/INDEX se ignorišu — Capital ih nedosledno dodaje.
+      if (baseCurrency && !quoteCurrency) {
+        const IGNORED = new Set(['SPOT', 'CASH', 'FUTURES', 'INDEX']);
+        const words = baseCurrency
+          .split(/\s+/)
+          .map((w) => w.replace(/[^A-Z0-9]/gi, '').toUpperCase())
+          .filter((w) => w.length > 1 && !IGNORED.has(w));
+        if (words.length > 0) {
+          const haystack = normName.replace(/[^A-Z0-9]/g, '');
+          const epicHay = normEpic.replace(/[^A-Z0-9]/g, '');
+          if (words.every((w) => haystack.includes(w) || epicHay.includes(w))) return true;
+        }
+      }
       
       // Strategy D: Raw name (with spaces) matches our normalized input
       // This handles edge cases where Capital uses different naming

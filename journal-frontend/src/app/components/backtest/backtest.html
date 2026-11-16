@@ -1,0 +1,371 @@
+<navbar title="Backtest Replay"></navbar>
+
+<div class="backtest-page">
+  <!-- Header -->
+  <div class="page-header">
+    <div>
+      <h1>Backtest Replay</h1>
+      <p class="page-subtitle">
+        Step through historical candles, then play them forward at your own speed.
+        Simulation and statistics arrive in the next step — for now this is the replay engine.
+      </p>
+    </div>
+    <div class="header-badges">
+      <span class="badge"><i class="fa-solid fa-clock-rotate-left"></i> 15m default (day trading)</span>
+      <span class="badge badge-muted" *ngIf="maxDays > 0">
+        <i class="fa-solid fa-database"></i> {{ selectedTimeframe }} · up to {{ maxDays }}d
+      </span>
+    </div>
+  </div>
+
+  <!-- Controls -->
+  <div class="card controls-card">
+    <div class="control">
+      <label for="bt-pair">Instrument</label>
+      <select id="bt-pair" [(ngModel)]="selectedPair" [disabled]="loading">
+        <!-- Grupisano po kategoriji, isti izvor kao Trading Settings -->
+        <ng-container *ngIf="instrumentsByCategory.length > 0; else flatPairs">
+          <optgroup *ngFor="let g of instrumentsByCategory" [label]="g.label">
+            <option *ngFor="let i of g.items" [value]="i.pair">{{ i.pair }}</option>
+          </optgroup>
+        </ng-container>
+        <ng-template #flatPairs>
+          <option *ngFor="let p of pairs" [value]="p">{{ p }}</option>
+        </ng-template>
+        <option *ngIf="pairs.length === 0" value="" disabled>No instruments available</option>
+      </select>
+    </div>
+
+    <div class="control">
+      <label for="bt-tf">Timeframe</label>
+      <select id="bt-tf" [(ngModel)]="selectedTimeframe" (ngModelChange)="onTimeframeChange()" [disabled]="loading">
+        <option *ngFor="let t of timeframes" [value]="t.timeframe">
+          {{ t.timeframe }} — up to {{ t.maxDays }}d (~{{ t.approxCandles }} candles)
+        </option>
+      </select>
+    </div>
+
+    <button class="btn btn-primary" (click)="loadCandles()" [disabled]="loading || !selectedPair">
+      <i class="fa-solid" [ngClass]="loading ? 'fa-spinner fa-spin' : 'fa-download'"></i>
+      {{ loading ? 'Loading…' : 'Load candles' }}
+    </button>
+  </div>
+
+  <!-- Status -->
+  <p class="status is-error" *ngIf="error"><i class="fa-solid fa-triangle-exclamation"></i> {{ error }}</p>
+  <p class="status is-info" *ngIf="message && !error"><i class="fa-solid fa-circle-info"></i> {{ message }}</p>
+
+  <!-- Chart + side panel -->
+  <div class="workspace">
+    <div class="card chart-card">
+      <!-- DRAWING TOOLBAR (Faza 2) -->
+      <div class="draw-toolbar">
+        <div class="tool-group">
+          <button
+            *ngFor="let t of drawingTools"
+            class="tool-btn"
+            [class.active]="activeTool === t.id"
+            (click)="selectTool(t.id)"
+            [title]="t.title">
+            <i class="fa-solid" [ngClass]="t.icon"></i>
+            <span>{{ t.label }}</span>
+          </button>
+        </div>
+
+        <div class="tool-group">
+          <button
+            *ngFor="let c of drawingColors"
+            class="color-dot"
+            [class.active]="drawingColor === c"
+            [style.background]="c"
+            (click)="setDrawingColor(c)"
+            [title]="'Draw in ' + c">
+          </button>
+        </div>
+
+        <div class="tool-group tool-actions">
+          <button class="tool-btn" (click)="undoDrawing()" [disabled]="!canUndoDrawing" title="Undo (Ctrl+Z)">
+            <i class="fa-solid fa-rotate-left"></i>
+          </button>
+          <button class="tool-btn" (click)="clearDrawings()" [disabled]="drawingCount === 0" title="Clear all drawings">
+            <i class="fa-solid fa-trash-can"></i>
+          </button>
+          <span class="draw-count" *ngIf="drawingCount > 0">{{ drawingCount }} drawing{{ drawingCount === 1 ? '' : 's' }}</span>
+        </div>
+
+        <span class="tool-hint" *ngIf="activeTool !== 'none'">
+          <i class="fa-solid fa-hand-pointer"></i>
+          Click the chart to place points · right-click to cancel
+        </span>
+
+        <!-- Selekcija: prikaz kad je crtež izabran (alat neaktivan) -->
+        <div class="selection-bar" *ngIf="hasSelection && activeTool === 'none'">
+          <i class="fa-solid fa-arrows-up-down-left-right"></i>
+          <input
+            type="text"
+            [(ngModel)]="selectedLabel"
+            (keyup.enter)="applyLabelToSelection()"
+            placeholder="Label (Enter to apply)"
+            maxlength="40" />
+          <button class="tool-btn" (click)="applyLabelToSelection()" title="Apply label">
+            <i class="fa-solid fa-check"></i>
+          </button>
+          <button
+            class="tool-btn"
+            *ngIf="selectionCanExtend"
+            [class.active]="selectionExtended"
+            (click)="toggleExtendSelection()"
+            title="Extend to the right (into the future)">
+            <i class="fa-solid fa-arrow-right-long"></i>
+          </button>
+          <button class="tool-btn danger" (click)="deleteSelected()" title="Delete this drawing">
+            <i class="fa-solid fa-trash-can"></i>
+          </button>
+        </div>
+      </div>
+
+      <div class="chart-wrap">
+        <div class="chart-host" #chartHost></div>
+        <!-- Overlay za crtanje — leži IZNAD charta; prima klikove samo kad je alat aktivan -->
+        <canvas
+          #drawingCanvas
+          class="drawing-canvas"
+          [class.drawing-active]="activeTool !== 'none'"
+          [class.has-selection]="hasSelection"
+          (click)="onCanvasClick($event)"
+          (mousedown)="onCanvasMouseDown($event)"
+          (mousemove)="onCanvasMouseMove($event)"
+          (mouseup)="onCanvasMouseUp()"
+          (mouseleave)="onCanvasMouseUp()"
+          (contextmenu)="onCanvasContextMenu($event)">
+        </canvas>
+      </div>
+
+      <!-- Replay bar -->
+      <div class="replay-bar">
+        <div class="replay-buttons">
+          <button class="icon-btn" (click)="resetReplay()" [disabled]="totalCandles === 0" title="Restart">
+            <i class="fa-solid fa-rotate-left"></i>
+          </button>
+          <button class="icon-btn" (click)="stepBack()" [disabled]="totalCandles === 0 || replay.cursor <= 0" title="Step back">
+            <i class="fa-solid fa-backward-step"></i>
+          </button>
+          <button class="icon-btn play-btn" (click)="togglePlay()" [disabled]="totalCandles === 0" [title]="replay.playing ? 'Pause' : 'Play'">
+            <i class="fa-solid" [ngClass]="replay.playing ? 'fa-pause' : 'fa-play'"></i>
+          </button>
+          <button class="icon-btn" (click)="step()" [disabled]="totalCandles === 0" title="Step forward">
+            <i class="fa-solid fa-forward-step"></i>
+          </button>
+        </div>
+
+        <div class="speed-group">
+          <span class="speed-label">Speed</span>
+          <button
+            *ngFor="let s of speeds"
+            class="speed-btn"
+            [class.active]="replay.speed === s"
+            (click)="setSpeed(s)"
+            [disabled]="totalCandles === 0">
+            {{ s }}×
+          </button>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-track">
+            <div class="progress-fill" [style.width.%]="progressPct"></div>
+          </div>
+          <span class="progress-label">{{ visibleLabel }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Info panel -->
+    <div class="side">
+      <!-- TRADE PANEL (Korak 3) -->
+      <div class="card trade-card">
+        <h3>Simulate a trade</h3>
+
+        <ng-container *ngIf="!openTrade; else openTradeBox">
+          <div class="trade-form">
+            <div class="form-row">
+              <label for="bt-sl">Stop-loss</label>
+              <div class="input-wrap">
+                <input id="bt-sl" type="number" step="any" [(ngModel)]="formStopLoss" placeholder="0.00000" />
+                <button class="mini-btn" type="button" (click)="suggestLevels('BUY')" title="Suggest levels from ATR">
+                  <i class="fa-solid fa-wand-magic-sparkles"></i>
+                </button>
+              </div>
+            </div>
+            <div class="form-row">
+              <label for="bt-tp">Take-profit</label>
+              <input id="bt-tp" type="number" step="any" [(ngModel)]="formTakeProfit" placeholder="0.00000" />
+            </div>
+
+            <p class="entry-hint">
+              Entry = current close
+              <strong *ngIf="currentCandle">{{ formatPrice(currentCandle.close) }}</strong>
+            </p>
+
+            <div class="trade-buttons">
+              <button class="btn btn-buy" (click)="openSimTrade('BUY')" [disabled]="!currentCandle">
+                <i class="fa-solid fa-arrow-up"></i> BUY
+              </button>
+              <button class="btn btn-sell" (click)="openSimTrade('SELL')" [disabled]="!currentCandle">
+                <i class="fa-solid fa-arrow-down"></i> SELL
+              </button>
+            </div>
+
+            <p class="form-error" *ngIf="formError">
+              <i class="fa-solid fa-triangle-exclamation"></i> {{ formError }}
+            </p>
+            <p class="hint">SL/TP are yours — the simulator only tracks whether price reaches them.</p>
+          </div>
+        </ng-container>
+
+        <ng-template #openTradeBox>
+          <div class="open-trade" [class.is-buy]="openTrade!.direction === 'BUY'" [class.is-sell]="openTrade!.direction === 'SELL'">
+            <div class="open-head">
+              <span class="dir-badge">{{ openTrade!.direction }}</span>
+              <span class="open-r" [ngClass]="rClass(unrealizedR)">{{ formatR(unrealizedR) }}</span>
+            </div>
+            <div class="info-row"><span>Entry</span><strong>{{ formatPrice(openTrade!.entry) }}</strong></div>
+            <div class="info-row"><span>Stop-loss</span><strong class="down">{{ formatPrice(openTrade!.stopLoss) }}</strong></div>
+            <div class="info-row"><span>Take-profit</span><strong class="up">{{ formatPrice(openTrade!.takeProfit) }}</strong></div>
+            <div class="info-row"><span>Price now</span><strong>{{ formatPrice(currentCandle?.close) }}</strong></div>
+            <button class="btn btn-close" (click)="closeSimTrade()">
+              <i class="fa-solid fa-xmark"></i> Close manually
+            </button>
+          </div>
+        </ng-template>
+      </div>
+
+      <!-- STATISTICS -->
+      <div class="card stats-card">
+        <h3>Statistics</h3>
+        <div class="stats-grid">
+          <div class="stat"><span>Trades</span><strong>{{ stats.trades }}</strong></div>
+          <div class="stat"><span>Win rate</span><strong>{{ stats.winRate === null ? '—' : stats.winRate + '%' }}</strong></div>
+          <div class="stat"><span>Wins</span><strong class="up">{{ stats.wins }}</strong></div>
+          <div class="stat"><span>Losses</span><strong class="down">{{ stats.losses }}</strong></div>
+          <div class="stat wide"><span>Total R</span><strong [ngClass]="rClass(stats.totalR)">{{ formatR(stats.totalR) }}</strong></div>
+          <div class="stat wide"><span>Avg R</span><strong [ngClass]="rClass(stats.avgR)">{{ formatR(stats.avgR) }}</strong></div>
+          <div class="stat"><span>Best</span><strong class="up">{{ formatR(stats.bestR) }}</strong></div>
+          <div class="stat"><span>Worst</span><strong class="down">{{ formatR(stats.worstR) }}</strong></div>
+        </div>
+
+        <ng-container *ngIf="stats.trades > 0">
+          <div class="info-divider"></div>
+          <h4 class="sub-head">By session</h4>
+          <ng-container *ngFor="let s of sessionOrder">
+            <div class="session-row" *ngIf="stats.bySession[s].trades > 0">
+              <span class="sess-name">{{ sessionLabel(s) }}</span>
+              <span class="sess-trades">{{ stats.bySession[s].trades }}t</span>
+              <span class="sess-wr">{{ stats.bySession[s].winRate }}%</span>
+              <span class="sess-r" [ngClass]="rClass(stats.bySession[s].totalR)">{{ formatR(stats.bySession[s].totalR) }}</span>
+            </div>
+          </ng-container>
+
+          <div class="info-divider"></div>
+          <h4 class="sub-head">By direction</h4>
+          <div class="session-row">
+            <span class="sess-name">BUY</span>
+            <span class="sess-trades">{{ stats.byDirection.BUY.trades }}t</span>
+            <span class="sess-wr">{{ stats.byDirection.BUY.winRate === null ? '—' : stats.byDirection.BUY.winRate + '%' }}</span>
+            <span class="sess-r" [ngClass]="rClass(stats.byDirection.BUY.totalR)">{{ formatR(stats.byDirection.BUY.totalR) }}</span>
+          </div>
+          <div class="session-row">
+            <span class="sess-name">SELL</span>
+            <span class="sess-trades">{{ stats.byDirection.SELL.trades }}t</span>
+            <span class="sess-wr">{{ stats.byDirection.SELL.winRate === null ? '—' : stats.byDirection.SELL.winRate + '%' }}</span>
+            <span class="sess-r" [ngClass]="rClass(stats.byDirection.SELL.totalR)">{{ formatR(stats.byDirection.SELL.totalR) }}</span>
+          </div>
+        </ng-container>
+
+        <ng-container *ngIf="recentTrades.length > 0">
+          <div class="info-divider"></div>
+          <h4 class="sub-head">Recent</h4>
+          <div class="trade-row" *ngFor="let t of recentTrades">
+            <span class="tr-dir" [class.is-buy]="t.direction === 'BUY'" [class.is-sell]="t.direction === 'SELL'">{{ t.direction }}</span>
+            <span class="tr-out">{{ t.outcome }}</span>
+            <span class="tr-r" [ngClass]="rClass(t.rMultiple)">{{ formatR(t.rMultiple) }}</span>
+          </div>
+        </ng-container>
+
+        <p class="empty" *ngIf="stats.trades === 0">No closed trades yet.</p>
+      </div>
+
+      <!-- SAVED SESSIONS (Korak 4) -->
+      <div class="card sessions-card">
+        <h3>Sessions</h3>
+
+        <div class="save-row">
+          <input
+            type="text"
+            [(ngModel)]="sessionName"
+            placeholder="Session name (optional)"
+            maxlength="60" />
+          <button class="btn btn-save" (click)="saveSession()" [disabled]="!selectedPair" title="Save to browser storage">
+            <i class="fa-solid fa-floppy-disk"></i> Save
+          </button>
+        </div>
+
+        <p class="storage-msg" *ngIf="storageMessage">
+          <i class="fa-solid fa-circle-info"></i> {{ storageMessage }}
+        </p>
+
+        <div class="info-divider"></div>
+
+        <div class="session-list" *ngIf="savedSessions.length > 0; else noSessions">
+          <div class="saved-item" *ngFor="let s of savedSessions">
+            <button class="saved-main" (click)="loadSession(s)" [title]="'Load ' + s.name">
+              <span class="saved-name">{{ s.name }}</span>
+              <span class="saved-meta">{{ s.pair }} · {{ s.timeframe }} · {{ sessionSummary(s) }}</span>
+              <span class="saved-date">{{ formatSavedAt(s.savedAt) }}</span>
+            </button>
+            <button class="saved-del" (click)="deleteSession(s, $event)" title="Delete">
+              <i class="fa-solid fa-trash-can"></i>
+            </button>
+          </div>
+        </div>
+        <ng-template #noSessions>
+          <p class="empty">No saved sessions yet.</p>
+        </ng-template>
+
+        <button class="btn btn-new" (click)="newSession()">
+          <i class="fa-solid fa-plus"></i> New session
+        </button>
+
+        <p class="hint">
+          Sessions are stored in this browser only. Candles are re-fetched from the
+          cache on load, so a saved session is a few KB.
+        </p>
+      </div>
+
+      <!-- Current candle + session -->
+      <div class="card info-card">
+      <h3>Current candle</h3>
+      <ng-container *ngIf="currentCandle; else noCandle">
+        <div class="info-row"><span>Time</span><strong>{{ formatTime(currentCandle.time) }} UTC</strong></div>
+        <div class="info-row"><span>Open</span><strong>{{ formatPrice(currentCandle.open) }}</strong></div>
+        <div class="info-row"><span>High</span><strong class="up">{{ formatPrice(currentCandle.high) }}</strong></div>
+        <div class="info-row"><span>Low</span><strong class="down">{{ formatPrice(currentCandle.low) }}</strong></div>
+        <div class="info-row"><span>Close</span><strong>{{ formatPrice(currentCandle.close) }}</strong></div>
+      </ng-container>
+      <ng-template #noCandle>
+        <p class="empty">Load candles to begin.</p>
+      </ng-template>
+
+      <div class="info-divider"></div>
+
+      <h3>Session</h3>
+      <div class="info-row"><span>Instrument</span><strong>{{ selectedPair || '—' }}</strong></div>
+      <div class="info-row"><span>Timeframe</span><strong>{{ selectedTimeframe }}</strong></div>
+      <div class="info-row"><span>Revealed</span><strong>{{ visibleLabel }}</strong></div>
+      <div class="info-row">
+        <span>Source</span>
+        <strong>{{ servedFromCache ? 'Cache (0 API calls)' : 'Capital.com' }}</strong>
+      </div>
+      </div>
+    </div>
+  </div>
+</div>

@@ -56,6 +56,13 @@ export const routes: Routes = [
         canActivate: [authGuard]
     },
     {
+        // Backtest Replay — dostupno svakom registrovanom korisniku (bez dodatnih
+        // permisija). Vidi backend `api/backtest` (per-user candle API).
+        path: 'backtest',
+        loadComponent: () => import('./components/backtest/backtest').then(m => m.Backtest),
+        canActivate: [authGuard]
+    },
+    {
         path: 'settings',
         loadComponent: () => import('./components/settings/settings').then(m => m.Settings),
         canActivate: [authGuard]

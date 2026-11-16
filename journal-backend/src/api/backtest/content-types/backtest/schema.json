@@ -1,0 +1,30 @@
+{
+  "kind": "collectionType",
+  "collectionName": "backtest_snapshots",
+  "info": {
+    "singularName": "backtest",
+    "pluralName": "backtests",
+    "displayName": "Backtest Snapshot",
+    "description": "OPCIONO server-side čuvanje backtest sesija. Replay (crteži, simulirani trejdovi, statistika) primarno živi u browseru (LocalStorage); ova kolekcija postoji samo da bi Strapi registrovao `api/backtest` rute."
+  },
+  "options": {
+    "draftAndPublish": false,
+    "timestamps": true
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "user": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user",
+      "required": true
+    },
+    "name": {
+      "type": "string"
+    },
+    "payload": {
+      "type": "json",
+      "description": "Replay sesija: pair, timeframe, crteži, simulirani trejdovi, statistika."
+    }
+  }
+}

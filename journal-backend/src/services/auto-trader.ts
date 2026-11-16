@@ -17,7 +17,7 @@ import { SpreadCircuitBreaker, getSpreadCircuitBreaker } from './spread-circuit-
 import { resolveEpic as resolveEpicDynamic } from '../api/agent/services/market-data';
 import type { MarketContext } from '../api/agent/services/market-data';
 import { calculateSLTP, calculateATRFromCandles, calculateDynamicRR, STYLE_ZONE_LOOKBACK, DEFAULT_ZONE_LOOKBACK } from './sl-tp-calculator';
-import { styleCooldownMs, isWithinStyleSessions, getStyleProfile, normalizeStyle, timeframeMs } from './style-profile';
+import { styleCooldownMs, isWithinStyleSessions, getStyleProfile, normalizeStyle, timeframeMs, styleUsesZones } from './style-profile';
 import { nodeDecisionFunnel, assessZoneStrengthFromWidth, findPreviousCandle } from './node-decision';
 import type { TrendMode } from './node-decision';
 import { resolveSessionGateContext, normalizeInactiveSessions, getTradingSession, sessionLocalWindow, isStrategyGatedBySessions, sessionsBlockedByStyle, sessionsActiveNow } from './trading-sessions';
@@ -1012,7 +1012,18 @@ export class AutoTrader {
       }
     }
 
-    if (!zones || zones.length === 0) {
+    // ZONE GATE — preskočen za stilove koji ne koriste zone (scalping).
+    //
+    // Stil koji se zasniva ISKLJUČIVO na korisnikovoj strategiji ne sme da bude
+    // blokiran time što nema S/D zone. Ranije je ovaj `return` značio da scalping
+    // nikad ne stigne do LLM-a ako tržište trenutno nema prepoznatu zonu — pa se
+    // poruka "no zones found" pojavljivala umesto analize strategije.
+    if (!styleUsesZones(config.style) && (!zones || zones.length === 0)) {
+      state.lastInZone = false;
+      this.strapi.log.debug(
+        `[AutoTrader] ${config.style}: no zones, but this style does not require them — continuing to strategy check.`
+      );
+    } else if (!zones || zones.length === 0) {
       state.lastInZone = false;
       return;
     }
@@ -1988,11 +1999,31 @@ IMPORTANT: Reject this setup if:
       }
     }
 
-    const zonesStr = zones.map((z, i) => {
-      const retestInfo = state?.zoneRetestTracker.get(`${config.pair}:${z.min.toFixed(5)}-${z.max.toFixed(5)}:${z.direction}`);
-      const retestStr = retestInfo ? `, retested ${retestInfo.retestCount}x` : ', fresh zone (0 retests)';
-      return `Zone ${i + 1}: ${z.min} - ${z.max} (${z.direction}, ${z.strength}${retestStr})`;
-    }).join('\n');
+    // ZONE-FREE STYLES (scalping): zone se NE šalju kao kriterijum.
+    //
+    // Stil se zasniva isključivo na strategiji korisnika. Slanje "CALCULATED ENTRY
+    // ZONES" kao obaveznog konteksta teralo je LLM da traži zonu koju strategija ne
+    // propisuje — pa je odbijao validne setup-e ("no zone / zone too far").
+    // Zone se izostavljaju u potpunosti da ne bi uticale na odluku.
+    const styleNeedsZones = styleUsesZones(config.style);
+    const zonesStr = styleNeedsZones
+      ? zones.map((z, i) => {
+          const retestInfo = state?.zoneRetestTracker.get(`${config.pair}:${z.min.toFixed(5)}-${z.max.toFixed(5)}:${z.direction}`);
+          const retestStr = retestInfo ? `, retested ${retestInfo.retestCount}x` : ', fresh zone (0 retests)';
+          return `Zone ${i + 1}: ${z.min} - ${z.max} (${z.direction}, ${z.strength}${retestStr})`;
+        }).join('\n')
+      : '';
+
+    // Sekcija koja ide u prompt samo za stilove bez zona.
+    const zoneFreeBlock = styleNeedsZones ? '' : `
+## THIS STYLE DOES NOT USE ZONES
+This trading style is evaluated ONLY against the trader's strategy description and
+checklist below. No support/demand zones are provided and NONE MUST BE EXPECTED.
+- Do NOT reject a setup because there is no zone, because the price is not in a zone,
+  or because a zone is "too far". Those criteria do not exist for this style.
+- Do NOT ask for or infer zone data. Judge the setup SOLELY on the strategy
+  description and the checklist items you were given.
+`;
 
     const systemPrompt = `You are a precise professional trader. You analyze candle close data to confirm trade setups.
 You ONLY respond with JSON. No markdown, no explanation.
@@ -2031,6 +2062,7 @@ The strategy description above AND the pre-trade checklist in the setup data are
   strategy description (for example, do NOT add a "do not trade against the trend" rule). If a
   requirement is not literally written in the strategy description or the checklist items, it does
   not exist and must not be used to reject.
+${zoneFreeBlock}
 
 ## TREND — DECIDED BY THE SYSTEM (DO NOT RE-EVALUATE, DO NOT REJECT ON TREND)
 The system has ALREADY resolved the trend for the TRADING timeframe (${config.timeframe}):
@@ -2055,10 +2087,10 @@ Respond with this EXACT JSON structure:
 
     let userPrompt = `## MARKET DATA
 ${marketContextStr || 'Market data unavailable'}
-
+${styleNeedsZones ? `
 ## CALCULATED ENTRY ZONES
 ${zonesStr}
-
+` : ''}
 ## LAST CLOSED CANDLE
 Open: ${lastCandle.open}
 High: ${lastCandle.high}
