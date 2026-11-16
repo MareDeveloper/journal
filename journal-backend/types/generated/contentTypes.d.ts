@@ -618,6 +618,42 @@ export interface ApiBacktestCandleBacktestCandle
   };
 }
 
+export interface ApiBacktestBacktest extends Struct.CollectionTypeSchema {
+  collectionName: 'backtest_snapshots';
+  info: {
+    description: 'OPCIONO server-side \u010Duvanje backtest sesija. Replay (crte\u017Ei, simulirani trejdovi, statistika) primarno \u017Eivi u browseru (LocalStorage); ova kolekcija postoji samo da bi Strapi registrovao `api/backtest` rute.';
+    displayName: 'Backtest Snapshot';
+    pluralName: 'backtests';
+    singularName: 'backtest';
+  };
+  options: {
+    draftAndPublish: false;
+    timestamps: true;
+  };
+  attributes: {
+    createdAt: Schema.Attribute.DateTime;
+    createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    locale: Schema.Attribute.String & Schema.Attribute.Private;
+    localizations: Schema.Attribute.Relation<
+      'oneToMany',
+      'api::backtest.backtest'
+    > &
+      Schema.Attribute.Private;
+    name: Schema.Attribute.String;
+    payload: Schema.Attribute.JSON;
+    publishedAt: Schema.Attribute.DateTime;
+    updatedAt: Schema.Attribute.DateTime;
+    updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
+      Schema.Attribute.Private;
+    user: Schema.Attribute.Relation<
+      'manyToOne',
+      'plugin::users-permissions.user'
+    > &
+      Schema.Attribute.Required;
+  };
+}
+
 export interface ApiLearnedPatternLearnedPattern
   extends Struct.CollectionTypeSchema {
   collectionName: 'learned_patterns';
@@ -1326,7 +1362,7 @@ export interface PluginUsersPermissionsUser
         },
         number
       > &
-      Schema.Attribute.DefaultTo<75>;
+      Schema.Attribute.DefaultTo<70>;
     ai_trader_risk_percent: Schema.Attribute.Float &
       Schema.Attribute.SetMinMax<
         {
@@ -1428,6 +1464,7 @@ declare module '@strapi/strapi' {
       'api::ai-monitor.ai-monitor': ApiAiMonitorAiMonitor;
       'api::ai-trader.ai-trader': ApiAiTraderAiTrader;
       'api::backtest-candle.backtest-candle': ApiBacktestCandleBacktestCandle;
+      'api::backtest.backtest': ApiBacktestBacktest;
       'api::learned-pattern.learned-pattern': ApiLearnedPatternLearnedPattern;
       'api::tag.tag': ApiTagTag;
       'api::trade.trade': ApiTradeTrade;

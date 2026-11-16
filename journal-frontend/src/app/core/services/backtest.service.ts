@@ -96,11 +96,20 @@ export class BacktestService {
    * `days` se clamp-uje na serveru (Capital limit); `truncated` u odgovoru kaže
    * da li je zahtev bio veći od mogućeg.
    */
-  getCandles(pair: string, timeframe: string, days?: number): Observable<CandleResponse> {
+  /**
+   * Sveće za replay.
+   *
+   * `epic` je OBAVEZAN argument u praksi: instrument lista ga već ima, a bez njega
+   * backend mora da ga izvodi iz naziva — što za egzotiku ne može da uspe
+   * ("ADA/BIT" iz liste nije `ADABIT` kao EPIC, pa Capital `/prices` vrati 404 i
+   * chart ostane prazan). Kada se prosledi, backend ga koristi doslovno.
+   */
+  getCandles(pair: string, timeframe: string, days?: number, epic?: string): Observable<CandleResponse> {
     let params = new HttpParams()
       .set('pair', pair)
       .set('timeframe', timeframe);
     if (days && days > 0) params = params.set('days', String(Math.floor(days)));
+    if (epic) params = params.set('epic', epic);
 
     return this.http
       .get<{ data: CandleResponse }>(`${this.apiUrl}/backtest/candles`, { params })

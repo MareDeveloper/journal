@@ -115,6 +115,13 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
 
   private drawings = new DrawingStore();
   private drawingLayer?: DrawingLayer;
+  /**
+   * Tačan Capital EPIC po nazivu para, iz `/backtest/instruments`.
+   *
+   * Backend ga ne može pouzdano izvesti iz naziva ("ADA/BIT" nije ADABIT), pa mu se
+   * prosleđuje doslovno. Prazna mapa = fallback lista (backend tada izvodi sam).
+   */
+  private epicByPair = new Map<string, string>();
 
   /** Stanje aktivnog prevlačenja (null = ne vučemo ništa). */
   private drag: {
@@ -548,6 +555,10 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
    */
   private applyInstruments(instruments: InstrumentInfo[] | undefined, pairs: string[] | undefined): void {
     const list = (instruments || []).filter((i) => i.pair && i.epic);
+    // Zapamti tačan EPIC po nazivu para — backend ga koristi DOSLOVNO pri fetch-u.
+    // Bez ovoga bi "ADA/BIT" otišlo kao ADABIT (404), jer se EPIC ne može izvesti
+    // iz naziva za egzotične instrumente.
+    this.epicByPair = new Map(list.map((i) => [i.pair, i.epic]));
     if (list.length > 0) {
       // Redosled kategorija namerno isti kao `availablePairs` sort.
       const order = ['forex', 'commodities', 'indices', 'shares', 'crypto', 'other'];
@@ -720,7 +731,12 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.loading = true;
     this.engine.pause();
 
-    this.backtest.getCandles(this.selectedPair, this.selectedTimeframe).subscribe({
+    this.backtest.getCandles(
+      this.selectedPair,
+      this.selectedTimeframe,
+      undefined,
+      this.epicByPair.get(this.selectedPair),
+    ).subscribe({
       next: (res) => {
         this.loading = false;
         this.applyResponse(res);
@@ -1041,7 +1057,12 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.applyTimeframeLimit();
     this.loading = true;
 
-    this.backtest.getCandles(session.pair, session.timeframe).subscribe({
+    this.backtest.getCandles(
+      session.pair,
+      session.timeframe,
+      undefined,
+      this.epicByPair.get(session.pair),
+    ).subscribe({
       next: (res) => {
         this.loading = false;
         // applyResponse resetuje simulator — zato restore ide POSLE njega.

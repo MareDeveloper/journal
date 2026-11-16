@@ -94,6 +94,10 @@ export default {
       return ctx.throw(400, '`days` must be a positive number.');
     }
 
+    // Opcioni tačan Capital EPIC (dolazi iz `/instruments`). Bez njega backend mora
+    // da ga IZVODI iz naziva, što za egzotiku ne može da uspe ("ADA/BIT" ≠ ADABIT).
+    const epic = typeof q.epic === 'string' ? q.epic.trim() : '';
+
     // Environment sa korisnika — ISTI izvor istine kao live engine-i
     // (`ai_trader_environment`, sa `account_type` legacy fallback-om).
     const environment = resolveTradingEnvironment(user);
@@ -106,6 +110,7 @@ export default {
         userId: user.id,
         environment,
         pair,
+        epic: epic || undefined,
         timeframe,
         days: days as number | undefined,
       });

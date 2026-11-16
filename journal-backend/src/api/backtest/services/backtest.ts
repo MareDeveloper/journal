@@ -284,6 +284,18 @@ export async function getCandles(
     userId: number;
     environment: 'demo' | 'real';
     pair: string;
+    /**
+     * Pravi Capital EPIC za `pair`, ako ga klijent zna (dolazi iz instrument liste).
+     *
+     * ZAŠTO je ovo neophodno: `/backtest/instruments` vraća tačan `epic` za svaki
+     * instrument, ali backtest je ranije pokušavao da ga PONOVO izvede iz naziva.
+     * To ne može da radi za egzotiku — "ADA/BIT" (Cardano/Bitcoin) nije
+     * `ADABIT`, pa je `/prices/ADABIT` vraćao 404 i chart je bio prazan za sve
+     * osim par najčešćih FX parova.
+     *
+     * Kada je prosleđen, koristi se DOSLOVNO — bez ikakvog nagađanja.
+     */
+    epic?: string;
     timeframe?: string;
     days?: number;
   }
@@ -302,7 +314,20 @@ export async function getCandles(
   const days = Math.max(1, Math.min(requestedDays, policy.maxDays));
   const truncated = requestedDays > policy.maxDays;
 
-  const epic = mapPairToEpic(pair) || await resolveBacktestEpic(strapi, userId, environment, pair);
+  // ⚠️ REDOSLED JE KRITIČAN.
+  //
+  // Bilo je: `mapPairToEpic(pair) || await resolveBacktestEpic(...)`
+  //
+  // Ali `mapPairToEpic` NIKAD ne vraća falsy — uvek izbaci string (u najgorem
+  // slučaju "ADABIT"). Zato se `resolveBacktestEpic` NIKAD nije pozvao, pa su i
+  // `isFastEpic` i `knownEpic` bili mrtav kod. Posledica: svaki instrument osim
+  // par najčešćih FX parova je dobijao izmišljen EPIC i 404.
+  //
+  // Sada: 1) eksplicitni EPIC iz instrument liste, 2) deterministička mapa/fast
+  // put kroz `resolveBacktestEpic` (koja zna i za `knownEpic`), 3) Capital search.
+  const epic = params.epic
+    ? String(params.epic).trim()
+    : await resolveBacktestEpic(strapi, userId, environment, pair);
   if (!epic) {
     throw new BacktestError(`Unknown instrument "${pair}".`, 400, 'UNKNOWN_INSTRUMENT');
   }

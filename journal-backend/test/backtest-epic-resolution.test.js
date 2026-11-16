@@ -37,6 +37,45 @@ function sourceHas(needle) {
   return fs.readFileSync(SRC, 'utf8').includes(needle);
 }
 
+test('KRITIČNO: mapPairToEpic se NE koristi kao `||` pre resolveBacktestEpic', () => {
+  // INCIDENT: `const epic = mapPairToEpic(pair) || await resolveBacktestEpic(...)`.
+  // `mapPairToEpic` NIKAD ne vraća falsy — uvek izbaci string ("ADA/BIT" → "ADABIT").
+  // Zato se `resolveBacktestEpic` NIKAD nije pozvao, pa su i `isFastEpic` i
+  // `knownEpic` bili MRTAV KOD, a svaki egzotični instrument je dobijao 404.
+  const src = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'services', 'backtest.ts'), 'utf8');
+  // Ukloni komentare — inače regex hvata objašnjenje koje citira STARI kod.
+  const code = src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+
+  assert.ok(
+    !/mapPairToEpic\(pair\)\s*\|\|/.test(code),
+    'mapPairToEpic ne sme biti `||` pre resolveBacktestEpic (nikad nije falsy)',
+  );
+  assert.ok(
+    code.includes('await resolveBacktestEpic('),
+    'resolveBacktestEpic mora biti pozvan',
+  );
+});
+
+test('getCandles prihvata i koristi eksplicitni EPIC iz instrument liste', () => {
+  const src = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'services', 'backtest.ts'), 'utf8');
+  assert.ok(/epic\?: string;/.test(src), 'getCandles mora primati epic');
+  assert.ok(
+    /params\.epic\s*\?/.test(src),
+    'eksplicitni epic ima prioritet nad izvođenjem iz naziva',
+  );
+});
+
+test('kontroler i servis prosleđuju epic kroz ceo lanac', () => {
+  const ctrl = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'api', 'backtest', 'controllers', 'backtest.ts'), 'utf8');
+  assert.ok(/q\.epic/.test(ctrl), 'kontroler čita ?epic=');
+  assert.ok(/epic: epic \|\| undefined/.test(ctrl), 'kontroler prosleđuje epic servisu');
+});
+
 test('BRENT OIL SPOT se mapira na validan EPIC, ne na BRENTOILSPOT', () => {
   // Ovo je tačan incident iz loga: 404 na /prices/BRENTOILSPOT.
   assert.ok(sourceHas("BRENTCRUDEOILSPOT: 'BRENTOIL'"), 'mora poznavati Capital naziv');
