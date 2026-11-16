@@ -23,9 +23,9 @@ const path = require('path');
 const BUILT = process.env.REPLAY_ENGINE_BUILD
   || path.join('/tmp', 'replaybuild', 'replay-engine.js');
 
-let ReplayEngine, REPLAY_SPEEDS;
+let ReplayEngine, REPLAY_SPEEDS, centeredLogicalRange, replayBarsForWidth;
 try {
-  ({ ReplayEngine, REPLAY_SPEEDS } = require(BUILT));
+  ({ ReplayEngine, REPLAY_SPEEDS, centeredLogicalRange, replayBarsForWidth } = require(BUILT));
 } catch {
   throw new Error(
     `replay-engine.js not found at ${BUILT}. Build it first:\n` +
@@ -198,4 +198,56 @@ test('svaki step emituje tačno jedno stanje sa novim cursorom', () => {
   engine.step();
   assert.strictEqual(states.length, 2);
   assert.deepStrictEqual(states.map((s) => s.cursor), [1, 2]);
+});
+// ============================================================
+// E) REPLAY VIEWPORT — kursor u SREDINI, ne na desnoj ivici
+// ============================================================
+test('centeredLogicalRange drži kursor u sredini prozora', () => {
+  const bars = 100;
+  const r = centeredLogicalRange(500, bars, 1000);
+  assert.deepStrictEqual(r, { from: 450, to: 550 });
+  // Kursor je tačno na sredini: (from + to) / 2 === cursor
+  assert.strictEqual((r.from + r.to) / 2, 500);
+});
+
+test('centeredLogicalRange: prozor je FIKSNE širine dok kursor raste', () => {
+  // Ovo je suština bug-a: ranije je scrollToRealTime() gurao kursor na DESNU ivicu,
+  // pa je opseg bio [cursor-N, cursor] i sveće su „bežale" udesno.
+  const bars = 120;
+  const widths = [];
+  const centers = [];
+  for (const cursor of [100, 150, 200, 500]) {
+    const r = centeredLogicalRange(cursor, bars, 1000);
+    widths.push(r.to - r.from);
+    centers.push((r.from + r.to) / 2);
+  }
+  assert.deepStrictEqual(widths, [120, 120, 120, 120], 'širina se ne menja');
+  assert.deepStrictEqual(centers, [100, 150, 200, 500], 'kursor ostaje u centru');
+});
+
+test('centeredLogicalRange ostavlja prazan prostor DESNO od kursora (budućnost)', () => {
+  const r = centeredLogicalRange(300, 100, 1000);
+  assert.ok(r.to > 300, 'desna ivica je iznad kursora → vidi se kako se sveća formira');
+  assert.strictEqual(r.to - 300, 50, 'pola prozora je budućnost');
+});
+
+test('centeredLogicalRange ne ide levo od nulte sveće', () => {
+  // Na početku replay-a nema istorije — chart ne sme da prikaže prazno levo.
+  const r = centeredLogicalRange(3, 100, 1000);
+  assert.strictEqual(r.from, 0);
+  assert.strictEqual(r.to, 100, 'širina ostaje ista');
+});
+
+test('centeredLogicalRange vraća null pre prve sveće', () => {
+  assert.strictEqual(centeredLogicalRange(-1, 100, 1000), null);
+});
+
+test('replayBarsForWidth: čitljiv broj sveća uz clamp', () => {
+  assert.strictEqual(replayBarsForWidth(800), 100);
+  assert.strictEqual(replayBarsForWidth(1600), 200);
+  // Clamp: preusko / preširoko ne sme da razbije prikaz.
+  assert.strictEqual(replayBarsForWidth(100), 40);
+  assert.strictEqual(replayBarsForWidth(10000), 400);
+  // Nepoznata širina (0 / undefined) → razuman default.
+  assert.strictEqual(replayBarsForWidth(0), 100);
 });

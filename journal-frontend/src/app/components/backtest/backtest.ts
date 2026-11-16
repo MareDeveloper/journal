@@ -8,7 +8,10 @@ import { Navbar } from '../navbar/navbar';
 import {
   BacktestService, CandleResponse, ReplayCandle, TimeframeCapability, InstrumentInfo,
 } from '../../core/services/backtest.service';
-import { ReplayEngine, ReplaySpeed, ReplayState, REPLAY_SPEEDS } from './replay-engine';
+import {
+  ReplayEngine, ReplaySpeed, ReplayState, REPLAY_SPEEDS,
+  centeredLogicalRange, replayBarsForWidth,
+} from './replay-engine';
 
 import { TradeSimulator, SimTrade, TradeDirection, validateLevels } from './trade-simulator';
 import { computeStats, TradeStats, sessionLabel, SessionId, SESSION_WINDOWS } from './trade-stats';
@@ -122,6 +125,11 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
    * prosleđuje doslovno. Prazna mapa = fallback lista (backend tada izvodi sam).
    */
   private epicByPair = new Map<string, string>();
+  /**
+   * Širina replay viewporta u svećama. Fiksna kroz sesiju da zoom ne "diše".
+   * Postavlja se u `applyReplayViewport(true)` pri novom instrumentu.
+   */
+  private replayBars = 0;
 
   /** Stanje aktivnog prevlačenja (null = ne vučemo ništa). */
   private drag: {
@@ -644,9 +652,48 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.resizeObserver = new ResizeObserver(() => {
       this.chart?.applyOptions({ width: host.clientWidth, height: host.clientHeight });
       this.drawingLayer?.resize(host.clientWidth, host.clientHeight);
+      // Nova širina → novi broj sveća u prozoru, uz kursor i dalje u sredini.
+      this.applyReplayViewport(true);
       this.renderDrawings();
     });
     this.resizeObserver.observe(host);
+  }
+
+  /**
+   * Postavi vidljivi opseg tako da se nove sveće otvaraju u SREDINI charta.
+   *
+   * Problem: `scrollToRealTime()` gura poslednju sveću na DESNU IVICU. Pri play-u
+   * cela serija klizne udesno, pa se sveća koja se otvara vidi tek na kraju
+   * viewporta — korisnik ne vidi šta se dešava.
+   *
+   * Rešenje: fiksna širina opsega (`REPLAY_BARS`) sa kursorom na sredini.
+   *
+   *   opseg = [cursor - BAR_OFFSET, cursor - BAR_OFFSET + REPLAY_BARS]
+   *
+   * `BAR_OFFSET` je polovina opsega, pa je kursor (poslednja otvorena sveća) na
+   * sredini. Kako kursor raste, ceo opseg se pomera za isti iznos — sveće klize
+   * ULEVO kroz fiksni prozor, a nova se rađa u centru.
+   *
+   * Deo opsega desno od kursora je namerno prazan: to je "budućnost" koja daje
+   * prostor da se vidi kako se sveća formira, umesto da bude zaklonjena desnom ivicom.
+   *
+   * @param reset true = postavi širinu (novi instrument / prvi render);
+   *               false = samo pomeri opseg (play/step).
+   */
+  private applyReplayViewport(reset = false): void {
+    const ts = this.chart?.timeScale();
+    if (!ts) return;
+
+    const cursor = this.engine.visibleCount() - 1;
+    if (cursor < 0) return;
+
+    // Širina ostaje ista kroz celu sesiju — inače bi zoom "disao" pri svakom step-u.
+    if (reset || this.replayBars <= 0) {
+      this.replayBars = replayBarsForWidth(this.chartHost?.nativeElement.clientWidth || 0);
+    }
+
+    const range = centeredLogicalRange(cursor, this.replayBars, this.replay.total);
+    if (range) ts.setVisibleLogicalRange(range);
   }
 
   /** Nacrtaj samo sveće do `cursor` — ostatak je skriven (replay). */
@@ -763,7 +810,10 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     this.resetTradeForm();
 
     this.engine.load(this.totalCandles);
-    if (this.viewReady) this.render();
+    if (this.viewReady) {
+      this.render();
+      this.applyReplayViewport(true);
+    }
     this.syncTradeState();
   }
 
@@ -803,9 +853,10 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
     }
 
     this.render();
-    // Skroluj na poslednju sveću SAMO kad je replay otkrio novu. Crtanje i
-    // selekcija ne smeju da pomeraju view.
-    if (state.cursor > prevCursor) this.chart?.timeScale().scrollToRealTime();
+    // Pazi: NE `scrollToRealTime()` — to gura poslednju sveću na desnu ivicu i
+    // cela serija "pobegne" udesno, pa se nova sveća ne vidi. Umesto toga držimo
+    // kursor u SREDINI fiksnog prozora; sveće klize ulevo kroz njega.
+    if (state.cursor > prevCursor) this.applyReplayViewport();
     this.syncTradeState();
   }
 
@@ -833,6 +884,8 @@ export class Backtest implements OnInit, AfterViewInit, OnDestroy {
   resetReplay(): void {
     this.engine.reset();
     this.render();
+    // Novi početak → ponovo izračunaj širinu prozora (host se mogao promeniti).
+    this.applyReplayViewport(true);
   }
 
   /** Progres replay-a u procentima (za progress bar). */

@@ -173,3 +173,46 @@ export class ReplayEngine {
     this.onChange?.(this.getState());
   }
 }
+
+/**
+ * Koliko sveća staje u replay prozor, za datu širinu charta.
+ *
+ * ~8px po sveći je čitljivo (vidi se telo i fitilj). Clamp sprečava da na uskom
+ * ekranu prozor bude 5 sveća, a na 4K monitoru 1000.
+ */
+export function replayBarsForWidth(hostWidth: number): number {
+  const width = hostWidth > 0 ? hostWidth : 800;
+  return Math.max(40, Math.min(400, Math.round(width / 8)));
+}
+
+export interface LogicalRange { from: number; to: number }
+
+/**
+ * Vidljivi opseg tako da sveća na `cursor` stoji u SREDINI prozora.
+ *
+ * Zašto ovako: `scrollToRealTime()` gura poslednju sveću na DESNU IVICU. Pri
+ * play-u cela serija tada klizne udesno i sveća koja se otvara vidi se tek na
+ * kraju charta — korisnik ne vidi šta se formira.
+ *
+ * Sa kursorom u sredini, opseg se pomera za tačno onoliko koliko kursor naraste:
+ * sveće klize ULEVO kroz fiksni prozor, a nova se rađa u centru. Desna polovina
+ * prozora je namerno "budućnost" (prazna), pa se vidi kako se sveća formira.
+ */
+export function centeredLogicalRange(
+  cursor: number,
+  bars: number,
+  total: number,
+): LogicalRange | null {
+  if (!Number.isFinite(cursor) || cursor < 0) return null;
+  const width = Math.max(1, Math.floor(bars));
+
+  // Pre nego što ima dovoljno istorije za pun prozor, ne pomeraj levo od nule —
+  // inače bi chart prikazivao prazan prostor levo od prve sveće.
+  const offset = Math.floor(width / 2);
+  const from = Math.max(0, cursor - offset);
+
+  // Dovoljno prostora desno za "budućnost"; ako je kursor blizu kraja podataka,
+  // opseg i dalje ostaje iste širine (prazan desni deo je u redu).
+  void total;
+  return { from, to: from + width };
+}
